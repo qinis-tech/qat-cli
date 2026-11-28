@@ -614,8 +614,8 @@ const ENVIRONMENT: EnvironmentFacts = selectedEnvironment([
   { reason: "ENV_VARIABLE_PRESENT", name: "API_TOKEN" },
 ]);
 const OUTPUT: OutputFacts = {
-  reports: { path: "results/reports", writable: true },
-  evidence: { path: "results/evidence", writable: true },
+  reports: { path: "results/reports", state: "writable", reason: "DIR_OK" },
+  evidence: { path: "results/evidence", state: "writable", reason: "DIR_OK" },
 };
 const CYPRESS_CONFIGURATION: CypressConfigurationFacts = decided(LOCATED);
 
@@ -905,7 +905,14 @@ describe("boundaries", () => {
   it("distinguishes one unwritable directory from both", () => {
     const reportsOnly = runChecks({
       ...HEALTHY,
-      output: { ...OUTPUT, reports: { path: "out/reports", writable: false } },
+      output: {
+        ...OUTPUT,
+        reports: {
+          path: "out/reports",
+          state: "unwritable",
+          reason: "DIR_NOT_WRITABLE",
+        },
+      },
     });
 
     expect([
@@ -2058,16 +2065,67 @@ const CASES: Record<string, Case> = {
   },
 
   // output permissions
+  //
+  // Four outcomes per directory, and the middle two are the point: "writable but outside the project" and "we could
+  // not establish it" are neither passes nor failures, so each needed its own code and its own state. A boolean could
+  // not hold either, which is why the three-way `OutputState` replaced it.
+  //
+  // The two directory cases are separate entries even where the fixtures look similar, because the identifiers are
+  // what a reader quotes in a bug report — a `reports-writable` scenario failing is a report *file* problem, and the
+  // path on the finding is what turns that into something the reader can act on.
   "output.reports-writable.writable": {
     check: CheckId.ReportsWritable,
     facts: HEALTHY,
     status: CheckStatus.Passed,
   },
+  "output.reports-writable.writable-outside-project": {
+    check: CheckId.ReportsWritable,
+    facts: {
+      ...HEALTHY,
+      output: {
+        ...OUTPUT,
+        reports: {
+          path: "../shared/reports",
+          state: "writable",
+          reason: "DIR_OUTSIDE_PROJECT",
+        },
+      },
+    },
+    // A warning, not a failure. Files will be written there, which is what the run needs — but a checkout will not
+    // contain them, and an artefact-collection step that walks the project root will miss them.
+    status: CheckStatus.Warned,
+    code: HealthCode.OutputWriteOutsideProject,
+  },
+  "output.reports-writable.unverified": {
+    check: CheckId.ReportsWritable,
+    facts: {
+      ...HEALTHY,
+      output: {
+        ...OUTPUT,
+        reports: {
+          path: "results/reports",
+          state: "unverified",
+          reason: "DIR_PROBE_TIMED_OUT",
+        },
+      },
+    },
+    // "I could not establish it" is a warning by construction. A pass would claim a verification that never ran; a
+    // failure would refuse work on the strength of an unanswered question.
+    status: CheckStatus.Warned,
+    code: HealthCode.OutputUnverified,
+  },
   "output.reports-writable.unwritable": {
     check: CheckId.ReportsWritable,
     facts: {
       ...HEALTHY,
-      output: { ...OUTPUT, reports: { path: "out/reports", writable: false } },
+      output: {
+        ...OUTPUT,
+        reports: {
+          path: "out/reports",
+          state: "unwritable",
+          reason: "DIR_NOT_WRITABLE",
+        },
+      },
     },
     status: CheckStatus.Failed,
     code: HealthCode.OutputUnwritable,
@@ -2077,29 +2135,56 @@ const CASES: Record<string, Case> = {
     facts: HEALTHY,
     status: CheckStatus.Passed,
   },
+  "output.evidence-writable.writable-outside-project": {
+    check: CheckId.EvidenceWritable,
+    facts: {
+      ...HEALTHY,
+      output: {
+        ...OUTPUT,
+        evidence: {
+          path: "../shared/evidence",
+          state: "writable",
+          reason: "DIR_OUTSIDE_PROJECT",
+        },
+      },
+    },
+    status: CheckStatus.Warned,
+    code: HealthCode.OutputWriteOutsideProject,
+  },
+  "output.evidence-writable.unverified": {
+    check: CheckId.EvidenceWritable,
+    facts: {
+      ...HEALTHY,
+      output: {
+        ...OUTPUT,
+        evidence: {
+          path: "results/evidence",
+          state: "unverified",
+          reason: "DIR_UNVERIFIED",
+        },
+      },
+    },
+    // A different reason from the reports case — probe forbidden by policy rather than timed out — and the same
+    // warning, which is the point: two ways of not knowing lead to one sentence about not knowing.
+    status: CheckStatus.Warned,
+    code: HealthCode.OutputUnverified,
+  },
   "output.evidence-writable.unwritable": {
     check: CheckId.EvidenceWritable,
     facts: {
       ...HEALTHY,
       output: {
         ...OUTPUT,
-        evidence: { path: "out/evidence", writable: false },
+        evidence: {
+          path: "out/evidence",
+          state: "unwritable",
+          reason: "DIR_READ_ONLY_FILESYSTEM",
+        },
       },
     },
-    status: CheckStatus.Failed,
-    code: HealthCode.OutputUnwritable,
-  },
-  "output.evidence-writable.reports-usable-evidence-not": {
-    check: CheckId.EvidenceWritable,
-    // Reports writable, evidence not: the case that proves the two directories are checked independently rather than
-    // one standing in for the other.
-    facts: {
-      ...HEALTHY,
-      output: {
-        reports: { path: "results/reports", writable: true },
-        evidence: { path: "results/evidence", writable: false },
-      },
-    },
+    // A specific reason rather than the generic one: unauthorised, unmounted, and out of space all reach the same
+    // code, and only the evidence differs. That is deliberate — the code names the condition, the reason names the
+    // cause, and a code per errno would fill the catalogue with rows that differ in one clause.
     status: CheckStatus.Failed,
     code: HealthCode.OutputUnwritable,
   },

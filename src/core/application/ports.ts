@@ -155,7 +155,7 @@ export interface ProjectDiscovery {
    * Checks existence and refuses anything that is not a directory, so an invalid input
    * never reaches `diagnose`, `assess` or `discover`.
    *
-   * __@throws__ {ApplicationError} when the chosen directory does not exist or is not a
+   * **_@throws_** {ApplicationError} when the chosen directory does not exist or is not a
    *   directory.
    */
   resolveWorkingDirectory(
@@ -170,8 +170,8 @@ export interface ProjectDiscovery {
    * an unusable format and an unreadable manifest all come back as findings, because the
    * caller asking this question is usually about to display them.
    *
-   * __@param__ root Absolute path to the directory to inspect.
-   * __@throws__ {ApplicationError} only when something outside the project could not be read:
+   * **_@param_** root Absolute path to the directory to inspect.
+   * **_@throws_** {ApplicationError} only when something outside the project could not be read:
    *   a permission failure, an I/O error.
    */
   diagnose(root: string): Promise<ProjectDiagnosis>;
@@ -190,8 +190,8 @@ export interface ProjectDiscovery {
    * caller's job, which is what keeps a gating policy and a gating message in different
    * places.
    *
-   * __@param__ root Absolute path to the directory to inspect.
-   * __@throws__ {ApplicationError} only when something outside the project could not be read.
+   * **_@param_** root Absolute path to the directory to inspect.
+   * **_@throws_** {ApplicationError} only when something outside the project could not be read.
    */
   assess(root: string): Promise<ProjectAssessment>;
 
@@ -202,8 +202,8 @@ export interface ProjectDiscovery {
    * `diagnose` to obtain the same findings without an exception, and `assess` to obtain a
    * per-operation verdict.
    *
-   * __@param__ root Absolute path to the directory to inspect.
-   * __@throws__ {ApplicationError} when the directory is not a project QAT can run: no project
+   * **_@param_** root Absolute path to the directory to inspect.
+   * **_@throws_** {ApplicationError} when the directory is not a project QAT can run: no project
    *   markers, no supported configuration, more than one configuration, a configuration in
    *   an unusable format, or no installed framework.
    */
@@ -259,7 +259,7 @@ export interface FrameworkAdapter {
    * the whole error model rests on — a failing assertion must never arrive here as a
    * rejection.
    *
-   * __@throws__ {ApplicationError} only when the framework could not run at all.
+   * **_@throws_** {ApplicationError} only when the framework could not run at all.
    */
   execute(
     request: ExecutionRequest,
@@ -279,7 +279,7 @@ export interface ExecutionService {
    * Resolves a request against the project, drives the adapter, records the result and
    * returns it.
    *
-   * __@throws__ {ApplicationError} for any expected failure: discovery, configuration,
+   * **_@throws_** {ApplicationError} for any expected failure: discovery, configuration,
    *   framework unavailability, storage.
    */
   run(
@@ -415,13 +415,13 @@ export interface ExecutionSummary {
  * a failure, because it means the store lost something a caller had just written.
  */
 export interface ExecutionRepository {
-  /** __@throws__ {ApplicationError} when a record with this identifier already exists. */
+  /** **_@throws_** {ApplicationError} when a record with this identifier already exists. */
   create(record: ExecutionRecord): Promise<void>;
 
   /**
    * Records how a run ended.
    *
-   * __@throws__ {ApplicationError} when the record does not exist, or has already been
+   * **_@throws_** {ApplicationError} when the record does not exist, or has already been
    *   completed — both indicate a second writer or a retry defect, and silently
    *   overwriting would hide it.
    */
@@ -497,7 +497,7 @@ export interface ReportArtifact {
  */
 export interface ReportGenerator {
   readonly format: ReportFormat;
-  /** __@throws__ {ApplicationError} when the report could not be written. */
+  /** **_@throws_** {ApplicationError} when the report could not be written. */
   generate(request: ReportRequest): Promise<ReportArtifact>;
 }
 
@@ -766,8 +766,9 @@ export interface ExecutableLocator {
 /**
  * Inspecting the filesystem, read-only.
  *
- * One question — "what is actually at this path" — plus the two follow-ups a health check
- * genuinely needs: where a symlink really leads, and the first bytes of a file.
+ * One question — "what is actually at this path" — plus the follow-ups a health check
+ * genuinely needs: where a symlink really leads, the first bytes of a file, and whether a
+ * directory can be enumerated at all.
  *
  * ## Why a port, and why it is here
  *
@@ -783,7 +784,9 @@ export interface ExecutableLocator {
  * There is no write member, and no option that would enable one. That is not a convention
  * to be respected but a property of the type: a diagnostic built on this port cannot modify
  * the project it is diagnosing, whatever a future contributor intends. A workflow that must
- * write uses a different, narrower port that names the write.
+ * write uses a different, narrower port that names the write — `WriteProbe` below is the one
+ * the output checks use, and it is deliberately a separate interface rather than an optional
+ * member here.
  *
  * ## Error contract, as it applies here
  *
@@ -836,6 +839,134 @@ export interface FileInspector {
    * end of file; returns no bytes for an empty file.
    */
   readPrefix(path: string, maxBytes: number): Promise<Uint8Array>;
+
+  /**
+   * Whether the directory's entries can be read.
+   *
+   * A stat cannot answer this. `inspect` succeeds on a directory whose mode is `0o333`, and
+   * an output location QAT can create files in but cannot enumerate is not usable: the run
+   * writes a report and nothing can ever find it again. Without this member the project layer
+   * grows its own one-method port for it, which is the duplication `CommandOutcome`'s
+   * documentation warns about.
+   *
+   * Read-only, so it belongs on this interface rather than beside the write probe below — the
+   * boundary this file draws is between reading and writing, not between files and
+   * directories.
+   *
+   * Resolves `false` for a path that cannot be listed for any reason, including one that is
+   * not a directory at all. Callers that need to distinguish those two ask `inspect` first,
+   * which is where the distinction already lives.
+   */
+  canList(path: string): Promise<boolean>;
+}
+
+/**
+ * The outcome of proving that a directory can be written to.
+ *
+ * A value rather than "resolve or throw", for the same reason as `CommandOutcome`: a
+ * directory that refuses a write is the *most useful* thing a health check can discover, and
+ * modelling it as an exception would force every caller into a `try` that immediately
+ * converts it back into data.
+ *
+ * The discriminant is named `outcome` rather than `status` so that binding this port to
+ * `core/filesystem/write-probe.ts` is a structural match instead of an adapter with a
+ * mapping table — the same argument `CommandOutcome` makes for mirroring the process
+ * layer's own shape.
+ *
+ * `left-behind` is a first-class member, not a failure path. If QAT created a file and could
+ * not remove it, that fact has to reach a user with the exact path: silently leaking a file
+ * into somebody's repository is worse than any message this port could produce.
+ *
+ * `attempts` is reported because a collision means the first name was already taken, which
+ * is itself a fact worth surfacing — a directory where three random names are occupied is
+ * not behaving, and a caller cannot infer that from the outcome alone.
+ */
+export type WriteProbeOutcome =
+  | { readonly outcome: "writable"; readonly attempts: number }
+  | {
+      readonly outcome: "not-writable";
+      /** The errno that refused the write: `EACCES`, `EROFS`, `ENOSPC`, `EDQUOT`, `ETIMEDOUT`. */
+      readonly errno: string;
+      readonly attempts: number;
+    }
+  | {
+      readonly outcome: "left-behind";
+      /** Absolute, because the user has to delete it. */
+      readonly path: string;
+      /** A closed vocabulary from the implementing module: an errno, or `unlink-not-effective`. */
+      readonly reason: string;
+    }
+  | { readonly outcome: "name-collision"; readonly attempts: number };
+
+/**
+ * Proving that a directory can be written to, by writing to it once.
+ *
+ * ## Why a write port exists in a file that prizes read-only ports
+ *
+ * `FileInspector` states that it has no write member "not as a convention but as a property of
+ * the type". That remains true of it. This port is the deliberate, separately named exception,
+ * and the distinction is the point: a check built on `FileInspector` cannot modify anything,
+ * and a check that needs to prove writability has to ask for this capability by name — which
+ * is visible in a diff in a way that a `writeFile` buried in an implementation would not be.
+ *
+ * The capability is also far narrower than it sounds. It creates exactly one file, with a
+ * random name, never at a path that already exists, containing nothing, and removes it before
+ * returning. It cannot produce a report, an evidence file, a directory, or a file whose name
+ * the caller chose.
+ *
+ * ## Why inference was rejected
+ *
+ * Every cheap answer is confidently wrong on exactly the filesystems where the answer matters.
+ * Permission bits describe a mode, not an outcome. `access(…, W_OK)` asks the kernel on behalf
+ * of the real uid, and reports "yes" under ACLs that deny, on read-only mounts, and when a
+ * quota is already exceeded. The only honest test is a write, which is why this port exists
+ * rather than a `canWrite` predicate hanging off `FileInspector`.
+ *
+ * ## Requirements an implementation must meet
+ *
+ * - **Exclusive creation.** `O_CREAT | O_EXCL` semantics (`wx`), so an existing file can never
+ *   be truncated by a probe. A "does it exist?" pre-check is not a substitute — it races.
+ * - **Random, recognisable name.** The name must be unpredictable and match the pattern the
+ *   implementing module exports, so a leftover can be identified later and cannot collide.
+ * - **Bounded.** A small fixed payload, an owner-only mode, and a deadline. An unresponsive
+ *   network mount must not be able to make a health check appear frozen.
+ * - **Removal verified.** Deleting the file and *checking* it is gone, not assuming the unlink
+ *   took effect. A silently ignored unlink is precisely the failure that matters.
+ * - **Leftovers reported, never swallowed.** A file that survives cleanup comes back as
+ *   `left-behind`, with its path.
+ * - **Never a directory.** Creating directories is execution's job. "Could this be created?"
+ *   is answered by probing the nearest existing ancestor.
+ *
+ * ## What an implementation must not do
+ *
+ * - Never write more than the fixed payload, and never content supplied by a caller.
+ * - Never `chmod`, `chown` or otherwise change permissions on anything.
+ * - Never remove a path it did not create. A tracked path whose identity no longer matches is
+ *   reported, not deleted.
+ * - Never log the directory's contents or the process environment.
+ *
+ * ## Asynchronous, because it waits for a disk
+ *
+ * The one port in this file where the async signature is uncontroversial: it opens, writes,
+ * flushes and deletes, each of which may block on a network filesystem for as long as the
+ * mount is unhappy.
+ *
+ * `undefined` is not an outcome here. "I could not establish writability" is represented by
+ * `not-writable` with `ETIMEDOUT` rather than by absence, because a caller that received
+ * `undefined` would have to invent a severity for it, and the checks layer already decides
+ * that from a named reason.
+ */
+export interface WriteProbe {
+  /**
+   * Attempts a single probe write in `directory`.
+   *
+   * @param directory Absolute path. A live request, resolved once at the composition boundary —
+   *   path convention as stated at the top of this file.
+   * @throws {ApplicationError} only when the probe could not be attempted at all: a deadline
+   *   configured as zero or negative, an argument that is not an absolute path. A refusal by
+   *   the filesystem is an outcome, not a throw.
+   */
+  probe(directory: string): Promise<WriteProbeOutcome>;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -911,9 +1042,9 @@ export interface IdGenerator {
  * derive correlated children. Anything that needs a run-scoped logger receives one as a
  * parameter later.
  *
- * Five of these members are *evidence*, not services: `runtime`, `nodeRequirement`,
- * `environment`, `executables` and `files`. They are exposed because the health checks
- * consume gathered facts rather than dependencies, and the gatherer is a command-level
+ * Six of these members are *evidence*, not services: `runtime`, `nodeRequirement`,
+ * `environment`, `executables`, `files` and `writeProbe`. They are exposed because the health
+ * checks consume gathered facts rather than dependencies, and the gatherer is a command-level
  * workflow — so the halves of each question have to be reachable from outside without any
  * command resolving them for itself. None is a second source: all come from the assembly,
  * once.
@@ -1022,6 +1153,26 @@ export interface Application {
   readonly files: FileInspector;
 
   /**
+   * Proves that an output directory can be written to, by writing to it once.
+   *
+   * Exposed for the same reason as `runtime`, `executables` and `files`: the output checks
+   * are a command-level workflow that decides *which* directories to examine from project
+   * evidence — the configured report and evidence locations — and then asks this port.
+   * Keeping the decision outside is what lets the project layer own its vocabulary (targets,
+   * reasons, severities) while this file stays free of it.
+   *
+   * Deliberately the primitive port rather than a directory-shaped one, and deliberately
+   * separate from `files`. Merging them would hand every read-only check a write capability
+   * it never asked for; keeping them apart means the one place that writes is visible in a
+   * dependency list.
+   *
+   * This is the only member of the application that writes anything without being asked to by
+   * a command. It is bounded to one empty, randomly named, self-deleting file, and
+   * `left-behind` exists so that even its own debris is reported rather than assumed away.
+   */
+  readonly writeProbe: WriteProbe;
+
+  /**
    * The configuration a project supplied, defaulted and anchored.
    *
    * Beside `discovery` rather than inside it, because the two answer different questions and
@@ -1057,7 +1208,7 @@ export interface Application {
    * answer: a permission failure, a full disk, a filesystem that cannot create a file
    * atomically.
    *
-   * __@throws__ {ApplicationError} only when the filesystem could not answer or refused to
+   * **_@throws_** {ApplicationError} only when the filesystem could not answer or refused to
    *   create the file.
    */
   readonly initialisation: InitialisationService;

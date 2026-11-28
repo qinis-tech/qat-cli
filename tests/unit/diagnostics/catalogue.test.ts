@@ -294,8 +294,16 @@ describe("the guidance table", () => {
     // failure writing evidence could be reported as a failure writing reports.
     const text = HEALTH_GUIDANCE[HealthCode.OutputUnwritable].describe({
       output: {
-        reports: { path: "results/reports", writable: false },
-        evidence: { path: "results/evidence", writable: false },
+        reports: {
+          path: "results/reports",
+          state: "unwritable",
+          reason: "DIR_NOT_WRITABLE",
+        },
+        evidence: {
+          path: "results/evidence",
+          state: "unwritable",
+          reason: "DIR_NOT_WRITABLE",
+        },
       },
     });
 

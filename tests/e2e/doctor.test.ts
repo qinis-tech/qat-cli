@@ -425,7 +425,19 @@ describe("doctor", () => {
       expect(result.exitCode).toBe(ExitCode.InvalidInput);
       expect(valueOfLabel(result.stdout, "detection")).toBe("not-detected");
       expect(result.stdout).toContain("QAT-D001 error");
-      expect(result.stdout).toContain("Create cypress.config.ts");
+
+      // The remedy here is "you are in the wrong directory, or this project needs Cypress added" — distinct from the
+      // remedy for `QAT-D003` (configuration missing), which names `cypress.config.ts`. A directory with no Cypress
+      // evidence at all should not be told to create a configuration file in it: the instruction would produce a file
+      // sitting alone in a repository with nothing to configure. What the case asserts is that *a* remedy is present
+      // and that it names both plausible fixes.
+      expect(result.stdout).toContain(
+        "Run this command in the directory that contains your Cypress tests",
+      );
+      expect(result.stdout).toContain(
+        "add Cypress and a Cypress configuration",
+      );
+
       expect(result.stderr).toBe("");
     });
 

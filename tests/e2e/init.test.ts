@@ -296,7 +296,22 @@ describe("a project that is not ready to be configured", () => {
 
     expect(result.exitCode).toBe(ExitCode.InvalidInput);
     expect(result.stdout).toContain("QAT-D001 error");
-    expect(result.stdout).toContain("Create cypress.config.ts");
+
+    // What this case exists to prove is that the refusal **names the framework** — the old assertion was a
+    // substring of the remedy (`Create cypress.config.ts`), which was a proxy for that and broke the moment the
+    // `FrameworkNotDetected` remedy stopped telling a non-Cypress directory to create a configuration in it.
+    // Naming the concept directly survives any future wording of the remedy.
+    expect(result.stdout).toContain("not a Cypress project");
+
+    // The init-specific preamble is why this is an `init` test rather than a `doctor` test: the refusal is phrased
+    // for the operation — "not a Cypress project QAT can initialise" — while the finding underneath is the same
+    // `QAT-D001` the doctor emits.
+    expect(result.stdout).toContain(
+      "This directory is not a Cypress project QAT can initialise",
+    );
+
+    // The command did not create anything — the whole point of a refusal that names the reason rather than
+    // guessing at one.
     expect(await exists(join(root, CONFIG_NAME))).toBe(false);
     expect(result.stderr).toBe("");
   });

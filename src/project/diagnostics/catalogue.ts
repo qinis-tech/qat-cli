@@ -48,6 +48,21 @@
  * detection-time remedy correct, and insufficient to decide validity — which is why the doctor does not ask this layer
  * that question.
  *
+ * ## One sentence per condition, including the one that looks like a duplicate
+ *
+ * `FrameworkNotDetected` and `ConfigurationMissing` describe two different situations that used to render the same
+ * sentence, and the difference is the whole reason both codes exist:
+ *
+ * | Code | What a probe observed | What the reader must do |
+ * | --- | --- | --- |
+ * | `FrameworkNotDetected` | No Cypress evidence at all — no configuration, no dependency, no installation, no directory | Run the command in the Cypress project, or add Cypress here |
+ * | `ConfigurationMissing` | Cypress *is* evidenced, and its configuration file is not there | Create or move the file |
+ *
+ * Telling a reader who has no Cypress project at all to "create cypress.config.ts" produces a configuration file in a
+ * repository that has nothing to configure. Telling a reader whose Cypress is installed and whose file sits one directory
+ * away to "run the command in the right package" is worse: it hides a file they already have. Both messages are true
+ * sentences and only one of them is true of any given project, so the entries diverge as the facts do.
+ *
  * ## Why no `QAT-H` number is written down here
  *
  * This header used to say which numeric range each owner occupied — "these are H018 to H029, those are H030 to H037". It
@@ -103,7 +118,7 @@
  * But the question a reader actually asks — "is my package-manager environment healthy?" — cannot be answered from the
  * tree. It needs the installed tool's version, and whether the binary exists at all, which are properties of the machine.
  * One question with two sources belongs where both sources are available, so it lives in `src/diagnostics/checks`, which is
- * also where its prose lives (`HealthCode.PackageManager*`).
+ * also where its prose lives (`HealthCode.PackageManager…`).
  *
  * Putting identity here and health there was the alternative, and it is worse in a specific way: the same condition would
  * acquire two owners, and the day the two disagreed about what "the package manager" is, neither would be obviously wrong.
@@ -228,6 +243,30 @@ function listOf(values: readonly string[]): string {
 }
 
 /**
+ * Whether anything in the tree says "Cypress".
+ *
+ * The question `FrameworkNotDetected` is actually asking, and the one that separates it from `ConfigurationMissing`: a
+ * project can be missing its configuration while its manifest, its installed package, its `cypress/` directory or a
+ * misplaced configuration file all say plainly that Cypress belongs here.
+ *
+ * Written as a predicate over the facts rather than as a second `describe` branch, because the two codes are selected
+ * upstream by detection and this catalogue only renders whichever it is handed. Keeping the predicate here means the
+ * answer is derived from the same facts the entries read, rather than from a caller's assumption about which code it
+ * should pass.
+ */
+function hasCypressEvidence(facts: DiagnosticFacts): boolean {
+  return (
+    facts.declaration !== undefined ||
+    facts.installationVersion !== undefined ||
+    facts.configurations.length > 0 ||
+    facts.unsupportedConfigurations.length > 0 ||
+    facts.misplacedConfigurations.length > 0 ||
+    facts.occupiedConfigurationPaths.length > 0 ||
+    facts.hasCypressDirectory
+  );
+}
+
+/**
  * What to suggest when there is no *usable* configuration.
  *
  * Ordered by specificity, because the general advice is wrong more often than it is right:
@@ -265,12 +304,31 @@ function configurationRemedy(facts: DiagnosticFacts): string {
 }
 
 export const GUIDANCE: Readonly<Record<DiagnosticCode, Guidance>> = {
+  /**
+   * Nothing in the tree says "Cypress".
+   *
+   * The zero-evidence case, and the reason this entry no longer shares a sentence with `ConfigurationMissing`: the remedy
+   * is about *where the command ran*, not about which file to write. Telling somebody with no Cypress project to create a
+   * configuration produces a file in a repository with nothing to configure, and the next run fails in a way that looks
+   * like this one.
+   *
+   * The workspace branch is kept because it is the most common cause of "nothing here": a command run at a monorepo root
+   * sees a package.json it can read and a tree with no framework in it.
+   */
   [DiagnosticCode.FrameworkNotDetected]: {
     severity: DiagnosticSeverity.Error,
-    describe: (facts) => ({
-      explanation: `No Cypress configuration was found in ${facts.root}.`,
-      remediation: configurationRemedy(facts),
-    }),
+    describe: (facts) =>
+      facts.workspaces.length === 0
+        ? {
+            explanation: `No Cypress project was found in ${facts.root}: no Cypress configuration, dependency, installation or cypress directory.`,
+            remediation:
+              "Run this command in the directory that contains your Cypress tests, or add Cypress and a Cypress configuration to this project.",
+          }
+        : {
+            explanation: `No Cypress project was found in ${facts.root}, which declares workspaces (${listOf(facts.workspaces)}).`,
+            remediation:
+              "Run the command from the package directory that contains the Cypress project, rather than from the workspace root.",
+          },
   },
 
   [DiagnosticCode.ConfigurationMissing]: {
@@ -318,8 +376,13 @@ export const GUIDANCE: Readonly<Record<DiagnosticCode, Guidance>> = {
         };
       }
 
+      // Reached only when detection selected this code with no Cypress evidence at all. That is a defect in the caller
+      // rather than a condition of the project, so the sentence stays truthful and general instead of claiming a
+      // situation the facts do not describe — but it is phrased to remain correct if a future caller does exactly this.
       return {
-        explanation: `No Cypress configuration file was found in ${facts.root}.`,
+        explanation: hasCypressEvidence(facts)
+          ? `A Cypress project was found in ${facts.root}, but no Cypress configuration file.`
+          : `No Cypress configuration file was found in ${facts.root}.`,
         remediation: configurationRemedy(facts),
       };
     },

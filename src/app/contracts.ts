@@ -6,7 +6,8 @@
  *
  * Almost every member here is a seam for something a test cannot otherwise control. That is the rule: an option exists
  * because the thing it replaces is a property of the *machine* — an environment, a stream, a repository file, a runtime,
- * a PATH, a declared range — and a test that exercised the real one would be testing the CI image rather than the code.
+ * a PATH, a declared range, a filesystem — and a test that exercised the real one would be testing the CI image rather
+ * than the code.
  *
  * `logLevel` is the exception and is here for a different reason: it is an input a command parsed, passed to the factory
  * so validation happens once at the boundary rather than in every caller. It is not a seam and nothing is substituted by
@@ -14,6 +15,27 @@
  *
  * Nothing here is a feature flag. No option changes behaviour a user can rely on, and none of them may be set by a caller
  * outside a test without raising the question of what the build actually supports.
+ *
+ * ## Why `writeProbe` is the last seam in the file, and why it looks different
+ *
+ * The other seams replace a source of *facts*: a runtime version, a PATH, a filesystem, an environment. A caller supplies
+ * a fake and the check downstream reads whatever it says. `writeProbe` is a source of *effects* — the only member of the
+ * application that writes without a command having asked it to — and the seam has to be honest about that in a way the
+ * others do not.
+ *
+ * Two consequences worth stating once, because both surprise a reviewer:
+ *
+ * - **A fake probe owns its own cleanup.** The assembler builds a ledger and sweeps it on `dispose`, but the ledger only
+ *   tracks paths the *real* probe created. A test that supplies a fake and then asserts "the application left no files
+ *   behind" is asserting against the fake's behaviour, not the assembly's — the same rule `repository` already follows,
+ *   where a fake that ignores `close()` gets no cleanup from the assembler either. Consistency is not the same as
+ *   coverage: if a test needs to prove the real probe cleans up, it must run the real probe.
+ *
+ * - **Supplying a probe does not disable the write path.** The check that reads `facts.output` will call whatever this
+ *   member provides, and the verdict it produces flows through the same `QAT-H` codes and the same severity ladder.
+ *   A fake that always reports `writable` is how the "unwritable" branch of the report is driven without a permissions
+ *   dance on the CI filesystem, and a fake that reports `unverifiable` is how the "we could not establish this" row is
+ *   tested without a disk that intermittently fails under load. Both are legitimate; neither is a feature.
  */
 import type { DestinationStream } from "pino";
 
@@ -22,6 +44,7 @@ import type {
   ExecutableLocator,
   FileInspector,
   RuntimeProbe,
+  WriteProbe,
 } from "../core/application/ports.js";
 // The widened name. The runtime-era alias still exists in `core/compatibility` so that call sites in flight keep
 // compiling, but the type this option carries is a statement about a version — whoever owns it — and the seam is named
@@ -105,4 +128,36 @@ export interface ApplicationOptions {
    * put it back. Same reasoning as `executables`: a real filesystem makes the suite a test of the machine.
    */
   readonly files?: FileInspector;
+
+  /**
+   * Replaces the write probe, so a test does not depend on the CI filesystem's permissions.
+   *
+   * Same shape as every other seam above, and the same rule: it substitutes a *source*, not a decision. Whether a
+   * directory counts as writable, whether a probe that left a file behind is loud enough, whether the reason attached to
+   * a `not-writable` outcome is one the guidance catalogue can render — all of that lives in the implementation, the
+   * classifier and the guidance table. Substituting the port cannot change any of it; it can only change which filesystem
+   * those rules are applied to.
+   *
+   * A fake is four objects, one per outcome, because that is the whole vocabulary:
+   *
+   *     { probe: async () => ({ outcome: "writable", attempts: 1 }) }
+   *     { probe: async () => ({ outcome: "not-writable", errno: "EACCES", attempts: 1 }) }
+   *     { probe: async () => ({ outcome: "not-writable", errno: "ETIMEDOUT", attempts: 1 }) }
+   *     { probe: async () => ({ outcome: "left-behind", path: "/tmp/x", reason: "unlink-not-effective" }) }
+   *
+   * The third of those is worth highlighting: `ETIMEDOUT` is how "the probe never reached a conclusion" is reached, and
+   * the classifier maps it to `unverified` — a warning, not a failure. That branch is otherwise only reachable by
+   * constructing a filesystem that hangs for two seconds, which is a test nobody writes and a behaviour nobody tests. A
+   * literal errno is the cheaper path to the same coverage, and it proves the same thing about the report.
+   *
+   * The fourth — `left-behind` — is the one outcome where supplying a fake is not merely convenient. The real probe's
+   * cleanup runs through a ledger this assembler owns, so a fake's leftovers are its own business; a test that wants to
+   * assert on what the assembly does with debris should let the real probe leave a file behind on a real temporary
+   * directory, because that is the only configuration where the assembly's ledger is doing the tracking.
+   *
+   * There is deliberately no option for the ledger. It is not a seam — it is a collaborator the assembler owns and the
+   * only thing that can make "we always clean up" true instead of aspirational. Replacing it would be replacing the
+   * guarantee the probe exists to provide.
+   */
+  readonly writeProbe?: WriteProbe;
 }

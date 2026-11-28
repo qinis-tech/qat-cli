@@ -61,6 +61,7 @@ import {
   type ExecutableLocator,
   type FileInspector,
   type RuntimeProbe,
+  type WriteProbe,
 } from "~/core/application/ports.js";
 // The widened name. This fake stands in for an assembly that produces one value of this shape, whatever owns the
 // requirement it describes — so naming the runtime-era alias here would put a deprecated spelling in the fixture every
@@ -134,6 +135,15 @@ export interface FakeApplicationOptions {
    * about a real file — see the note on the member itself.
    */
   readonly files?: FileInspector;
+
+  /**
+   * Replaces the write probe. Supply one to exercise a refusal, a timeout, or a leftover the sweep could not remove.
+   *
+   * The default reports `writable` — see the note on the member itself — which is the case that lets a live doctor run
+   * pass without the fixture's opinion appearing in the report. Anything else is a test that is saying "this directory
+   * behaves badly" and needs to say it explicitly.
+   */
+  readonly writeProbe?: WriteProbe;
 }
 
 /**
@@ -248,12 +258,41 @@ export function fakeApplication(
      * target that does not exist. `readPrefix` resolves an empty array for the same reason it exists at all — it is a
      * bounded read, and zero bytes is the honest answer when there is no file.
      *
+     * `canList` resolves `false` for every path, which is not a default but a consequence: nothing can be enumerated in a
+     * directory that is not there, and `inspect` above already reports that nothing is there. A fixture whose `inspect`
+     * said "no such path" and whose `canList` said "yes, you can list it" would be describing a filesystem that cannot
+     * exist, and the inconsistency would surface as a bug report about whichever member the reader happened to trust.
+     *
      * Asynchronous, matching the port, so a caller cannot forget an `await` the implementation requires.
      */
     files: options.files ?? {
       inspect: () => Promise.resolve(undefined),
       resolveRealPath: (path) => Promise.resolve(path),
       readPrefix: () => Promise.resolve(new Uint8Array(0)),
+      canList: () => Promise.resolve(false),
+    },
+
+    /**
+     * Evidence, like the four above, and for the same reason: a doctor run calls this as a matter of course, so a
+     * trap would fire on a correct call.
+     *
+     * Two things are worth stating, because this is the only evidence member whose *real* implementation writes:
+     *
+     * - **The default creates nothing.** It is a promise that resolves `writable`, not a probe that ran. The fixture
+     *   touches no filesystem, leaves no debris, and cannot be responsible for a leftover a test did not set up — the
+     *   last of which would be a `DIR_PROBE_LEFTOVER` finding produced by a fake.
+     *
+     * - **`writable` is the quiet case, not a claim about the machine.** The parallel with `executables` "finding" every
+     *   command and `environment` reporting every variable `set` is exact: a fixture that reported every directory
+     *   unwritable would emit an advisory (or worse) in every lifecycle test, and the reader would be looking at the
+     *   fixture's opinion rather than at the code's. A test that needs a refusal supplies its own probe through
+     *   `FakeApplicationOptions.writeProbe`.
+     *
+     * `attempts: 1` is the port's required field, not a count of anything — there is no attempt loop here to count. The
+     * value exists so the outcome object is shape-complete; a test that asserted on it would be asserting on a literal.
+     */
+    writeProbe: options.writeProbe ?? {
+      probe: () => Promise.resolve({ outcome: "writable", attempts: 1 }),
     },
 
     /**
