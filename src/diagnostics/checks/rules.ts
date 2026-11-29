@@ -46,21 +46,24 @@
  * Both halves of the pair therefore consume one decided verdict, taken from one capture of one file. Neither re-reads the
  * tree, and the detection codes those three conditions produced remain in the diagnosis for every other consumer.
  *
- * ## Why nine checks are not defined in this file
+ * ## Why eleven checks are not defined in this file
  *
  * Because their comparisons have real branches, and a branch that lives inside a map literal is a branch nobody tests in
  * isolation. The runtime pair has a floor, a ceiling, gap alternatives, pre-release admission and three unreadable states;
  * the package-manager check has seven conditions that each send a reader somewhere different; the Cypress configuration
  * pair has ten location reasons and six validation gaps; QAT's own configuration pair has six inspection states and eleven
  * codes between them; the environment pair has a selection with three possible origins, a profile that can fail in five
- * ways and references that can fail in four more. All nine live in `./rules/*.js` and are registered here, so this file
- * keeps its single job: decide *which* questions exist, in *what* order, under *which* identifier.
+ * ways and references that can fail in four more; and the output pair reads a three-state writability verdict whose two
+ * advisory branches — writable-but-outside-the-project, and not established — would each have been an `if` nobody wrote.
+ * All eleven live in `./rules/*.js` and are registered here, so this file keeps its single job: decide *which* questions
+ * exist, in *what* order, under *which* identifier.
  *
  * File names in `./rules/` are not uniform, and the difference is deliberate rather than drift: the two Cypress rules are
  * named `-discovery` and `-validity` because that pair was named together, while QAT's second rule is `-schema` because
- * what it validates is a schema. A rule's file name is a note to the next reader, not an address the compiler checks —
- * what the compiler checks is that this import names a real module and a real export, which is exactly how the mismatch
- * this file briefly had was caught.
+ * what it validates is a schema, and the two output rules are `directory-*` because the module that produced their
+ * verdicts is. A rule's file name is a note to the next reader, not an address the compiler checks — what the compiler
+ * checks is that this import names a real module and a real export, which is exactly how the mismatch this file briefly
+ * had was caught.
  *
  * ## Why the package manager is one check and not seven
  *
@@ -91,6 +94,19 @@
  * profile that failed the schema, so their presence is not a fact about the project — and the runner says exactly that by
  * skipping the second check with a named cause. The alternative, judging references out of a profile we could not parse,
  * would produce findings about a document we never read.
+ *
+ * ## Why the output pair is two checks and not one with a target
+ *
+ * The two directories are not a ladder and not a pair of questions with a precondition between them: they are one
+ * question, asked twice about two paths, with two different *requirements*. Reports are what a run exists to produce,
+ * so the report check is required for every invocation. Evidence capture can be switched off entirely, and when it is,
+ * the evidence check is not registered at all. One check taking a target parameter would have to encode that difference
+ * in prose, and two genuinely different questions would then share one heading in the report — with one severity that is
+ * wrong for one of them.
+ *
+ * Both consume the same `output` fact group from one probe pass, so they cannot disagree about the filesystem; they can
+ * disagree about whether the reader needs to hear it, which is exactly the distinction the separate identifiers exist to
+ * express.
  *
  * ## Absence is a pass, and whose decision that is
  *
@@ -137,9 +153,10 @@ import {
   type CheckFacts,
   type CheckVerdict,
 } from "./contracts.js";
-import { unwritableFinding } from "./guidance.js";
 import { cypressConfigDiscoveryCheck } from "./rules/cypress-config-discovery.js";
 import { cypressConfigValidityCheck } from "./rules/cypress-config-validity.js";
+import { evidenceDirectoryCheck } from "./rules/directory-evidence.js";
+import { reportDirectoryCheck } from "./rules/directory-reports.js";
 import { environmentProfileCheck } from "./rules/environment-profile.js";
 import { environmentVariablesCheck } from "./rules/environment-variables.js";
 import {
@@ -485,54 +502,30 @@ const BY_ID: Readonly<Record<CheckId, Omit<CheckDefinition, "id">>> = {
    */
   [CheckId.EnvironmentVariablesPresent]: withoutId(environmentVariablesCheck),
 
-  [CheckId.ReportsWritable]: {
-    category: CheckCategory.OutputPermissions,
-    title: "Reports directory writable",
-    purpose:
-      "A run that cannot write its report has produced nothing a pipeline can use, and finding out at the end costs the whole run.",
-    procedure:
-      "Reports whether the resolved reports directory accepts a write.",
-    requires: [FactGroup.Output],
-    precondition: CheckId.QatConfigurationLoadable,
-    severity: CheckSeverity.Error,
-    scenarios: [
-      "output.reports-writable.writable",
-      "output.reports-writable.unwritable",
-    ],
-    evaluate: (facts) => {
-      const { reports } = present(facts.output);
+  /**
+   * Registered from the rule module because it stopped being a two-line body.
+   *
+   * It used to read `reports.writable` — a boolean, and one `if`. `OutputTarget` is now a three-state fact
+   * (`writable | unwritable | unverified`) with a classified reason attached, and "writable, but it resolves outside the
+   * project" is a warning that has to be reported rather than swallowed. That `switch` does not belong inside a map
+   * literal, and neither does its sibling's.
+   *
+   * The precondition is load-bearing rather than decorative: a configuration that could not be read declares no output
+   * directories, so the check would otherwise probe the documented defaults while the real paths sat unread in a broken
+   * file — a green row about a directory the user never configured. It also keeps the pair in step with the two
+   * configuration checks above it, which is where the reader's attention belongs when this row is absent.
+   */
+  [CheckId.ReportsWritable]: withoutId(reportDirectoryCheck),
 
-      // `unwritableFinding` rather than `healthFinding`: one code covers both directories, so the check supplies the path it
-      // probed instead of letting the message guess between two targets.
-      return reports.writable
-        ? PASS
-        : { verdict: "fail", finding: unwritableFinding(reports) };
-    },
-  },
-
-  [CheckId.EvidenceWritable]: {
-    category: CheckCategory.OutputPermissions,
-    title: "Evidence directory writable",
-    purpose:
-      "Evidence is the part of a run a report links to, and it is written to a different path from the report — so it can fail while the report succeeds.",
-    procedure:
-      "Reports whether the resolved evidence directory accepts a write.",
-    requires: [FactGroup.Output],
-    precondition: CheckId.QatConfigurationLoadable,
-    severity: CheckSeverity.Error,
-    scenarios: [
-      "output.evidence-writable.writable",
-      "output.evidence-writable.unwritable",
-      "output.evidence-writable.reports-usable-evidence-not",
-    ],
-    evaluate: (facts) => {
-      const { evidence } = present(facts.output);
-
-      return evidence.writable
-        ? PASS
-        : { verdict: "fail", finding: unwritableFinding(evidence) };
-    },
-  },
+  /**
+   * The second half of the pair. Separate because evidence can be switched off entirely and reports cannot.
+   *
+   * Both consume the same `output` fact group from one probe pass, so they cannot disagree about the filesystem — they can
+   * disagree about whether the reader needs to hear it, which is exactly the distinction the separate identifiers exist to
+   * express. The scenario list includes the case that only makes sense as a pair: a report directory that is usable while
+   * the evidence directory is not.
+   */
+  [CheckId.EvidenceWritable]: withoutId(evidenceDirectoryCheck),
 };
 
 /**

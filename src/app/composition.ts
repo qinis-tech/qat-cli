@@ -24,8 +24,8 @@
  * The same is true of the filesystem helpers a *workflow* uses: detection, the path resolver and the configuration
  * inspector all call stateless functions directly, and none of them needs an assembly decision.
  *
- * What *is* adapted here is only what a port's shape requires. The port has eleven members; eight need an adaptation and
- * three need none, and those eight fall into four kinds:
+ * What *is* adapted here is only what a port's shape requires. The port has twelve members; eight need an adaptation and
+ * four need none, and those eight fall into four kinds:
  *
  * | Port member | Implementation | Adaptation |
  * | --- | --- | --- |
@@ -40,18 +40,24 @@
  * | `runtime.readNodeVersion()` | `createProcessRuntime()` | **None** — the factory *is* the implementation |
  * | `executables.locateExecutable(command)` | `createPathLocator()` | **None** — the factory's method carries the port's name |
  * | `files.inspect` / `resolveRealPath` / `readPrefix` | `createFileInspector()` | **None** — three methods named exactly as the port names them |
+ * | `writeProbe.probe(directory)` | `createWriteProbe(ledger)` | **None** — the factory's method carries the port's name, and its one collaborator is the ledger this file also owns |
  *
  * The rule worth keeping: **narrow a test seam, reshape an argument, translate a vocabulary, or compose a workflow —
  * and know which of them you are doing.** A member that needed none of them is assigned directly rather than wrapped for
  * symmetry, because an adapter with no translation in it is a second name for the same thing.
  *
+ * `writeProbe` is the twelve members' newest arrival and the first to need a *stateful* collaborator it does not own
+ * alone: the ledger is per-application because two applications in one process must not sweep each other's in-flight
+ * probes. It is also the only member whose `dispose` matters, which is why the teardown below sweeps it before the log
+ * buffer goes.
+ *
  * ## Why the health checks are not assembled here
  *
  * The catalogue is static data — a keyed table of definitions, each a pure function of the evidence it declared a need for
  * — so there is nothing for a factory to build and nothing to inject. What assembly supplies is the *evidence*: the
- * running interpreter, the range this build declares, the host's environment, the tool locator, the file inspector and the
- * configuration inspection. Injecting a requirement into a check would make every definition a closure over policy, and
- * then the same catalogue entry would behave differently depending on who constructed it.
+ * running interpreter, the range this build declares, the host's environment, the tool locator, the file inspector, the
+ * write probe and the configuration inspection. Injecting a requirement into a check would make every definition a
+ * closure over policy, and then the same catalogue entry would behave differently depending on who constructed it.
  *
  * ## Where the supported Node.js range comes from
  *
@@ -102,6 +108,29 @@
  * diagnosing. The one writer — `initialisation` — is deliberately a separate port, because a single object offering both
  * would make "which of these can change my repository" a question a reader has to answer from memory.
  *
+ * ## Where writability evidence comes from
+ *
+ * The *one* member that writes without a command having asked it to: proving that an output directory can be written to
+ * means writing to it, because every cheap alternative (mode bits, `access(…, W_OK)`) is confidently wrong under ACLs, on
+ * read-only mounts and when a quota is already exhausted.
+ *
+ * The capability is bounded on three sides. **By the port**: `WriteProbe` has one method, takes one directory and cannot
+ * create anything but its own probe file. **By the implementation**: `O_CREAT | O_EXCL`, an owner-only mode, a fixed
+ * payload, a deadline, and a verified removal. **By the ledger**: every path the implementation creates is registered the
+ * instant the file exists, so an aborted run still leaves cleanup machinery in possession of it — which is the reason a
+ * ledger is constructed here rather than inside the probe factory, and the reason `dispose` sweeps it.
+ *
+ * Three consequences worth stating as decisions:
+ *
+ * - **The ledger outlives the probe call.** Its `onLeftover` is wired to the assembly's logger, so a file that survives
+ *   cleanup reaches the reader at `error` level with the path they have to delete. That is the only place in this file
+ *   where a runtime failure is reported rather than returned, and it is deliberate: by the time a leftover exists, the
+ *   call that produced it has already returned a value the caller may be long past reading.
+ * - **One ledger per application.** A module-level singleton would let two applications in one process sweep each other's
+ *   in-flight probes, which turns a diagnostic into a race.
+ * - **The sweep runs before the logger flushes.** A sweep that fails logs an error, and that log entry is the one thing
+ *   telling the user about a file they now own — flushing first would drop it.
+ *
  * ## Where the configuration verdict comes from
  *
  * The doctor asks two questions about QAT's own configuration — can it be read, and does it conform to a schema we
@@ -129,10 +158,10 @@
  *
  * ## One seam per port, never one per object
  *
- * `executables` is the only test seam for tooling, `files` the only one for inspection, and `environmentReader` the only
- * one for host variables. An option for the implementation as well would let a caller swap the factory *without* swapping
- * the port, which is a configuration with no meaning: the port is what the workflow asks, and the implementation is what
- * it happens to have.
+ * `executables` is the only test seam for tooling, `files` the only one for inspection, `environmentReader` the only one
+ * for host variables and `writeProbe` the only one for writability. An option for the implementation as well would let a
+ * caller swap the factory *without* swapping the port, which is a configuration with no meaning: the port is what the
+ * workflow asks, and the implementation is what it happens to have.
  */
 
 import { join } from "node:path";
@@ -169,6 +198,7 @@ import type {
   FileInspector,
   ProjectDiscovery,
   RuntimeProbe,
+  WriteProbe,
 } from "../core/application/ports.js";
 import type { ProjectAssessment } from "../core/application/validation.js";
 // The widened name, because there is now only one. The runtime-era alias in `core/compatibility` survives only so that
@@ -184,7 +214,12 @@ import {
   type EnvironmentSource,
 } from "../core/environment/index.js";
 import { ErrorCode, InvalidArgumentError } from "../core/errors/index.js";
-import { createFileInspector, writeNewFile } from "../core/filesystem/index.js";
+import {
+  createFileInspector,
+  createProbeLedger,
+  createWriteProbe,
+  writeNewFile,
+} from "../core/filesystem/index.js";
 import {
   createLogger,
   isLogLevel,
@@ -315,6 +350,42 @@ export function createApplication(
 
   /** What is on disk, behind its read-only port. */
   const files: FileInspector = options.files ?? createFileInspector();
+
+  /**
+   * Every probe file this application creates, tracked from the moment it exists.
+   *
+   * Per-application rather than a module singleton, because two applications in one process must not sweep each other's
+   * in-flight probes — a shared ledger turns a diagnostic into a race. The `onLeftover` callback is the one place in this
+   * file where a runtime failure is *logged* rather than returned, and it is deliberate: by the time a leftover exists,
+   * the call that produced it has already returned a value the caller may be long past reading, so returning the fact has
+   * nowhere to go. Logging it at `error` level, with the path the user has to delete, is the only surface that reaches
+   * them.
+   *
+   * The default filesystem (`undefined`) is the real one. Writing `undefined` here rather than importing `defaultFileSystem`
+   * keeps that name inside `core/filesystem`, where it belongs: this file composes implementations, it does not re-export
+   * them.
+   */
+  const probeLedger = createProbeLedger(undefined, (leftover) => {
+    logger.error("A write probe file could not be removed.", {
+      path: leftover.path,
+      reason: leftover.reason,
+      ...(leftover.errno === undefined ? {} : { errno: leftover.errno }),
+    });
+  });
+
+  /**
+   * Proving that an output directory can be written to.
+   *
+   * Assigned directly rather than wrapped: `createWriteProbe`'s `probe` already takes a directory first and returns the
+   * port's four outcomes, because the port was shaped to match it — the same "no adaptation needed" position `runtime`,
+   * `executables` and `files` occupy, and the reason no adapter appears in the table above for this member.
+   *
+   * The implementation's optional second argument is a per-call timeout. It is deliberately invisible here: the deadline
+   * is a policy constant, not a decision a caller should make per probe, and a workflow that could pass `Infinity` would
+   * be a workflow that could hang a diagnostic.
+   */
+  const writeProbe: WriteProbe =
+    options.writeProbe ?? createWriteProbe(probeLedger);
 
   /**
    * One inspection per project root, for the lifetime of this application.
@@ -542,9 +613,9 @@ export function createApplication(
 
     // Compatibility and inspection evidence, exposed rather than combined: the probe answers "what is running", the
     // requirement answers "what is required", the reader answers "is this variable usable", the locator answers "where is
-    // the tool", and the inspector answers "what is actually on disk". Whoever gathers facts pairs them into the shapes a
-    // check reads, because that pairing is a gathering decision — this file supplies the inputs and takes no view on how a
-    // check shapes them.
+    // the tool", the inspector answers "what is actually on disk", and the write probe answers "can this directory be
+    // written to". Whoever gathers facts pairs them into the shapes a check reads, because that pairing is a gathering
+    // decision — this file supplies the inputs and takes no view on how a check shapes them.
     //
     // `environment` is a member of that list rather than something folded into `configuration`, for the reason the ports
     // file gives: the profile a project selects is a committed fact, and whether its references are present is the host's
@@ -554,6 +625,7 @@ export function createApplication(
     environment,
     executables,
     files,
+    writeProbe,
 
     async dispose(): Promise<void> {
       if (disposed) return;
@@ -565,6 +637,10 @@ export function createApplication(
       try {
         await repository.close();
       } finally {
+        // Sweep the ledger before the flush. A sweep that could not remove a file reports it through `onLeftover`, which
+        // writes to this logger at `error` — and that line is the only thing telling the user about a file they now own.
+        // Flushing first would drop it, and dropping it is the outcome the whole ledger exists to prevent.
+        await probeLedger.sweep();
         inspections.clear();
         logger.flush();
       }

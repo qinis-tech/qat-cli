@@ -102,6 +102,23 @@
  * "absent, and that is fine" and "absent, and this command cannot continue" are two codes. The alternative, a severity
  * function over facts, would move the same decision to every call site that remembered to pass the right flag.
  *
+ * ## Why the output state grew by two codes
+ *
+ * `OutputUnwritable` used to be the only output code, and it described a boolean: `writable` was true or false, and
+ * everything else about a directory was lost in the reduction. `OutputTarget` now carries three states —
+ * `writable | unwritable | unverified` — and one of them, the *unverified* one, cannot be a pass and cannot be a
+ * failure. It is reported, and it is reported quietly: `OutputUnverified` is that sentence.
+ *
+ * The `writable` state acquired a second code for the same reason: a directory that resolves through a symlink to a
+ * volume outside the project *is* writable, and stopping the run for it would be wrong, but staying silent about it
+ * would put files where a checkout of this repository never sees them. `OutputWriteOutsideProject` is that sentence,
+ * and it is a warning because the run will succeed.
+ *
+ * The remaining `writable` cases — `DIR_OK`, `DIR_MISSING_CREATABLE`, the rest — keep `PASS`. A pass that still says
+ * something would not be a pass. Reason-specific prose for the `unwritable` state stays on `OutputUnwritable` because
+ * the reason is already carried on the finding's evidence and a code per errno would fill the catalogue with rows that
+ * differ only in one clause.
+ *
  * ## Guarding evidence: extract the value, then test the parent
  *
  * Several entries below lift a value through an optional chain and then test both the value and the object it came
@@ -141,7 +158,7 @@ import {
   type PackageManagerName,
 } from "../../project/package-manager/index.js";
 
-import type { CheckFacts, OutputTarget } from "./contracts.js";
+import type { CheckFacts } from "./contracts.js";
 
 /**
  * One rendered message.
@@ -150,8 +167,8 @@ import type { CheckFacts, OutputTarget } from "./contracts.js";
  * condition in this table has a next step. Making it optional would let an entry ship without one and push an
  * `undefined` into a contract that requires a string — a mistake this type can prevent instead of a reviewer having to.
  *
- * `path` stays optional because it is genuinely not always known: two output checks share a code and only the caller
- * knows which directory failed, and a configuration that was never found has no path to print.
+ * `path` stays optional because it is genuinely not always known: the three output renderers share the shape below and
+ * only the caller knows which directory failed, and a configuration that was never found has no path to print.
  */
 interface HealthText {
   readonly explanation: string;
@@ -181,8 +198,8 @@ function fileOf(facts: CheckFacts): string {
 /**
  * The `path` clause for an entry, omitted when there is no file to name.
  *
- * Replaces the repeated `...(facts.configuration === undefined ? {} : { path: … })` spread, which appeared eleven times in
- * this section and would have become eleven opportunities to forget the guard.
+ * Replaces the repeated `...(facts.configuration === undefined ? {} : { path: … })` spread, which appeared eleven times
+ * in this section and would have become eleven opportunities to forget the guard.
  */
 function pathOf(facts: CheckFacts): { path?: string } {
   const configuration = facts.configuration;
@@ -229,7 +246,6 @@ function inspectionOf(facts: CheckFacts): EnvironmentInspection | undefined {
  * this is the last place before it becomes a line in a report that may be attached to a public issue.
  */
 const SAFE_VARIABLE_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
-
 function variableNamesByReason(
   facts: CheckFacts,
   reason: VariableStatus["reason"],
@@ -278,7 +294,6 @@ const PROFILE_NAME = /^[a-z][a-z0-9-]*$/;
  * described instead of quoted.
  */
 const SAFE_TOKEN = /^[A-Za-z0-9@._+-]{1,64}$/;
-
 function isQuotable(value: string | undefined): value is string {
   return value !== undefined && SAFE_TOKEN.test(value);
 }
@@ -286,9 +301,9 @@ function isQuotable(value: string | undefined): value is string {
 /**
  * Renders an inline code span.
  *
- * Exists because a backtick inside a template literal must be escaped, and doing that inline several times is how
- * four of the remediations below once ended up with unbalanced quotes — and, in two cases, with a truncated flag that
- * made the printed command fail when pasted. One function, one escape, and every command in this file is built the same
+ * Exists because a backtick inside a template literal must be escaped, and doing that inline several times is how four
+ * of the remediations below once ended up with unbalanced quotes — and, in two cases, with a truncated flag that made
+ * the printed command fail when pasted. One function, one escape, and every command in this file is built the same
  * way.
  */
 function inlineCode(text: string): string {
@@ -395,7 +410,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * The condition could not be established.
    *
@@ -436,7 +450,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * The project's framework release needs a runtime QAT's own requirement does not describe.
    *
@@ -470,14 +483,12 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   // ───────────────────────────────────────────────────────────────────────────
   // Package manager
   //
   // Eight entries for eight fixes. Every one says what was found and what to do about it, in the reader's vocabulary:
   // no sentence says "inconsistent state" when it can say "two lockfiles, delete the one you do not use".
   // ───────────────────────────────────────────────────────────────────────────
-
   /**
    * Nothing identifies the manager: no lockfile, no `packageManager` field.
    *
@@ -493,7 +504,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
         "Declare one in the packageManager field, or commit the lockfile your project installs with.",
     }),
   },
-
   /**
    * Something was declared, but it cannot be used as written.
    *
@@ -542,7 +552,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * The project installs with a manager outside the supported policy.
    *
@@ -565,7 +574,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * Two or more managers are implicated.
    *
@@ -593,7 +601,7 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       }
       // The leading space belongs inside the value: the clause is spliced directly after the filename list, and a
       // missing space there produces "pnpm-lock.yaml, package-lock.json(npm, pnpm)".
-      const namedBy = managers.length === 0 ? "" : ` (${listOf(managers)})`;
+      const namedBy = managers.length === 0 ? "" : `(${listOf(managers)})`;
       return {
         explanation: `The project contains lockfiles for more than one package manager: ${listOf(lockfiles)}${namedBy}. QAT cannot tell which one your CI installs from.`,
         remediation:
@@ -601,7 +609,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * The manager is identified and supported, but its binary is not on PATH.
    *
@@ -609,8 +616,9 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
    * Both are given because the correct one depends on how the reader manages their toolchain, and a single answer would
    * be wrong for half of them.
    *
-   * The Corepack route is only printed when the manager's name is known. `corepack prepare the manager --activate` is a
-   * command that fails when pasted, and a remediation that cannot be run is worse than one that is merely incomplete.
+   * The Corepack route is only printed when the manager's name is known. `corepack prepare <name> --activate` is a
+   * command that fails when pasted with a truncated flag, and a remediation that cannot be run is worse than one that
+   * is merely incomplete.
    */
   [HealthCode.PackageManagerExecutableMissing]: {
     severity: DiagnosticSeverity.Warning,
@@ -629,13 +637,12 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * The binary answered, and its version disagrees with what the project declared.
    *
-   * The expectation and its provenance are both printed, because "wrong version" without saying *whose* version sends the
-   * reader to the wrong file. The pin and the engines range are different documents, and only the one that decided the
-   * outcome is quoted.
+   * The expectation and its provenance are both printed, because "wrong version" without saying *whose* version sends
+   * the reader to the wrong file. The pin and the engines range are different documents, and only the one that decided
+   * the outcome is quoted.
    */
   [HealthCode.PackageManagerVersionMismatch]: {
     severity: DiagnosticSeverity.Warning,
@@ -663,13 +670,12 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * A version was expected and none could be read.
    *
-   * Indeterminate, not a failure: the toolchain answered oddly, which is not the project's fault and must not be reported
-   * as though it were. The reason is named because "timed out" and "printed nothing usable" are different mornings for
-   * whoever has to debug it.
+   * Indeterminate, not a failure: the toolchain answered oddly, which is not the project's fault and must not be
+   * reported as though it were. The reason is named because "timed out" and "printed nothing usable" are different
+   * mornings for whoever has to debug it.
    */
   [HealthCode.PackageManagerVersionUnverified]: {
     severity: DiagnosticSeverity.Warning,
@@ -702,13 +708,12 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * The manager is fine; the installation never happened.
    *
    * The one entry in this group that names the command, because the reader's next action is exactly one command and
-   * guessing it is where people install with the wrong tool. The command comes from policy, so it is the invocation that
-   * respects the committed lockfile rather than one that rewrites it.
+   * guessing it is where people install with the wrong tool. The command comes from policy, so it is the invocation
+   * that respects the committed lockfile rather than one that rewrites it.
    */
   [HealthCode.PackageManagerNotInstalled]: {
     severity: DiagnosticSeverity.Warning,
@@ -722,12 +727,11 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * Dependencies exist, and a different tool created them.
    *
-   * Worth its own code and a warning: everything looks installed, so the failure surfaces later as a resolution error that
-   * names a package nobody edited. Naming both managers is the whole value of the message.
+   * Worth its own code and a warning: everything looks installed, so the failure surfaces later as a resolution error
+   * that names a package nobody edited. Naming both managers is the whole value of the message.
    */
   [HealthCode.PackageManagerForeignInstall]: {
     severity: DiagnosticSeverity.Warning,
@@ -750,24 +754,64 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   // ───────────────────────────────────────────────────────────────────────────
   // Output
+  //
+  // Three entries for three outcomes of one question. `OutputUnwritable` describes a directory the probe refused;
+  // `OutputUnverified` describes one it could not decide about, and is a warning because an unanswered question must
+  // neither block nor pass; `OutputWriteOutsideProject` describes one it accepted and which will write somewhere a
+  // checkout will not see. Each is its own code because each has its own severity, and severity is a property of the
+  // code — a check that re-decided this would drift from the catalogue within a release.
+  //
+  // None of the three decides which directory failed: the shared renderers below take the target and pass its path
+  // through, because a check that said "the reports directory" while the evidence directory was the problem would send
+  // a reader to fix something that is fine.
   // ───────────────────────────────────────────────────────────────────────────
-
   [HealthCode.OutputUnwritable]: {
     severity: DiagnosticSeverity.Error,
     describe: () => ({
       // Deliberately does not name a directory. One code covers both output paths, and the check that raised it knows
       // which one it was about — so the path is supplied by the caller (`unwritableFinding`) rather than guessed here
-      // from a facts object that holds both. A message that said "the reports directory" while the evidence directory
-      // was the problem would be worse than saying nothing.
+      // from a facts object that holds both. Reason-specific prose also lives on the finding's evidence, not here: a
+      // code per errno would fill the catalogue with rows that differ in one clause.
       explanation: "The configured output directory cannot be written to.",
       remediation:
         "Choose a writable output directory, or correct the permissions on it.",
     }),
   },
-
+  /**
+   * The probe did not establish whether the directory can be written to.
+   *
+   * Warning, never a pass and never a failure. The reasons that land here are a probe that exceeded its deadline and a
+   * probe that policy forbade — two conditions with the same shape, neither of which is a defect in the project. "Run
+   * again" is the honest remediation because the deadline is the one case where a second attempt really can decide.
+   */
+  [HealthCode.OutputUnverified]: {
+    severity: DiagnosticSeverity.Warning,
+    describe: () => ({
+      explanation:
+        "QAT could not establish whether the configured output directory can be written to.",
+      remediation:
+        "Run the command again. If the write probe is disabled by policy in this environment, this check cannot decide — that is not a failure, but it is not a pass either.",
+    }),
+  },
+  /**
+   * The directory is writable and resolves outside the project.
+   *
+   * Warning, not error: files will be written successfully, which is the thing a run needs. The reason this is reported
+   * at all is that a checkout of the repository will not contain them, and a CI step that collects artefacts relative
+   * to the project root will look in the wrong place. Naming the fact is the entire value of the message — a reader who
+   * already knows about the mount can ignore it, and a reader who does not has just learned why their report is empty.
+   */
+  [HealthCode.OutputWriteOutsideProject]: {
+    severity: DiagnosticSeverity.Warning,
+    describe: () => ({
+      explanation:
+        "The configured output directory can be written to, but it resolves outside the project root.",
+      remediation:
+        "Files written there will not appear in a checkout of this project, and artefact collection that assumes the project root will miss them. If this mount is intentional, nothing needs to change; otherwise point the output directory at a relative path inside the project.",
+    }),
+  },
   // ───────────────────────────────────────────────────────────────────────────
   // Configuration — QAT's own file
   //
@@ -779,13 +823,12 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
   // None of them quotes the file. A line of a configuration file can hold an environment value, and a schema message can
   // echo one; findings print paths, kinds and line numbers, and point at the command that will print the rest.
   // ───────────────────────────────────────────────────────────────────────────
-
   /**
    * No configuration, and that is fine.
    *
    * Information, not a warning: the documented defaults are the product's intended behaviour for a project that never
-   * ran `qat init`, and marking a normal state as a problem is how a doctor teaches people to ignore it. The remediation
-   * says the file is optional in as many words, because "create one" would imply otherwise.
+   * ran `qat init`, and marking a normal state as a problem is how a doctor teaches people to ignore it. The
+   * remediation says the file is optional in as many words, because "create one" would imply otherwise.
    */
   [HealthCode.ConfigurationMissing]: {
     severity: DiagnosticSeverity.Information,
@@ -795,7 +838,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       remediation: `Nothing to do if the defaults suit you. To choose your own settings, create a file with ${inlineCode("qat init")} and commit it.`,
     }),
   },
-
   /**
    * No configuration, and this command cannot proceed.
    *
@@ -810,7 +852,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       remediation: `Create one with ${inlineCode("qat init")}, commit it, then run the command again.`,
     }),
   },
-
   /**
    * Present, and not readable.
    *
@@ -837,7 +878,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * Present, readable, and not JSON.
    *
@@ -866,7 +906,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * Present, readable, and carrying nothing.
    *
@@ -883,7 +922,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       ...pathOf(facts),
     }),
   },
-
   /**
    * Larger than QAT will read.
    *
@@ -909,7 +947,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * The declared schema version is outside the set this release understands.
    *
@@ -942,7 +979,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * The version field itself is missing or not a number.
    *
@@ -961,7 +997,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       ...pathOf(facts),
     }),
   },
-
   /**
    * The framework identifier is not one this release can run.
    *
@@ -977,7 +1012,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       ...pathOf(facts),
     }),
   },
-
   /**
    * An output path is absolute, escapes the project, or is otherwise not portable.
    *
@@ -997,13 +1031,12 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * The file parsed and the schema rejected one or more fields.
    *
-   * The field paths are listed and nothing else: a value that failed validation is precisely the value a diagnostic must
-   * not repeat, and the schema's own message can quote it. The command that prints the full detail is given so the reader
-   * can decide how much to disclose and where.
+   * The field paths are listed and nothing else: a value that failed validation is precisely the value a diagnostic
+   * must not repeat, and the schema's own message can quote it. The command that prints the full detail is given so the
+   * reader can decide how much to disclose and where.
    */
   [HealthCode.ConfigurationSchemaInvalid]: {
     severity: DiagnosticSeverity.Error,
@@ -1021,7 +1054,7 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       // when a ternary and a template literal met on one long line.
       const firstExpected = issues[0]?.expected;
       const expectation =
-        firstExpected === undefined ? "" : ` (expected ${firstExpected})`;
+        firstExpected === undefined ? "" : `(expected ${firstExpected})`;
       return {
         explanation: `${fileOf(facts)} does not match the configuration schema. Rejected: ${listOf(paths)}${expectation}.`,
         remediation: `Correct the listed fields and run the command again. ${inlineCode("qat doctor --format json")} reports every rejected field with what the schema expected; the file is never modified.`,
@@ -1029,7 +1062,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   // ───────────────────────────────────────────────────────────────────────────
   // Environment — the selected profile inside QAT's own configuration
   //
@@ -1045,7 +1077,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
   // so one condition cannot be reported as two different codes by two call sites — the same rule the configuration
   // entries follow.
   // ───────────────────────────────────────────────────────────────────────────
-
   /**
    * Nothing was selected, and this command does not need a selection.
    *
@@ -1067,7 +1098,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * Nothing was selected, and this command cannot run without one.
    *
@@ -1088,7 +1118,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * Something was selected and it is not usable.
    *
@@ -1119,7 +1148,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * A name was selected and no such profile is declared.
    *
@@ -1148,7 +1176,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * The configuration's own default names a profile that does not exist.
    *
@@ -1180,12 +1207,12 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * The profile exists and the schema rejected it.
    *
-   * Field paths only. A profile holds variable *references* and URLs, and a rejected value from either is the last thing
-   * a finding should repeat — a base URL can carry credentials, which is why the schema refuses them in the first place.
+   * Field paths only. A profile holds variable *references* and URLs, and a rejected value from either is the last
+   * thing a finding should repeat — a base URL can carry credentials, which is why the schema refuses them in the first
+   * place.
    */
   [HealthCode.EnvironmentProfileInvalid]: {
     severity: DiagnosticSeverity.Error,
@@ -1200,7 +1227,7 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       const expectation =
         issues[0]?.expected === undefined
           ? ""
-          : ` (expected ${issues[0].expected})`;
+          : `(expected ${issues[0].expected})`;
       return {
         explanation:
           fields.length === 0
@@ -1211,13 +1238,12 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * The profile is valid, and a path it declares is not usable.
    *
-   * Field paths are named and the declared values are not: a path on a developer machine routinely contains a username,
-   * and one that escapes the project routinely contains somebody else's directory names. The fix is a shape, so the
-   * shape is what the remediation shows.
+   * Field paths are named and the declared values are not: a path on a developer machine routinely contains a
+   * username, and one that escapes the project routinely contains somebody else's directory names. The fix is a shape,
+   * so the shape is what the remediation shows.
    */
   [HealthCode.EnvironmentPathInvalid]: {
     severity: DiagnosticSeverity.Error,
@@ -1236,7 +1262,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * A variable the profile marks as required is not set.
    *
@@ -1244,7 +1269,8 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
    * layer structurally cannot do, and asking for it in a bug report would be the second.
    *
    * The remediation says in as many words that QAT never reads the value, because a reader who suspects otherwise will
-   * hesitate before exporting a credential — and hesitating is where people start pasting tokens into configuration files.
+   * hesitate before exporting a credential — and hesitating is where people start pasting tokens into configuration
+   * files.
    */
   [HealthCode.EnvironmentVariableMissing]: {
     severity: DiagnosticSeverity.Error,
@@ -1265,13 +1291,12 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * A referenced variable is not set, and the profile does not say whether it must be.
    *
-   * Warning, and deliberately not an error. The catalogue's rule is that a missing variable blocks only when the profile
-   * explicitly requires it; where nothing states the requirement, the honest answer is "I could not establish this" —
-   * which is reported, and is neither a pass nor a failure.
+   * Warning, and deliberately not an error. The catalogue's rule is that a missing variable blocks only when the
+   * profile explicitly requires it; where nothing states the requirement, the honest answer is "I could not establish
+   * this" — which is reported, and is neither a pass nor a failure.
    *
    * The remediation asks for the declaration rather than for the value. Fixing the ambiguity is what makes the next run
    * able to give a real answer, and it costs one word in a file the reader already owns.
@@ -1295,7 +1320,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * A variable the profile requires is set to nothing.
    *
@@ -1320,13 +1344,12 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * A referenced variable is set to nothing, and the profile does not say whether it must be.
    *
    * Warning, for the same reason as its missing counterpart. Kept apart from it because "empty" is evidence about the
-   * environment a reader can act on immediately, while "missing" may mean the variable is supplied by something that has
-   * not run yet.
+   * environment a reader can act on immediately, while "missing" may mean the variable is supplied by something that
+   * has not run yet.
    */
   [HealthCode.EnvironmentVariableBlankUnconfirmed]: {
     severity: DiagnosticSeverity.Warning,
@@ -1344,12 +1367,11 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * A reference reads from a source QAT does not approve.
    *
-   * Error, not warning. A reference whose source QAT will not read is not an environmental condition the reader can live
-   * with — it is a declaration QAT will never honour, and the run that follows will fail on a variable that looks
+   * Error, not warning. A reference whose source QAT will not read is not an environmental condition the reader can
+   * live with — it is a declaration QAT will never honour, and the run that follows will fail on a variable that looks
    * declared. Only one source is approved, and the remediation shows the shape rather than describing it.
    */
   [HealthCode.EnvironmentVariableSourceUnapproved]: {
@@ -1372,13 +1394,12 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * A declared name cannot be passed to a child process faithfully.
    *
-   * Its own code because it is a different act: the variable may well be set, and QAT still cannot deliver it. Names are
-   * printed only when they pass the portable-name pattern — which, for this code, they by definition do not — so the
-   * sentence describes the shape instead of quoting what was typed.
+   * Its own code because it is a different act: the variable may well be set, and QAT still cannot deliver it. Names
+   * are printed only when they pass the portable-name pattern — which, for this code, they by definition do not — so
+   * the sentence describes the shape instead of quoting what was typed.
    */
   [HealthCode.EnvironmentVariableNameInvalid]: {
     severity: DiagnosticSeverity.Error,
@@ -1400,13 +1421,12 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * Presence could not be established.
    *
    * Warning, never a pass. "I could not look" and "it is not set" lead a reader to different places, and collapsing them
-   * is how a diagnostic starts inventing facts about someone's machine. The remediation asks for the JSON output because
-   * this is the case where QAT genuinely has no opinion.
+   * is how a diagnostic starts inventing facts about someone's machine. The remediation asks for the JSON output
+   * because this is the case where QAT genuinely has no opinion.
    */
   [HealthCode.EnvironmentVariableUnverifiable]: {
     severity: DiagnosticSeverity.Warning,
@@ -1428,7 +1448,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   // ───────────────────────────────────────────────────────────────────────────
   // Cypress configuration
   //
@@ -1440,7 +1459,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
   // it", "put a file there", "keep it inside the project", "make it readable", "write something in it" and "migrate it"
   // are nine different actions, and one message covering all of them would name none.
   // ───────────────────────────────────────────────────────────────────────────
-
   /**
    * Nothing configures the project.
    *
@@ -1469,7 +1487,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
           };
     },
   },
-
   /**
    * Two configuration files.
    *
@@ -1498,7 +1515,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
           };
     },
   },
-
   /**
    * A configuration-looking file Cypress does not load.
    *
@@ -1522,7 +1538,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * Configured, but not where Cypress looks.
    *
@@ -1546,7 +1561,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * A configuration path is not a regular file.
    *
@@ -1589,7 +1603,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * The configuration is a link out of the project.
    *
@@ -1617,7 +1630,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * Present, and not readable.
    *
@@ -1642,7 +1654,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /** Present, readable, and carrying nothing. Cypress cannot load a configuration with no content. */
   [HealthCode.CypressConfigurationEmpty]: {
     severity: DiagnosticSeverity.Error,
@@ -1660,7 +1671,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * Readable, and in the pre-v10 format.
    *
@@ -1685,7 +1695,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * Located, and never inspected.
    *
@@ -1711,13 +1720,12 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * A mechanism established that the configuration is invalid.
    *
-   * The only configuration code that can honestly block, and the only one that names its authority: a JSON parser and the
-   * project's own loader are not equally strong witnesses. Kind and line are printed; the message is not, because a
-   * loader's message can carry a code frame and a code frame is file content. The command that will print it is given
+   * The only configuration code that can honestly block, and the only one that names its authority: a JSON parser and
+   * the project's own loader are not equally strong witnesses. Kind and line are printed; the message is not, because
+   * a loader's message can carry a code frame and a code frame is file content. The command that will print it is given
    * instead, which puts the decision in the reader's hands.
    */
   [HealthCode.CypressConfigurationInvalid]: {
@@ -1751,7 +1759,6 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
       };
     },
   },
-
   /**
    * No mechanism was entitled to a verdict.
    *
@@ -1811,13 +1818,13 @@ export const HEALTH_GUIDANCE: Readonly<Record<HealthCode, Guidance>> = {
 /**
  * Renders one health code into a finding.
  *
- * Severity comes from the guidance entry rather than from the caller, so a check cannot report the same condition with two
- * different weights — and the text is rendered once, here, rather than assembled at the point of failure.
+ * Severity comes from the guidance entry rather than from the caller, so a check cannot report the same condition with
+ * two different weights — and the text is rendered once, here, rather than assembled at the point of failure.
  *
  * @param code Which condition was found.
  * @param facts What the check knew, which the entry uses to name the file, the version or the declared environments.
- * @param path Overrides the path the entry would set. Used by the two output checks alone: they share one code, the entry
- *   cannot know which directory failed, and the check that raised it does.
+ * @param path Overrides the path the entry would set. Used by the three output renderers alone: they share one entry per
+ *   outcome, the entries cannot know which directory failed, and the check that raised it does.
  */
 export function healthFinding(
   code: HealthCode,
@@ -1837,17 +1844,64 @@ export function healthFinding(
 }
 
 /**
- * The finding for an output directory that cannot be written.
+ * The finding for an output directory the probe could not write to.
  *
- * A second renderer for one code, because the shape it needs — the target, and nothing else — is narrower than the fact
- * set the other entries read. It exists so the path is exact rather than guessed: the check knows which directory it
- * probed, and a message that named the wrong one would send a reader to fix a directory that is fine.
+ * A dedicated renderer for one code, because the shape it needs — the path, and nothing else — is narrower than the
+ * fact set the other entries read. It exists so the path is exact rather than guessed: the check knows which directory
+ * it probed, and a message that named the wrong one would send a reader to fix a directory that is fine.
+ *
+ * The parameter is typed as the one field it reads, not as the whole `OutputTarget`: the renderer cannot accidentally
+ * start deciding from `state` or `reason`, and the check has already discriminated `state` before calling.
  */
-export function unwritableFinding(target: OutputTarget): CheckFinding {
+export function unwritableFinding(target: {
+  readonly path: string;
+}): CheckFinding {
   const guidance = HEALTH_GUIDANCE[HealthCode.OutputUnwritable];
   const text = guidance.describe({});
   return {
     code: HealthCode.OutputUnwritable,
+    severity: guidance.severity,
+    explanation: text.explanation,
+    remediation: text.remediation,
+    path: target.path,
+  };
+}
+
+/**
+ * The finding for an output directory the probe could not decide about.
+ *
+ * Its own renderer, not a parameter on `unwritableFinding`, because the two codes differ in severity and in remedy and
+ * a caller that confused them would either block a run on a timeout or bless one that had never been probed. Keeping
+ * them apart means the compiler helps: `state` is discriminated before either renderer is called.
+ */
+export function unverifiedFinding(target: {
+  readonly path: string;
+}): CheckFinding {
+  const guidance = HEALTH_GUIDANCE[HealthCode.OutputUnverified];
+  const text = guidance.describe({});
+  return {
+    code: HealthCode.OutputUnverified,
+    severity: guidance.severity,
+    explanation: text.explanation,
+    remediation: text.remediation,
+    path: target.path,
+  };
+}
+
+/**
+ * The finding for an output directory that is writable and resolves outside the project.
+ *
+ * The third of the three, and the only one that renders a `writable` state. Its sentence is not "this will fail" —
+ * nothing fails; the review is that a checkout will not contain the artefacts and an artefact-collection step that
+ * assumes the project root will miss them.
+ */
+export function outsideProjectFinding(target: {
+  readonly path: string;
+}): CheckFinding {
+  const guidance = HEALTH_GUIDANCE[HealthCode.OutputWriteOutsideProject];
+  const text = guidance.describe({});
+  return {
+    code: HealthCode.OutputWriteOutsideProject,
     severity: guidance.severity,
     explanation: text.explanation,
     remediation: text.remediation,

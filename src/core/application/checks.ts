@@ -665,6 +665,31 @@ export const HealthCode = {
    * failure, because a question we could not answer must not block work we can still perform.
    */
   EnvironmentVariableUnverifiable: "QAT-H050",
+  /**
+   * The write probe never reached a conclusion about the output directory.
+   *
+   * Warning, never a pass and never a failure. A probe that exceeded its deadline and a probe that policy forbade are
+   * the same shape of answer — "I could not decide" — and neither is a defect in the project. It cannot block (a run
+   * may be perfectly able to write there), and it cannot be silent either (a question not answered is not a yes).
+   *
+   * Separate from `QAT-H003` because the *outcome* differs: an unwritable directory is a failure, an unverified one is
+   * an absence of evidence. Collapsing them would either report a timeout as broken or bless a directory nobody probed.
+   *
+   * Appended rather than inserted next to `QAT-H003`, for the reason stated above this block: a number quoted in a
+   * report keeps its meaning, and inserting would renumber the fifty entries already in use.
+   */
+  OutputUnverified: "QAT-H051",
+  /**
+   * The output directory is writable and resolves outside the project root.
+   *
+   * Advisory, because the run will succeed: files are written where the probe proved they can be. The reason it is
+   * reported at all is that a checkout of the repository will never contain them, and artefact collection that walks
+   * the project root will miss them — so the report says why a run "passed" with nothing on disk.
+   *
+   * Separate from `QAT-H003` for the same structural reason as `QAT-H051`: this condition is not a failure of the
+   * write, it is a fact about *where* the write lands.
+   */
+  OutputWriteOutsideProject: "QAT-H052",
 } as const;
 
 export type HealthCode = (typeof HealthCode)[keyof typeof HealthCode];

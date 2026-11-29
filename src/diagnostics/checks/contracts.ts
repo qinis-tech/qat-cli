@@ -8,9 +8,9 @@
  * ## Facts are grouped by source, not by check
  *
  * One source usually answers several checks: the assessment answers five, the composed
- * configuration verdict two, the environment inspection two, and the Cypress configuration snapshot
- * two. Grouping by check would mean reading the same tree twice, and two readings of one tree are
- * two readings that can disagree.
+ * configuration verdict two, the environment inspection two, the Cypress configuration snapshot
+ * two, and the output inspection two. Grouping by check would mean reading the same tree twice,
+ * and two readings of one tree are two readings that can disagree.
  *
  * The Cypress group is the clearest case of the rule: three checks read one assessment of one
  * installation, so the installation is captured once and the conditions are decided once. A group
@@ -38,6 +38,10 @@
  * installation and no configuration is broken in another. Merging them would produce one finding
  * per project instead of one finding per problem.
  *
+ * `output` is a fifth name of the same family and not part of that confusion: it is not a
+ * configuration document at all, it is the two *destinations* a run writes to. It is listed here only
+ * because it too answers two checks from one capture.
+ *
  * ## Absent is not the same as empty
  *
  * A group being absent means *nobody gathered it* — a defect in the assembly, reported as a named
@@ -64,6 +68,26 @@
  * saying so is the whole job of `ENV-002`. Skipping because the group was missing and skipping
  * because no profile was selected would look identical in a report while meaning opposite things —
  * one is a bug in QAT, the other is a bug in the project.
+ *
+ * ## Why an output target is three states and not a boolean
+ *
+ * `OutputTarget` used to hold `writable: boolean`, and a boolean cannot hold the three answers the
+ * write probe actually produces: writable, refused, and *not established* — a probe that hit its
+ * deadline, or a directory nobody was allowed to probe because the operation does not write there.
+ * Collapsing the third onto `false` reports an unanswered question as a failure, which is the one
+ * habit this file argues against everywhere else: `RuntimeUnknown`,
+ * `PackageManagerVersionUnverified` and `CypressConfigurationUnverified` are all warnings precisely
+ * because "I could not establish it" must neither block work nor count as clean.
+ *
+ * Three states rather than a discriminated union of three members, unlike
+ * `PackageManagerSelection`: those members carry genuinely different payloads, whereas these three
+ * carry the same path and the same classified reason. A union here would be three copies of one
+ * shape and would make the checks switch on a tag to read fields that are always present.
+ *
+ * `reason` is carried on the writable case too. "Writable" is not one condition: a directory that a
+ * run will create, and one that resolves to a symlinked volume outside the project, are both usable
+ * and both worth a sentence. The checked-vocabulary reason is what lets a check tell them apart
+ * without re-deriving anything from a path string.
  *
  * ## Why the runtime group carries a requirement as well as a version
  *
@@ -105,6 +129,7 @@ import type {
   ConfigValidation,
 } from "../../project/cypress-config/index.js";
 import type { CypressConditionResult } from "../../project/cypress-health/index.js";
+import type { DirectoryReason } from "../../project/directory-health/index.js";
 
 /**
  * The evidence a check may declare that it needs.
@@ -460,6 +485,15 @@ export interface EnvironmentFacts {
   readonly declared: readonly string[];
 }
 
+/**
+ * The three answers a probe can give about an output directory.
+ *
+ * `unverified` is not a polite spelling of `unwritable`. A probe that hit its deadline tells us
+ * nothing about the filesystem, and a directory that was never probed because the operation does not
+ * write there tells us nothing either. Both are reported, neither blocks, and neither passes.
+ */
+export type OutputState = "writable" | "unwritable" | "unverified";
+
 /** A configured output directory, as the prober found it. */
 export interface OutputTarget {
   /**
@@ -467,11 +501,27 @@ export interface OutputTarget {
    *
    * The source form rather than the resolved one, because a finding's `path` is relative to the root and
    * echoing an absolute location back at the reader hides the typo they are looking for. The prober
-   * resolved the real path to decide `writable`; nobody downstream needs to print it.
+   * resolved the real path to decide the state; nobody downstream needs to print it.
    */
   readonly path: string;
-  /** Whether a write to the resolved location would succeed. Probed, never inferred from a mode bit. */
-  readonly writable: boolean;
+
+  /** Probed, never inferred from a mode bit — and never rounded up to a pass. */
+  readonly state: OutputState;
+
+  /**
+   * The classified reason, in the directory layer's own vocabulary.
+   *
+   * Carried on all three states rather than only on failure, because "writable" is not one condition:
+   * a directory a run will create, and one that resolves through a symlink to a volume outside the
+   * project, are both usable and both worth a sentence. Without the reason a check would have to
+   * re-derive that distinction from a path string, which is how two layers end up disagreeing about
+   * the same directory.
+   *
+   * Imported from `src/project/directory-health` for the same reason `ConfigDiscovery` and
+   * `ConfigValidation` are: the vocabulary belongs to the layer that decides it, and a copy here
+   * would be a second opinion.
+   */
+  readonly reason: DirectoryReason;
 }
 
 export interface OutputFacts {
@@ -494,6 +544,7 @@ export interface CheckFacts {
   readonly configuration?: ConfigurationFacts;
   /** The selected environment profile and the references it declares, decided once for the two checks that read them. */
   readonly environment?: EnvironmentFacts;
+  /** Both output directories, inspected and probed once for the two checks that read them. */
   readonly output?: OutputFacts;
   /** The installed framework's health conditions, decided once for the checks that read them. */
   readonly cypress?: CypressFacts;
