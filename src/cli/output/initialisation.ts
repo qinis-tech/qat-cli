@@ -1,17 +1,17 @@
 import type { InitialisationResult } from "../../core/application/initialisation.js";
 
-import { findingBlock } from "./diagnostics.js";
-
-/** Labels padded to the same ten columns as every other report, then one space. */
-function row(label: string, value: string): string {
-  return `${label.padEnd(10)} ${value}`;
-}
+import { findingBlock, row } from "./diagnostics.js";
 
 /**
  * The report for one initialisation outcome.
  *
- * Four shapes rather than one with optional parts: a refusal that printed the same lines as a success with a different
- * word would be scannable as "created", which is the one misreading this must not allow.
+ * Four shapes rather than one with optional parts: a refusal that printed the same lines as a success
+ * with a different word would be scannable as "created", which is the one misreading this must not
+ * allow.
+ *
+ * The rows come from `diagnostics.ts` rather than from a local copy of the padding arithmetic. The
+ * label column is a shared contract across every report this tool prints, and a second `padEnd(10)` in
+ * this file would agree with the first today and disagree after somebody widens one of them.
  */
 export function initialisationLines(
   result: InitialisationResult,

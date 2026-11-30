@@ -18,6 +18,7 @@ Newest first.
 
 | # | Title | Status | Date |
 | --- | --- | --- | --- |
+| [ADR-0040](0040-model-diagnostic-outcome-as-three-orthogonal-axes-and-enforc.md) | Model diagnostic outcome as three orthogonal axes and enforce it at construction | Accepted | 2026-11-30 |
 | [ADR-0039](0039-prove-write-access-with-one-exclusive-self-deleting-probe-fi.md) | Prove write access with one exclusive, self-deleting probe file | Accepted | 2026-11-28 |
 | [ADR-0038](0038-select-one-environment-by-declared-precedence-and-report-why.md) | Select one environment by declared precedence and report why | Accepted | 2026-11-28 |
 | [ADR-0037](0037-project-the-configuration-pipeline-into-a-non-throwing-inspe.md) | Project the configuration pipeline into a non-throwing inspection result | Accepted | 2026-11-27 |
