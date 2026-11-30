@@ -14,6 +14,7 @@
  * `qat doctor --json | jq` work and what makes a redirect of standard output contain the answer rather
  * than the answer plus commentary.
  */
+
 import type { RenderedError } from "../../core/errors/index.js";
 
 import { sanitiseForTerminal } from "./messages.js";
@@ -40,6 +41,11 @@ export interface OutputOptions {
  *
  * Under `--json` the human lines are not written at all — not filtered, not prefixed, absent. A consumer
  * that receives a document should never have to skip past a line that does not parse.
+ *
+ * The document is deliberately *not* passed through `sanitiseForTerminal`, while the human lines are.
+ * JSON is a wire format: a consumer parses it and renders it itself, so rewriting characters in it would
+ * corrupt the answer to protect a terminal that never sees it. The human lines go straight to a terminal,
+ * which is exactly where a stray control character has to be neutralised.
  */
 export function renderResult(
   result: CommandResult,
@@ -60,6 +66,14 @@ export function renderResult(
  * The code comes first because it is the one thing worth quoting in a bug report. The remediation is
  * separated by a blank line because it is advice, and advice buried in a block of context is advice
  * nobody reads.
+ *
+ * Detail lines are indented two spaces under the header — the same rule the finding block follows — so a
+ * three-line error reads as one block rather than as three separate notices. The indent belongs inside
+ * the template literal: `lines.push` takes whole lines, and a caller that supplied `"root: /tmp/example"`
+ * has no idea it is being hung under a header.
+ *
+ * The same sanitising rule applies as in `renderResult`: the human form is scrubbed because it is written
+ * to a terminal, the JSON form is not because it is parsed rather than displayed.
  */
 export function renderError(
   error: RenderedError,

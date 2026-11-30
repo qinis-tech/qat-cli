@@ -14,9 +14,14 @@ import {
 import type { RenderedError } from "~/core/errors/index.js";
 
 /**
- * Every assertion here is on the text a user would see, not on a call to a writer. The renderers return
- * strings precisely so that this is possible.
+ * Every assertion here is on the text a user would see, not on a call to a writer. The renderers
+ * return strings precisely so that this is possible.
+ *
+ * The whitespace assertions are load-bearing rather than fussy: `errors` pins that a detail line is
+ * indented under its header and `results` pins the label column, because both are what makes a report
+ * scannable. Whitespace that nothing checks is whitespace that drifts.
  */
+
 interface Capture {
   readonly out: string[];
   readonly err: string[];
@@ -107,9 +112,7 @@ describe("results", () => {
   it("renders lines for a person", () => {
     const text = renderResult(
       { lines: ["project    demo", "root       /tmp/demo"], document: {} },
-      {
-        json: false,
-      },
+      { json: false },
     );
 
     expect(text).toBe("project    demo\nroot       /tmp/demo\n");
@@ -176,11 +179,28 @@ describe("errors", () => {
   it("leads with the code, indents details and separates the remedy", () => {
     const text = renderError(
       renderedError({ remediation: "Run the command inside a project." }),
-      { json: false },
+      {
+        json: false,
+      },
     );
 
     expect(text).toBe(
       "error: QAT2001: No project found.\n  root: /tmp/example\n\nRun the command inside a project.\n",
+    );
+  });
+
+  it("indents every detail, so a multi-detail error reads as one block", () => {
+    // One indented line proves the indent exists; two prove it is applied per line rather than to the
+    // first, which is what a reader needs when an error carries several facts.
+    const text = renderError(
+      renderedError({
+        details: ["root: /tmp/example", "manifest: package.json"],
+      }),
+      { json: false },
+    );
+
+    expect(text).toBe(
+      "error: QAT2001: No project found.\n  root: /tmp/example\n  manifest: package.json\n",
     );
   });
 
@@ -226,6 +246,8 @@ describe("errors", () => {
 
 describe("output boundaries", () => {
   it("never writes a stack trace, whatever it is given", () => {
+    // Asserts the shape of a stack frame rather than the substring "at ", which appears inside ordinary
+    // words ("that", "category") and would fail on a clean message.
     const sink = capture();
 
     reportError(
@@ -234,7 +256,10 @@ describe("output boundaries", () => {
       sink.streams,
     );
 
-    expect(sink.err.join("")).not.toContain("at ");
+    const written = sink.err.join("");
+
+    expect(written).not.toMatch(/\bat\s+\S+\s+\(?[^\s)]+:\d+:\d+\)?/);
+    expect(written).not.toContain("output.test.ts");
   });
 
   it("produces no escape sequences in any mode", () => {

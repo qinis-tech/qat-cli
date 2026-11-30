@@ -29,9 +29,9 @@
  * | `cypress` | The **installed** Cypress package and binary | Is the framework healthy enough to run |
  * | `cypressConfiguration` | The **project's** Cypress configuration file | Can it be located, and can it be validated |
  *
- * `configuration` and `environment` are the pair most easily confused: the first is about a document,
- * the second about one named section of it. A finding that quoted the wrong one would tell a user to
- * fix a file that is fine.
+ * `configuration` and `environment` are the pair most easily confused: the first is about a
+ * document, the second about one named section of it. A finding that quoted the wrong one would
+ * tell a user to fix a file that is fine.
  *
  * The last two are both "Cypress health" and neither subsumes the other: a project with a perfect
  * configuration and no installed binary is broken in one place, and a project with a healthy
@@ -39,8 +39,8 @@
  * per project instead of one finding per problem.
  *
  * `output` is a fifth name of the same family and not part of that confusion: it is not a
- * configuration document at all, it is the two *destinations* a run writes to. It is listed here only
- * because it too answers two checks from one capture.
+ * configuration document at all, it is the two *destinations* a run writes to. It is listed here
+ * only because it too answers two checks from one capture.
  *
  * ## Absent is not the same as empty
  *
@@ -58,14 +58,14 @@
  * can only mean a missing answer.
  *
  * `ConfigurationFacts` is the third case and the easiest to get wrong. The group being absent means
- * nobody inspected the project at all. An inspection whose state is `missing` means we looked, found
- * nothing, and have something to say about it — informational when the operation can proceed on
- * documented defaults, blocking when it cannot. A check that skipped because the *group* was absent
- * would be silent on precisely the condition `CFG-001` exists to report.
+ * nobody inspected the project at all. An inspection whose state is `missing` means we looked,
+ * found nothing, and have something to say about it — informational when the operation can proceed
+ * on documented defaults, blocking when it cannot. A check that skipped because the *group* was
+ * absent would be silent on precisely the condition `CFG-001` exists to report.
  *
  * `EnvironmentFacts` is the fourth, and it fails in the more expensive direction. A configuration
- * that exists but selects no profile is a *result*: the run is fine on a laptop and wrong in CI, and
- * saying so is the whole job of `ENV-002`. Skipping because the group was missing and skipping
+ * that exists but selects no profile is a *result*: the run is fine on a laptop and wrong in CI,
+ * and saying so is the whole job of `ENV-002`. Skipping because the group was missing and skipping
  * because no profile was selected would look identical in a report while meaning opposite things —
  * one is a bug in QAT, the other is a bug in the project.
  *
@@ -85,9 +85,9 @@
  * shape and would make the checks switch on a tag to read fields that are always present.
  *
  * `reason` is carried on the writable case too. "Writable" is not one condition: a directory that a
- * run will create, and one that resolves to a symlinked volume outside the project, are both usable
- * and both worth a sentence. The checked-vocabulary reason is what lets a check tell them apart
- * without re-deriving anything from a path string.
+ * run will create, and one that resolves to a symlinked volume outside the project, are both
+ * usable and both worth a sentence. The checked-vocabulary reason is what lets a check tell them
+ * apart without re-deriving anything from a path string.
  *
  * ## Why the runtime group carries a requirement as well as a version
  *
@@ -114,6 +114,7 @@
  * Every field below is read by at least one check or by the sentence it produces. A fact nothing
  * reads is a fact the next person will assume is load-bearing.
  */
+
 import type { EnvironmentInspection } from "../../config/environment/index.js";
 import type { ConfigInspection } from "../../config/index.js";
 import type {
@@ -181,8 +182,8 @@ export type VersionRequirementFact = Pick<
  * The Node runtime situation: what the host reports, and what is required of it.
  *
  * Both halves are needed to produce a finding a reader can act on. `detected` without `required` is
- * a number with no context; `required` without `detected` is a rule with no subject. A finding needs
- * the pair, which is why the group holds the pair rather than leaving the caller to join them.
+ * a number with no context; `required` without `detected` is a rule with no subject. A finding
+ * needs the pair, which is why the group holds the pair rather than leaving the caller to join them.
  */
 export interface RuntimeFacts {
   /**
@@ -193,8 +194,8 @@ export interface RuntimeFacts {
    * would eventually disagree about something like a pre-release suffix.
    *
    * Absent when the host reported nothing — reported as a warning finding rather than as a pass,
-   * because "I could not read the runtime" must never be mistaken for "the runtime is fine" (see the
-   * note at the top of this file).
+   * because "I could not read the runtime" must never be mistaken for "the runtime is fine" (see
+   * the note at the top of this file).
    */
   readonly nodeVersion?: string;
 
@@ -203,25 +204,26 @@ export interface RuntimeFacts {
    *
    * Required, not optional, because every run has an authority even when that authority declared
    * nothing: an absent `engines` field arrives here as an empty `range`, which the check reports as
-   * unreadable policy. Modelling it as optional would make "no policy" indistinguishable from "policy
-   * not gathered", and the check would then skip on the one condition it most needs to speak about.
+   * unreadable policy. Modelling it as optional would make "no policy" indistinguishable from
+   * "policy not gathered", and the check would then skip on the one condition it most needs to
+   * speak about.
    */
   readonly required: VersionRequirementFact;
 
   /**
    * An additional runtime bound declared by the project's framework release.
    *
-   * Absent when nothing declares one, and absence emits nothing — an advisory invented from a missing
-   * declaration is worse than no advisory. Deliberately named for the concept rather than for the
-   * product, so the next adapter supplies the same field and no check changes: this is the *runtime*
-   * bound, which is a property of any framework release, not of one vendor's.
+   * Absent when nothing declares one, and absence emits nothing — an advisory invented from a
+   * missing declaration is worse than no advisory. Deliberately named for the concept rather than
+   * for the product, so the next adapter supplies the same field and no check changes: this is the
+   * *runtime* bound, which is a property of any framework release, not of one vendor's.
    *
    * (The framework's own installation health is a different question and lives in `CypressFacts`,
    * where the conditions genuinely are framework-specific.)
    *
-   * Reported separately from `required`, never merged into its finding, because the two have different
-   * owners and different urgency. A file that said only "unsupported runtime" would not tell a reader
-   * whose requirement failed.
+   * Reported separately from `required`, never merged into its finding, because the two have
+   * different owners and different urgency. A file that said only "unsupported runtime" would not
+   * tell a reader whose requirement failed.
    */
   readonly frameworkRequired?: VersionRequirementFact;
 }
@@ -229,15 +231,18 @@ export interface RuntimeFacts {
 /**
  * How far a previous dependency installation got, and by whose hand.
  *
- * A closed vocabulary rather than a boolean because the four answers send a reader to four different
- * places, and `foreign` in particular is invisible to a boolean: dependencies *are* installed, by a
- * different tool, which explains a whole class of "works on my machine" failures without anyone
- * reading a log.
+ * A closed vocabulary rather than a boolean because the four answers send a reader to four
+ * different places, and `foreign` in particular is invisible to a boolean: dependencies *are*
+ * installed, by a different tool, which explains a whole class of "works on my machine" failures
+ * without anyone reading a log.
  */
 export type PackageManagerInstallState =
   "installed" | "absent" | "foreign" | "unknown";
 
-/** Why a version could not be obtained, when one was expected. Mirrors the executable probe's own vocabulary. */
+/**
+ * Why a version could not be obtained, when one was expected.
+ * Mirrors the executable probe's own vocabulary.
+ */
 export type UnverifiedVersionReason =
   "timeout" | "empty-output" | "failed" | "not-probed";
 
@@ -254,11 +259,11 @@ export interface PackageManagerExecutableFact {
 /**
  * What detection concluded, as four mutually exclusive answers.
  *
- * A discriminated union rather than optional fields, for the same reason the domain uses one: `status`
- * alone tells a reader which of the four stories applies, and no combination like "unsupported *and*
- * undeclared" can be built. The four are exactly the four fixes a user might be sent to — change tool,
- * install tool, declare a tool, or reconcile two lockfiles — which is why they are not collapsed into
- * "package manager problem".
+ * A discriminated union rather than optional fields, for the same reason the domain uses one:
+ * `status` alone tells a reader which of the four stories applies, and no combination like
+ * "unsupported *and* undeclared" can be built. The four are exactly the four fixes a user might be
+ * sent to — change tool, install tool, declare a tool, or reconcile two lockfiles — which is why
+ * they are not collapsed into "package manager problem".
  */
 export type PackageManagerSelection =
   | {
@@ -288,10 +293,10 @@ export type PackageManagerSelection =
 /**
  * The package-manager situation: identity, tooling, declared expectation and installation state.
  *
- * Widened from identity alone, because identity alone cannot answer the question this group exists for.
- * "Which manager is this?" and "is that manager's environment healthy?" are different questions, and a
- * group that answered only the first would force the check to shrug at the two conditions users
- * actually hit: a missing binary, and a tree nobody installed.
+ * Widened from identity alone, because identity alone cannot answer the question this group exists
+ * for. "Which manager is this?" and "is that manager's environment healthy?" are different
+ * questions, and a group that answered only the first would force the check to shrug at the two
+ * conditions users actually hit: a missing binary, and a tree nobody installed.
  *
  * Each member earns its place by being read by the check or by the sentence it produces:
  *
@@ -306,7 +311,10 @@ export type PackageManagerSelection =
 export interface PackageManagerFacts {
   readonly selection: PackageManagerSelection;
 
-  /** Lockfile basenames seen at the project root, sorted. Evidence for the sentence, never a decision input. */
+  /**
+   * Lockfile basenames seen at the project root, sorted.
+   * Evidence for the sentence, never a decision input.
+   */
   readonly lockfiles: readonly string[];
 
   readonly executable?: PackageManagerExecutableFact;
@@ -314,9 +322,9 @@ export interface PackageManagerFacts {
   /**
    * The manager version the project expects: a `packageManager` pin or an `engines` range.
    *
-   * Same narrowed shape as the runtime requirement, for the same reason: the check must not be able to
-   * reach a policy constant, so whatever it compares against arrives as evidence with its provenance
-   * attached.
+   * Same narrowed shape as the runtime requirement, for the same reason: the check must not be able
+   * to reach a policy constant, so whatever it compares against arrives as evidence with its
+   * provenance attached.
    */
   readonly required?: VersionRequirementFact;
 
@@ -325,9 +333,9 @@ export interface PackageManagerFacts {
   /**
    * Who created `node_modules`, when `installState` is `foreign`.
    *
-   * Carried separately rather than folded into the state string, because the answer itself is not the
-   * useful part — naming the other tool is. "Dependencies were installed by npm" is actionable;
-   * "foreign" is jargon.
+   * Carried separately rather than folded into the state string, because the answer itself is not
+   * the useful part — naming the other tool is. "Dependencies were installed by npm" is
+   * actionable; "foreign" is jargon.
    */
   readonly foreignMarker?: {
     readonly marker: string;
@@ -338,18 +346,18 @@ export interface PackageManagerFacts {
 /**
  * QAT's own configuration, as far as anything was entitled to conclude.
  *
- * This group is a *verdict*, like the two Cypress groups, and for the same reason: the file was read
- * exactly once by the gatherer, and what reaches a check is the conclusion together with the evidence
- * that supports it. Two checks read it — one asks whether the file exists and is readable, the other
- * whether it conforms to a schema we support — and both must be describing the same read.
+ * This group is a *verdict*, like the two Cypress groups, and for the same reason: the file was
+ * read exactly once by the gatherer, and what reaches a check is the conclusion together with the
+ * evidence that supports it. Two checks read it — one asks whether the file exists and is readable,
+ * the other whether it conforms to a schema we support — and both must be describing the same read.
  *
  * ## Why this is the composed inspection rather than the loader's outcome
  *
  * The loader's outcome stops at "bytes became a document or did not". It cannot answer the schema
- * question, and it cannot say whether the declared version is one we are allowed to interpret. A group
- * holding only the loader outcome would force the schema check to reach into `validation` itself and
- * compose the two stages again — a second composition, with its own ordering, that would eventually
- * disagree with the one the `run` preflight performs.
+ * question, and it cannot say whether the declared version is one we are allowed to interpret. A
+ * group holding only the loader outcome would force the schema check to reach into `validation`
+ * itself and compose the two stages again — a second composition, with its own ordering, that would
+ * eventually disagree with the one the `run` preflight performs.
  *
  * The inspection is that composition, done once, in the configuration module, and deliberately
  * non-throwing: an expected condition such as "no file", "unreadable" or "not JSON" is a state a
@@ -358,8 +366,8 @@ export interface PackageManagerFacts {
  *
  * ## What is deliberately not here
  *
- * No file contents, no absolute paths, no environment values. The states carry identifiers, counts and
- * project-relative locations; the wording and the evidence shaping happen in the configuration
+ * No file contents, no absolute paths, no environment values. The states carry identifiers, counts
+ * and project-relative locations; the wording and the evidence shaping happen in the configuration
  * diagnostics module, so a check cannot accidentally paste a configuration value into a report.
  *
  * `ConfigInspection` is generic with an `unknown` payload: a check that needs the resolved
@@ -372,18 +380,18 @@ export type ConfigurationFacts = ConfigInspection;
 /**
  * The installed framework's health conditions, already decided.
  *
- * Assessment is pure — evidence in, conditions out — so it runs inside the gatherer, which is the only
- * layer allowed to read the filesystem, resolve a package or probe a binary. The checks then read
- * decisions rather than raw observation, which is why three checks share one gather step and cannot
- * disagree about what was installed.
+ * Assessment is pure — evidence in, conditions out — so it runs inside the gatherer, which is the
+ * only layer allowed to read the filesystem, resolve a package or probe a binary. The checks then
+ * read decisions rather than raw observation, which is why three checks share one gather step and
+ * cannot disagree about what was installed.
  *
  * `results` always contains one entry per framework check, including the skipped ones. That is the
- * point of carrying decisions rather than observations: a check that had to skip still says so in the
- * group, and the finding can name the check that must be fixed first instead of the report showing a
- * silent gap.
+ * point of carrying decisions rather than observations: a check that had to skip still says so in
+ * the group, and the finding can name the check that must be fixed first instead of the report
+ * showing a silent gap.
  *
- * A check absent from `results` is a defect in the gatherer, not a condition of the project — which is
- * why the rules throw on it rather than inventing a pass.
+ * A check absent from `results` is a defect in the gatherer, not a condition of the project — which
+ * is why the rules throw on it rather than inventing a pass.
  */
 export interface CypressFacts {
   readonly results: readonly CypressConditionResult[];
@@ -409,8 +417,8 @@ export interface CypressFacts {
  * it probes names at the root and reports a verdict. The configuration checks need bytes: is the
  * file readable, is it text, does a parser accept it. Putting their verdicts on `assessment` would
  * either force detection to become a file reader or leave the assessment carrying a decision whose
- * evidence came from somewhere else. A separate group keeps each claim traceable to the capture that
- * produced it.
+ * evidence came from somewhere else. A separate group keeps each claim traceable to the capture
+ * that produced it.
  *
  * ## Why the loader's own result is not a third member
  *
@@ -469,9 +477,9 @@ export interface EnvironmentFacts {
   /**
    * Whether the operation being checked needs an environment at all.
    *
-   * Decides the severity of "nothing was selected" and nothing else: informational for a diagnostic
-   * run, blocking for a run that is about to execute. Carried rather than inferred so the verdict is
-   * both correct and reproducible from the evidence alone.
+   * Decides the severity of "nothing was selected" and nothing else: informational for a
+   * diagnostic run, blocking for a run that is about to execute. Carried rather than inferred so
+   * the verdict is both correct and reproducible from the evidence alone.
    */
   readonly requiredForOperation: boolean;
 
@@ -489,8 +497,8 @@ export interface EnvironmentFacts {
  * The three answers a probe can give about an output directory.
  *
  * `unverified` is not a polite spelling of `unwritable`. A probe that hit its deadline tells us
- * nothing about the filesystem, and a directory that was never probed because the operation does not
- * write there tells us nothing either. Both are reported, neither blocks, and neither passes.
+ * nothing about the filesystem, and a directory that was never probed because the operation does
+ * not write there tells us nothing either. Both are reported, neither blocks, and neither passes.
  */
 export type OutputState = "writable" | "unwritable" | "unverified";
 
@@ -499,9 +507,9 @@ export interface OutputTarget {
   /**
    * The path as it was written, relative to the project root.
    *
-   * The source form rather than the resolved one, because a finding's `path` is relative to the root and
-   * echoing an absolute location back at the reader hides the typo they are looking for. The prober
-   * resolved the real path to decide the state; nobody downstream needs to print it.
+   * The source form rather than the resolved one, because a finding's `path` is relative to the
+   * root and echoing an absolute location back at the reader hides the typo they are looking for.
+   * The prober resolved the real path to decide the state; nobody downstream needs to print it.
    */
   readonly path: string;
 
@@ -511,11 +519,11 @@ export interface OutputTarget {
   /**
    * The classified reason, in the directory layer's own vocabulary.
    *
-   * Carried on all three states rather than only on failure, because "writable" is not one condition:
-   * a directory a run will create, and one that resolves through a symlink to a volume outside the
-   * project, are both usable and both worth a sentence. Without the reason a check would have to
-   * re-derive that distinction from a path string, which is how two layers end up disagreeing about
-   * the same directory.
+   * Carried on all three states rather than only on failure, because "writable" is not one
+   * condition: a directory a run will create, and one that resolves through a symlink to a volume
+   * outside the project, are both usable and both worth a sentence. Without the reason a check
+   * would have to re-derive that distinction from a path string, which is how two layers end up
+   * disagreeing about the same directory.
    *
    * Imported from `src/project/directory-health` for the same reason `ConfigDiscovery` and
    * `ConfigValidation` are: the vocabulary belongs to the layer that decides it, and a copy here
@@ -532,8 +540,9 @@ export interface OutputFacts {
 /**
  * Everything a caller may supply.
  *
- * Every group optional, because gathering is somebody else's job and a partially gathered set is a real
- * state — reported as a skip, which is why an absent group is a value rather than a compile error.
+ * Every group optional, because gathering is somebody else's job and a partially gathered set is a
+ * real state — reported as a skip, which is why an absent group is a value rather than a compile
+ * error.
  */
 export interface CheckFacts {
   readonly runtime?: RuntimeFacts;
@@ -555,14 +564,14 @@ export interface CheckFacts {
 /**
  * Where each group lives on `CheckFacts`.
  *
- * A named map rather than a convention, because the label and the property are deliberately different
- * words — `'package-manager'` in a message, `packageManager` in a type — and a runner that indexed
- * `facts[group]` directly would compile against nothing. One map means one place to look when a group
- * is added.
+ * A named map rather than a convention, because the label and the property are deliberately
+ * different words — `'package-manager'` in a message, `packageManager` in a type — and a runner
+ * that indexed `facts[group]` directly would compile against nothing. One map means one place to
+ * look when a group is added.
  *
- * Frozen and literal-typed: this table is how the runner finds evidence, so it must not be rewritable at
- * runtime, and a contract test can assert every mapped key really exists on `CheckFacts` and that every
- * key on `CheckFacts` is reachable through it.
+ * Frozen and literal-typed: this table is how the runner finds evidence, so it must not be
+ * rewritable at runtime, and a contract test can assert every mapped key really exists on
+ * `CheckFacts` and that every key on `CheckFacts` is reachable through it.
  */
 export const FACT_KEYS = Object.freeze({
   [FactGroup.Runtime]: "runtime",
@@ -578,17 +587,18 @@ export const FACT_KEYS = Object.freeze({
 /**
  * What a check concluded.
  *
- * Three values, not four: whether a `fail` stops the run is the check's declared severity, decided once
- * in the catalogue, rather than something the check gets to choose at the point of failure.
+ * Three values, not four: whether a `fail` stops the run is the check's declared severity, decided
+ * once in the catalogue, rather than something the check gets to choose at the point of failure.
  *
- * `warn` is also where "could not establish" belongs. A condition that could not be evaluated is not a
- * pass — silence must not read as consent — and it is not a `fail`, because a question we failed to
- * answer must not block work we can still perform. The finding then says which of the two it was, in
- * words the reader can act on.
+ * `warn` is also where "could not establish" belongs. A condition that could not be evaluated is
+ * not a pass — silence must not read as consent — and it is not a `fail`, because a question we
+ * failed to answer must not block work we can still perform. The finding then says which of the two
+ * it was, in words the reader can act on.
  *
- * Because verdicts come from facts alone, `evaluate` is synchronous. That is the type doing real work: a
- * check cannot reach for a filesystem, spawn a process or await a probe, so gathering has to happen
- * before the catalogue runs, and every check stays a pure function testable with literals.
+ * Because verdicts come from facts alone, `evaluate` is synchronous. That is the type doing real
+ * work: a check cannot reach for a filesystem, spawn a process or await a probe, so gathering has
+ * to happen before the catalogue runs, and every check stays a pure function testable with
+ * literals.
  */
 export type CheckVerdict =
   | { readonly verdict: "pass" }
@@ -606,24 +616,27 @@ export interface CheckDefinition {
   readonly procedure: string;
   /** The evidence groups this check reads. A check is skipped when one of them is absent. */
   readonly requires: readonly FactGroup[];
+
   /**
    * The check that must have passed for this one to be meaningful.
    *
-   * Not an ordering dependency: a failed or skipped precondition makes this check `skipped` rather than
-   * failed, because reporting a consequence as a second problem hides the cause. Declaration order
-   * guarantees the precondition has already been concluded, which is what lets the runner resolve skips
-   * in one pass.
+   * Not an ordering dependency: a failed or skipped precondition makes this check `skipped` rather
+   * than failed, because reporting a consequence as a second problem hides the cause. Declaration
+   * order guarantees the precondition has already been concluded, which is what lets the runner
+   * resolve skips in one pass.
    *
-   * Framework checks use it for their real dependency: a binary cache is keyed by version, so a check
-   * that inspects the cache declares the check that establishes the version. The configuration checks
-   * use it the same way: nothing can be validated until something has been located, and nothing can
-   * be located in a file that could not be read. The environment checks are the third case: a
-   * reference inside a profile that could not be resolved is not a fact about the variable, so
-   * presence is not reported until the profile itself is usable.
+   * Framework checks use it for their real dependency: a binary cache is keyed by version, so a
+   * check that inspects the cache declares the check that establishes the version. The
+   * configuration checks use it the same way: nothing can be validated until something has been
+   * located, and nothing can be located in a file that could not be read. The environment checks
+   * are the third case: a reference inside a profile that could not be resolved is not a fact about
+   * the variable, so presence is not reported until the profile itself is usable.
    */
   readonly precondition?: CheckId;
+
   /** What an unfavourable answer means. The same value for every run, whatever condition fired. */
   readonly severity: CheckSeverity;
+
   /**
    * The scenario identifiers that verify this check.
    *
@@ -631,22 +644,26 @@ export interface CheckDefinition {
    * asserted, because this list is the traceability artefact and a list nobody checks is a claim.
    */
   readonly scenarios: readonly string[];
+
   readonly evaluate: (facts: CheckFacts) => CheckVerdict;
 }
 
-/** The verdict for a check whose condition was met. Shared rather than rebuilt, so the happy path allocates nothing. */
+/**
+ * The verdict for a check whose condition was met.
+ * Shared rather than rebuilt, so the happy path allocates nothing.
+ */
 export const PASS: CheckVerdict = Object.freeze({ verdict: "pass" });
 
 /**
  * A fact group the runner has already guaranteed.
  *
- * Reaching the throw means this catalogue and the runner disagree about `requires` — the runner checks
- * every declared group before calling `evaluate`, so a group can only be missing here if a check read
- * one it never declared.
+ * Reaching the throw means this catalogue and the runner disagree about `requires` — the runner
+ * checks every declared group before calling `evaluate`, so a group can only be missing here if a
+ * check read one it never declared.
  *
- * That is a defect in this layer, not a condition of a project, so it must be loud in both directions:
- * reporting it as a finding would put a programmer's mistake into a user's terminal, and passing would
- * let a check claim something it never examined.
+ * That is a defect in this layer, not a condition of a project, so it must be loud in both
+ * directions: reporting it as a finding would put a programmer's mistake into a user's terminal,
+ * and passing would let a check claim something it never examined.
  */
 export function present<T>(group: T | undefined): T {
   if (group === undefined) {
@@ -661,18 +678,19 @@ export function present<T>(group: T | undefined): T {
 /**
  * A fact the type says must be present.
  *
- * `present()` guards a whole group and its message is about `requires`. This guards a *field* inside a
- * group, which is a different defect with a different fix: the gatherer declared the group and then
- * omitted the part that makes it useful.
+ * `present()` guards a whole group and its message is about `requires`. This guards a *field*
+ * inside a group, which is a different defect with a different fix: the gatherer declared the group
+ * and then omitted the part that makes it useful.
  *
- * Both are loud, for the same reason. Reporting an absent field as a finding would put a programmer's
- * mistake into a user's terminal — the message would read "QAT could not confirm that Node 20.11.1
- * satisfies <empty range> (declared in <empty origin>)" — and passing on it would let a check claim
- * something it never examined. The only remaining option is a message that names the omission.
+ * Both are loud, for the same reason. Reporting an absent field as a finding would put a
+ * programmer's mistake into a user's terminal — the message would read "QAT could not confirm that
+ * Node 20.11.1 satisfies <empty range> (declared in <empty origin>)" — and passing on it would let a
+ * check claim something it never examined. The only remaining option is a message that names the
+ * omission.
  *
- * The parameter is optional on purpose even though the property is not: the guard exists for the case
- * where the type was satisfied by a hand-built object that never went through the compiler's checks,
- * which is exactly how this gap was first found.
+ * The parameter is optional on purpose even though the property is not: the guard exists for the
+ * case where the type was satisfied by a hand-built object that never went through the compiler's
+ * checks, which is exactly how this gap was first found.
  */
 export function requireFact<T>(fact: T | undefined, what: string): T {
   if (fact === undefined) {
