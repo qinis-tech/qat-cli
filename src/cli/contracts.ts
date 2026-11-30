@@ -27,6 +27,21 @@ export interface GlobalOptions {
   readonly json: boolean;
   /** Include developer diagnostics in error output. */
   readonly debug: boolean;
+
+  /** Repeatable. Empty or absent means every category. */
+  readonly category?: readonly string[];
+
+  /**
+   * Treat warnings as blocking for this run.
+   *
+   * A *run* property, not a finding's: strict mode changes whether a warning stops the command, never what the check
+   * found or how severe it declared the finding to be. The doctor passes it straight through to the service, which is why
+   * the decision is not repeated here.
+   *
+   * Absent means `false` — a local run of a healthy project should not fail on advice — so a handler must compare against
+   * `true` rather than test for truthiness of a default.
+   */
+  readonly strict?: boolean;
 }
 
 /**

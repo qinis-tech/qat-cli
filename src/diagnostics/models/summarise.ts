@@ -1,176 +1,174 @@
 /**
- * Aggregation for the diagnostic report.
+ * Counting for a diagnostic report.
  *
- * One producer of the summary, one producer of the verdict, one comparator for
- * ordering. Everything downstream — terminal output, JSON, exit-code policy,
- * stored history — reads these results rather than counting for itself, which is
- * what makes "the totals match the findings" a property of the code instead of a
- * thing every formatter has to remember.
+ * One producer of the counts. Everything downstream — terminal summary, JSON
+ * export, stored history — reads these numbers rather than counting for itself,
+ * which is what makes "the totals match the findings" a property of the code
+ * instead of something every formatter has to remember.
  *
- * Two ideas worth stating before the code:
+ * Imports come straight from `core/application/checks.ts`, not through
+ * `./contracts.js`: that module is now a migration bridge, and a file that will be
+ * deleted should not be in the import path of one that will not.
  *
- *   • Counting happens once, at the end, over the frozen results. There is no
- *     increment-as-you-go counter to forget a branch or double-count a retry.
+ * ## Counting happens once, over the finished list
  *
- *   • `blocked` is a REPORT verdict, not a per-finding property. Strict mode may
- *     promote warnings to blocked; that decision belongs here, so that the word
- *     "blocking" keeps a single meaning everywhere else.
+ * No incremental counter to forget a branch or double-count a retry. The fold is
+ * total — every outcome lands in exactly one status bucket, one severity bucket and
+ * one category bucket — so `sum(byStatus) === total` holds by construction rather
+ * than by review.
  *
- * Note what is deliberately NOT imported: `DIAGNOSTIC_STATUSES` and
- * `DIAGNOSTIC_SEVERITIES`. Iterating those tuples would produce buckets
- * dynamically, which is exactly what lets a summary silently stop counting a
- * newly added status. Every bucket below is a literal, so adding one to the union
- * breaks the build in each place that has to count it.
+ * ## Buckets are literals, never generated
+ *
+ * Each bucket is written out rather than built by iterating the closed set. A
+ * generated bucket is the one thing that lets a summary silently stop counting a
+ * newly added status; a literal one makes that a compile error in every place that
+ * must count it — which is exactly the moment somebody should decide what the new
+ * status means for a report.
+ *
+ * ## What this module deliberately does not do
+ *
+ * **It does not decide whether the run is blocked.** `isBlocked()` answers that
+ * from the outcome statuses, and a second implementation here — even one that
+ * agreed today — is a second place to change when the rule changes. `blocksRun()`
+ * below *adds* strict mode to `isBlocked()`; it never re-derives blocking.
+ *
+ * **It does not order the outcomes.** The report arrives in the catalogue's
+ * declaration order, and that order is part of the contract: it puts "the
+ * configuration is missing" above "the configuration is invalid" so the reader
+ * works down the list. Sorting by category would produce an order that is stable
+ * and wrong — consequences above causes.
  */
 
 import type {
-  DiagnosticSeverity,
-  DiagnosticStatus,
-  DoctorOutcome,
-  DoctorResult,
-  DoctorSummary,
-} from "./contracts.js";
+  CheckCategory,
+  CheckOutcome,
+  CheckSeverity,
+  DoctorReport,
+} from "../../core/application/checks.js";
+import { CheckStatus, isBlocked } from "../../core/application/checks.js";
 
-/* -------------------------------------------------------------------------- */
-/* Summary                                                                    */
-/* -------------------------------------------------------------------------- */
+/**
+ * Counts over a completed run.
+ *
+ * `blocking` is a rendering convenience ("2 blocking findings") derived from the
+ * same `failed` bucket the caller already has; it exists so a sentence needs no
+ * second lookup, not as an independent source of truth.
+ */
+export interface CheckSummary {
+  readonly total: number;
+  readonly byStatus: Readonly<Record<CheckStatus, number>>;
+  readonly bySeverity: Readonly<Record<CheckSeverity, number>>;
+  readonly byCategory: Readonly<Record<CheckCategory, number>>;
+  readonly blocking: number;
+}
 
 /**
  * A summary with every bucket present and zeroed.
  *
- * Written out literally rather than generated from the closed set so that adding
- * a status to `DiagnosticStatus` is a compile error here. That is the whole
- * point: a summary that silently stops counting a new status is exactly the bug
- * this model exists to prevent.
+ * A fully filtered run still owes its renderer a summary of the right shape rather
+ * than `undefined`, and no formatter should have to special-case emptiness.
  */
-export function emptySummary(): DoctorSummary {
+export function emptySummary(): CheckSummary {
   return Object.freeze({
     total: 0,
-    byStatus: Object.freeze<Record<DiagnosticStatus, number>>({
-      PASS: 0,
-      WARN: 0,
-      FAIL: 0,
-      SKIP: 0,
-      ERROR: 0,
+    byStatus: Object.freeze<Record<CheckStatus, number>>({
+      [CheckStatus.Passed]: 0,
+      [CheckStatus.Warned]: 0,
+      [CheckStatus.Failed]: 0,
+      [CheckStatus.Skipped]: 0,
     }),
-    bySeverity: Object.freeze<Record<DiagnosticSeverity, number>>({
-      CRITICAL: 0,
-      HIGH: 0,
-      MEDIUM: 0,
-      LOW: 0,
-      INFO: 0,
+    bySeverity: Object.freeze<Record<CheckSeverity, number>>({
+      error: 0,
+      warning: 0,
+      information: 0,
+    }),
+    byCategory: Object.freeze<Record<CheckCategory, number>>({
+      runtime: 0,
+      "package-manager": 0,
+      "project-structure": 0,
+      "cypress-installation": 0,
+      "cypress-configuration": 0,
+      "qat-configuration": 0,
+      "environment-profiles": 0,
+      "output-permissions": 0,
     }),
     blocking: 0,
   });
 }
 
 /**
- * Derives the summary from the results.
+ * Derives the counts from a completed run.
  *
- * Deliberately a pure fold with no early exits: every result contributes to
- * exactly one status bucket, exactly one severity bucket, and possibly one to the
- * blocking count, so `sum(byStatus) === total` holds by construction.
+ * One pass, no early exits, no mutation of the input. The accumulators are local
+ * and mutable and frozen on the way out: building an immutable object
+ * incrementally would allocate once per outcome for no gain.
  *
- * The input is not mutated and not re-sorted; ordering is a separate concern
- * (`orderResults`) because a summary must be order-independent.
+ * `blocking` counts `failed` outcomes rather than reading a per-outcome flag,
+ * because `CheckOutcome` has no such flag. Whether a failure blocks is settled by
+ * the check's declared severity, and the catalogue test guarantees that only an
+ * `error`-severity check can produce `failed` at all — so `failed` and "blocks"
+ * are the same set, and the summary says so once.
  */
-export function summarise(results: readonly DoctorResult[]): DoctorSummary {
-  // Local mutable accumulators, frozen on the way out: building an immutable
-  // object incrementally would allocate once per result.
-  const byStatus: Record<DiagnosticStatus, number> = {
-    PASS: 0,
-    WARN: 0,
-    FAIL: 0,
-    SKIP: 0,
-    ERROR: 0,
+export function summarise(outcomes: readonly CheckOutcome[]): CheckSummary {
+  const byStatus: Record<CheckStatus, number> = {
+    [CheckStatus.Passed]: 0,
+    [CheckStatus.Warned]: 0,
+    [CheckStatus.Failed]: 0,
+    [CheckStatus.Skipped]: 0,
   };
-  const bySeverity: Record<DiagnosticSeverity, number> = {
-    CRITICAL: 0,
-    HIGH: 0,
-    MEDIUM: 0,
-    LOW: 0,
-    INFO: 0,
+
+  const bySeverity: Record<CheckSeverity, number> = {
+    error: 0,
+    warning: 0,
+    information: 0,
   };
-  let blocking = 0;
 
-  for (const result of results) {
-    byStatus[result.status] += 1;
-    bySeverity[result.severity] += 1;
+  const byCategory: Record<CheckCategory, number> = {
+    runtime: 0,
+    "package-manager": 0,
+    "project-structure": 0,
+    "cypress-installation": 0,
+    "cypress-configuration": 0,
+    "qat-configuration": 0,
+    "environment-profiles": 0,
+    "output-permissions": 0,
+  };
 
-    // Read from the finding itself rather than deriving it from status/severity:
-    // the flag was decided by the policy that produced the result, and re-deriving
-    // it here would give us a second opinion that could disagree.
-    if (result.blocking) blocking += 1;
+  for (const outcome of outcomes) {
+    byStatus[outcome.status] += 1;
+    bySeverity[outcome.severity] += 1;
+    byCategory[outcome.category] += 1;
   }
 
   return Object.freeze({
-    total: results.length,
+    total: outcomes.length,
     byStatus: Object.freeze(byStatus),
     bySeverity: Object.freeze(bySeverity),
-    blocking,
+    byCategory: Object.freeze(byCategory),
+    blocking: byStatus[CheckStatus.Failed],
   });
 }
 
-/* -------------------------------------------------------------------------- */
-/* Verdict                                                                    */
-/* -------------------------------------------------------------------------- */
-
 /**
- * The verdict for the whole run.
+ * Whether this run should stop the caller.
  *
- * Definitions, stated precisely because this is the value a CI job gates on:
+ * `isBlocked()` answers the ordinary question: did any check fail. Strict mode is
+ * the additional, per-command opinion that warnings are also unacceptable — a
+ * property of the *run*, not of a finding, which is why it is a parameter here and
+ * appears nowhere in an outcome.
  *
- *   blocked   something blocks — either a finding whose own flag is true, or a
- *             warning while strict mode is on.
- *   warnings  findings exist that do not block: warnings, and "advisory
- *             failures" (a FAIL with blocking:false — a real signal we choose not
- *             to stop for, e.g. a Cypress version newer than the tested maximum).
- *   healthy   nothing failed, warned or errored. Skips and passes are healthy.
- *
- * `strict` is a parameter rather than a global: the same project is legitimately
- * "warnings" on a laptop and "blocked" in CI, and making that explicit at the
- * call site is what stops a setting from being silently ignored in one path.
+ * Written as "isBlocked, or strict and something warned" rather than as a fresh
+ * scan, so the product has exactly one definition of blocking and this function
+ * can only ever add to it.
  */
-export function outcomeOf(
-  summary: DoctorSummary,
+export function blocksRun(
+  report: DoctorReport,
   options: { readonly strict: boolean },
-): DoctorOutcome {
-  if (summary.blocking > 0) return "blocked";
-  if (options.strict && summary.byStatus.WARN > 0) return "blocked";
+): boolean {
+  if (isBlocked(report)) return true;
 
-  const hasNonBlockingFindings =
-    summary.byStatus.WARN > 0 ||
-    summary.byStatus.FAIL > 0 ||
-    summary.byStatus.ERROR > 0;
-
-  return hasNonBlockingFindings ? "warnings" : "healthy";
-}
-
-/* -------------------------------------------------------------------------- */
-/* Ordering                                                                   */
-/* -------------------------------------------------------------------------- */
-
-/**
- * The contracted result order: category, then checkId.
- *
- * Ordering is part of the contract, not a cosmetic choice. Snapshots, JSON diffs,
- * stored reports and the terminal summary are only comparable across runs if the
- * same set of findings always appears in the same order, and a check that runs
- * concurrently must not make the output depend on which promise settled first.
- *
- * The tie-break on checkId is stable, and duplicate IDs are rejected elsewhere, so
- * this comparator is a total order over a valid report.
- */
-export function compareResults(a: DoctorResult, b: DoctorResult): number {
-  if (a.category !== b.category) return a.category < b.category ? -1 : 1;
-  if (a.checkId !== b.checkId) return a.checkId < b.checkId ? -1 : 1;
-
-  return 0;
-}
-
-/** Returns a new, ordered array. The input array is never mutated. */
-export function orderResults(
-  results: readonly DoctorResult[],
-): readonly DoctorResult[] {
-  return Object.freeze([...results].sort(compareResults));
+  return (
+    options.strict &&
+    report.outcomes.some((outcome) => outcome.status === CheckStatus.Warned)
+  );
 }

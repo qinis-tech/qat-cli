@@ -24,14 +24,14 @@
  * The same is true of the filesystem helpers a *workflow* uses: detection, the path resolver and the configuration
  * inspector all call stateless functions directly, and none of them needs an assembly decision.
  *
- * What *is* adapted here is only what a port's shape requires. The port has twelve members; eight need an adaptation and
- * four need none, and those eight fall into four kinds:
+ * What *is* adapted here is only what a port's shape requires. The port has thirteen members; nine need an adaptation and
+ * four need none, and those nine fall into four kinds:
  *
  * | Port member | Implementation | Adaptation |
  * | --- | --- | --- |
  * | `resolveWorkingDirectory(candidates)` | `resolveWorkingDirectory(candidates, processDirectory?)` | Narrowed — the second argument is a test seam |
  * | `diagnose(root)` | `diagnoseProject(root, options?)` | Narrowed — the search depth is a test seam |
- * | `assess(root)` | `assessProject(root, options?)`, then the resolved configuration | Narrowed *and* composed |
+ * | `assess(root)` | `assessProject(root, options?)`, then the resolved configuration | Narrowed *and* composed, behind a memo |
  * | `discover(root)` | `discoverProject({ cwd: root })` | Reshaped — the function takes options |
  * | `configuration.resolve(root, loaded)` | `resolveConfiguration({ loaded, projectRoot })` | Reshaped, and the result translated into the port's own vocabulary |
  * | `configuration.inspect(root)` | `inspectConfiguration(root, deps)`, then `toPortInspection` | **Composed and translated** — one memoised read, six states re-expressed in core's vocabulary |
@@ -39,17 +39,17 @@
  * | `environment.probe(name)` | `probeVariablePresence(name, source?)` | Narrowed — the second argument is a test seam, bound once so every probe in a run answers about the same environment |
  * | `runtime.readNodeVersion()` | `createProcessRuntime()` | **None** — the factory *is* the implementation |
  * | `executables.locateExecutable(command)` | `createPathLocator()` | **None** — the factory's method carries the port's name |
- * | `files.inspect` / `resolveRealPath` / `readPrefix` | `createFileInspector()` | **None** — three methods named exactly as the port names them |
+ * | `files.inspect` / `resolveRealPath` / `readPrefix` / `canList` | `createFileInspector()` | **None** — the methods are named exactly as the port names them |
  * | `writeProbe.probe(directory)` | `createWriteProbe(ledger)` | **None** — the factory's method carries the port's name, and its one collaborator is the ledger this file also owns |
+ * | `doctor.run(request)` | `assess` + `gatherDoctorFacts` + `runChecks` + `summarise` + `blocksRun` | **Composed** — a workflow of five steps, exposed as one call |
  *
  * The rule worth keeping: **narrow a test seam, reshape an argument, translate a vocabulary, or compose a workflow —
  * and know which of them you are doing.** A member that needed none of them is assigned directly rather than wrapped for
  * symmetry, because an adapter with no translation in it is a second name for the same thing.
  *
- * `writeProbe` is the twelve members' newest arrival and the first to need a *stateful* collaborator it does not own
- * alone: the ledger is per-application because two applications in one process must not sweep each other's in-flight
- * probes. It is also the only member whose `dispose` matters, which is why the teardown below sweeps it before the log
- * buffer goes.
+ * `writeProbe` is the first member to need a *stateful* collaborator it does not own alone: the ledger is per-application
+ * because two applications in one process must not sweep each other's in-flight probes. It is also the only member whose
+ * `dispose` matters, which is why the teardown below sweeps it before the log buffer goes.
  *
  * ## Why the health checks are not assembled here
  *
@@ -58,6 +58,18 @@
  * running interpreter, the range this build declares, the host's environment, the tool locator, the file inspector, the
  * write probe and the configuration inspection. Injecting a requirement into a check would make every definition a
  * closure over policy, and then the same catalogue entry would behave differently depending on who constructed it.
+ *
+ * What *is* assembled is the run around them, and it is assembled here rather than in the command because a command may
+ * not import the diagnostics layer at all. The `doctor` member below is that assembly: assess, gather, run, aggregate,
+ * decide. Publishing those five steps as five ports would invite a caller to perform three of them and print a report
+ * that never happened — the same argument `InitialisationService` makes for keeping nine steps behind one method.
+ *
+ * ## Why the fact sources are a named constant
+ *
+ * The gatherer's input is annotated rather than written inline at the call. An object literal passed directly is checked
+ * against the parameter's type, and when that type cannot be resolved — a missing member, a broken import one layer down
+ * — the failure surfaces at the *call site* as "an error typed value", which says nothing about which field is wrong.
+ * Named and annotated, the same mistake is reported on the line that made it.
  *
  * ## Where the supported Node.js range comes from
  *
@@ -91,9 +103,9 @@
  *   process environment. Two sources, one truth, and the mismatch appears weeks later.
  *
  * What this file does **not** compose is the environment *verdict* — which profile applies, whether it exists, whether the
- * schema accepted it. That depends on a command's own selection (`--env`) and on whether the command needs an environment
- * at all, neither of which the assembly knows. It is gathered by the command-level workflow from the inputs exposed here,
- * exactly as the runtime facts are.
+ * schema accepted it. That depends on a command's own selection (such as `--env`) and on whether the command needs an
+ * environment at all, neither of which the assembly knows. It is gathered by the command-level workflow from the inputs
+ * exposed here, exactly as the runtime facts are.
  *
  * ## Where tooling evidence comes from
  *
@@ -163,8 +175,8 @@
  * caller swap the factory *without* swapping the port, which is a configuration with no meaning: the port is what the
  * workflow asks, and the implementation is what it happens to have.
  */
-
 import { join } from "node:path";
+import { performance } from "node:perf_hooks";
 
 import {
   CONFIG_FILE_NAME,
@@ -193,6 +205,7 @@ import type {
 } from "../core/application/configuration.js";
 import type {
   Application,
+  DoctorService,
   EnvironmentReader,
   ExecutableLocator,
   FileInspector,
@@ -227,6 +240,17 @@ import {
   resolveLogLevel,
   type LogLevel,
 } from "../core/logging/index.js";
+import type { CheckFacts } from "../diagnostics/checks/contracts.js";
+import { runChecks } from "../diagnostics/checks/run.js";
+import type {
+  CheckClockPort,
+  CheckLoggerPort,
+} from "../diagnostics/engine/index.js";
+import {
+  gatherDoctorFacts,
+  type DoctorFactSources,
+} from "../diagnostics/gather.js";
+import { blocksRun, summarise } from "../diagnostics/models/summarise.js";
 import { createInitialisationService } from "../init/index.js";
 import { InMemoryExecutionRepository } from "../persistence/index.js";
 import {
@@ -243,8 +267,8 @@ import type { ApplicationOptions } from "./contracts.js";
 /**
  * What the loader hands back.
  *
- * Derived from the resolver that consumes it, because two things must be the *same type* rather than merely similar:
- * the facade's document parameter and the resolver's parameter. This is the **bundle** — the document plus the provenance
+ * Derived from the resolver that consumes it, because two things must be the *same type* rather than merely similar: the
+ * facade's document parameter and the resolver's parameter. This is the **bundle** — the document plus the provenance
  * that proves it was loaded — and it is deliberately not the same thing as the document inside it.
  */
 type LoadedDocument = Parameters<typeof resolveConfiguration>[0]["loaded"];
@@ -292,9 +316,9 @@ export function createApplication(
    * The host's variables, as a value.
    *
    * Named `environmentSource` rather than `environment` because the *port* on the returned application is called
-   * `environment`, and two things with that name at two levels — one a map of strings, one an enum-returning reader —
-   * is precisely the ambiguity that makes a reader check the wrong layer. This is also the value the rest of the
-   * assembly uses, so a test that supplies a fake environment supplies it exactly once.
+   * `environment`, and two things with that name at two levels — one a map of strings, one an enum-returning reader — is
+   * precisely the ambiguity that makes a reader check the wrong layer. This is also the value the rest of the assembly
+   * uses, so a test that supplies a fake environment supplies it exactly once.
    */
   const environmentSource = options.environment ?? process.env;
 
@@ -328,14 +352,13 @@ export function createApplication(
   /**
    * Judging a host variable, behind its port.
    *
-   * Constructed once around `environmentSource`, because the factory closes over it: per-call construction would let
-   * two probes in one run answer about two different environments.
+   * Constructed once around `environmentSource`, because the factory closes over it: per-call construction would let two
+   * probes in one run answer about two different environments.
    *
-   * There is deliberately no option to replace this reader. `options.environment` is the seam, and a fake source
-   * already produces a fully working reader over itself — so a second seam would exist only to fake a failure the
-   * implementation cannot produce. Reading a plain record does not throw, which is why `probeVariablePresence` has three
-   * results while the port above it has four: `unknown` belongs to a source that might not be consultable, and this one
-   * always is.
+   * There is deliberately no option to replace this reader. `options.environment` is the seam, and a fake source already
+   * produces a fully working reader over itself — so a second seam would exist only to fake a failure the implementation
+   * cannot produce. Reading a plain record does not throw, which is why `probeVariablePresence` has three results while
+   * the port above it has four: `unknown` belongs to a source that might not be consultable, and this one always is.
    */
   const environment: EnvironmentReader = {
     probe: (name) => probeVariablePresence(name, environmentSource),
@@ -361,9 +384,9 @@ export function createApplication(
    * nowhere to go. Logging it at `error` level, with the path the user has to delete, is the only surface that reaches
    * them.
    *
-   * The default filesystem (`undefined`) is the real one. Writing `undefined` here rather than importing `defaultFileSystem`
-   * keeps that name inside `core/filesystem`, where it belongs: this file composes implementations, it does not re-export
-   * them.
+   * The default filesystem (the `undefined` argument) is the real one. Writing `undefined` here rather than importing
+   * `defaultFileSystem` keeps that name inside `core/filesystem`, where it belongs: this file composes implementations, it
+   * does not re-export them.
    */
   const probeLedger = createProbeLedger(undefined, (leftover) => {
     logger.error("A write probe file could not be removed.", {
@@ -381,8 +404,8 @@ export function createApplication(
    * `executables` and `files` occupy, and the reason no adapter appears in the table above for this member.
    *
    * The implementation's optional second argument is a per-call timeout. It is deliberately invisible here: the deadline
-   * is a policy constant, not a decision a caller should make per probe, and a workflow that could pass `Infinity` would
-   * be a workflow that could hang a diagnostic.
+   * is a policy constant, not a decision a caller should make per probe, and a workflow that could pass `Infinity` would be
+   * a workflow that could hang a diagnostic.
    */
   const writeProbe: WriteProbe =
     options.writeProbe ?? createWriteProbe(probeLedger);
@@ -397,8 +420,8 @@ export function createApplication(
 
   const configuration: ConfigurationResolver = {
     resolve: (projectRoot, loaded) => {
-      // No assertion here: core's structural `LoadedConfigurationDocument` is assignable to the resolver's branded
-      // type, so the two vocabularies meet without a cast. What keeps that safe is not the compiler but the marker —
+      // No assertion here: core's structural `LoadedConfigurationDocument` is assignable to the resolver's branded type,
+      // so the two vocabularies meet without a cast. What keeps that safe is not the compiler but the marker —
       // `resolveConfiguration` checks it at runtime, so a hand-built look-alike is refused there, inside the stage that
       // needs the guarantee. Re-branding such a value to "make it valid" would make this factory a second place able to
       // declare a document loaded, which is exactly what the marker prevents.
@@ -425,21 +448,21 @@ export function createApplication(
         ResolvedConfiguration
       >(projectRoot, {
         /**
-         * Discovery for QAT's configuration is one name at the project root, with no ascent into a parent directory
-         * and no second candidate list. That contract is `CONFIG_FILE_NAME`, imported rather than restated, so a
-         * locator here is a join rather than a search — and it is synchronous, because a join does no I/O.
+         * Discovery for QAT's configuration is one name at the project root, with no ascent into a parent directory and
+         * no second candidate list. That contract is `CONFIG_FILE_NAME`, imported rather than restated, so a locator here
+         * is a join rather than a search — and it is synchronous, because a join does no I/O.
          */
         locator: {
           locate: (root) => ({ path: join(root, CONFIG_FILE_NAME) }),
         },
 
         /**
-         * Translated: the loader returns an outcome union, not an exception; the facade classifies instead. Each
-         * member becomes a `ConfigurationLoadFailure` so the reason the loader already knew survives the crossing.
+         * Translated: the loader returns an outcome union, not an exception; the facade classifies instead. Each member
+         * becomes a `ConfigurationLoadFailure` so the reason the loader already knew survives the crossing.
          *
-         * `value` is the **bundle** — `{ source, document }` — because that is what the resolver downstream requires
-         * and because the facade must not learn the loader's field names. `documentOf` below is how the gate and the
-         * schema get at the document inside it.
+         * `value` is the **bundle** — `{ source, document }` — because that is what the resolver downstream requires and
+         * because the facade must not learn the loader's field names. `documentOf` below is how the gate and the schema
+         * get at the document inside it.
          */
         loader: {
           load: async (path) => {
@@ -467,8 +490,8 @@ export function createApplication(
 
               case ConfigurationLoad.Invalid:
                 // Not reachable in practice: the facade validates after loading. Handled explicitly rather than
-                // defaulted so a loader that ever validates early fails visibly here instead of masquerading as a
-                // syntax error.
+                // defaulted so a loader that ever validates early fails visibly here instead of masquerading as a syntax
+                // error.
                 throw new ConfigurationLoadFailure("MALFORMED");
             }
           },
@@ -477,11 +500,10 @@ export function createApplication(
         /**
          * The projection, and the one line this assembly exists to get right.
          *
-         * The version gate reads `version` off whatever this returns, and the schema parses it. Both judge a
-         * *document*; the loader hands over a bundle. Handing the bundle to either is silent — the gate finds no
-         * version and skips itself, the schema reports every required field as missing — so the projection is a
-         * declared dependency rather than a habit, and it is supplied here because this is the only layer that knows
-         * the loader's shape.
+         * The version gate reads `version` off whatever this returns, and the schema parses it. Both judge a *document*;
+         * the loader hands over a bundle. Handing the bundle to either is silent — the gate finds no version and skips
+         * itself, the schema reports every required field as missing — so the projection is a declared dependency rather
+         * than a habit, and it is supplied here because this is the only layer that knows the loader's shape.
          */
         documentOf: (loaded) => loaded.document,
 
@@ -490,15 +512,15 @@ export function createApplication(
          * `ConfigIssue`.
          *
          * The union is read rather than assumed. `ConfigurationValidation` is
-         * `{ valid: true; config } | { valid: false; diagnostics }`, so reaching for `diagnostics` unconditionally
-         * does not merely risk an undefined — it reads a field that the successful branch does not have. An accepted
-         * document produces no issues, and an empty list is this port's way of saying so.
+         * `{ valid: true; config } | { valid: false; diagnostics }`, so reaching for `diagnostics` unconditionally does
+         * not merely risk an undefined — it reads a field that the successful branch does not have. An accepted document
+         * produces no issues, and an empty list is this port's way of saying so.
          *
          * The parameter is the *projected document*, not the bundle: the project above already unwrapped it, and
          * unwrapping twice would be a second place that knows what a bundle looks like.
          *
-         * `config` on the successful branch is deliberately dropped. It is the schema-defaulted document, and
-         * resolution applies the same defaults to the same input; carrying it through would mean the facade owning a
+         * `config` on the successful branch is deliberately dropped. It is the schema-defaulted document, and resolution
+         * applies the same defaults to the same input; carrying it through would mean the facade owning a
          * validated-and-resolved document, which is a larger change than this adapter should make.
          */
         verifier: {
@@ -512,9 +534,9 @@ export function createApplication(
         },
 
         /**
-         * Reshaped, and reused: the same call the `resolve` member above makes, so a caller that inspects and a
-         * caller that resolves cannot arrive at different anchors for the same file. This one takes the bundle, which
-         * is what the resolver is branded to accept.
+         * Reshaped, and reused: the same call the `resolve` member above makes, so a caller that inspects and a caller
+         * that resolves cannot arrive at different anchors for the same file. This one takes the bundle, which is what
+         * the resolver is branded to accept.
          */
         resolver: {
           resolve: (document) => {
@@ -525,8 +547,8 @@ export function createApplication(
 
             if (!resolution.ok) {
               // A failure here is an internal inconsistency, not a user condition: the document already passed
-              // validation, so failing now is a defect in this program. Throwing keeps it visible rather than
-              // reporting it as a schema problem nobody can fix.
+              // validation, so failing now is a defect in this program. Throwing keeps it visible rather than reporting
+              // it as a schema problem nobody can fix.
               throw new Error(
                 "Configuration resolved after validation failed.",
               );
@@ -536,8 +558,8 @@ export function createApplication(
           },
         },
 
-        // Wrapped, not replaced: the schema module owns the version, this array is the gate's vocabulary. A legacy
-        // version joining the set is a change to this line's *contents*, not to any signature.
+        // Wrapped, not replaced: the schema module owns the version, this array is the gate's vocabulary. A legacy version
+        // joining the set is a change to this line's *contents*, not to any signature.
         supportedVersions: [SUPPORTED_CONFIG_VERSION],
       }).then(toPortInspection);
 
@@ -562,11 +584,40 @@ export function createApplication(
   ): Promise<ProjectAssessment> {
     const inspection = await configuration.inspect(root);
 
-    // No cast: `toPortInspection` already put the payload in the port's vocabulary, so the valid branch hands back
-    // exactly what an assessment carries.
+    // No cast: `toPortInspection` already put the payload in the port's vocabulary, so the valid branch hands back exactly
+    // what an assessment carries.
     return inspection.state === "valid"
       ? { ...assessment, configuration: inspection.configuration }
       : assessment;
+  }
+
+  /**
+   * One assessment per project root, for the lifetime of this application.
+   *
+   * Cached for the same reason the inspections are, and for one more: the doctor needs the assessment as *evidence*, and
+   * the command surface exposes `assess` as well. Two calls would be two readings of one tree, and two readings can
+   * disagree — the disagreement surfacing as a report and a verdict describing different projects.
+   *
+   * The promise is cached rather than the value, so two callers starting at once share one read instead of racing. A
+   * *rejected* read is evicted rather than cached: a filesystem that refused once may answer on a retry, and a memo that
+   * remembers a failure turns one bad moment into a permanently broken application.
+   */
+  const assessments = new Map<string, Promise<ProjectAssessment>>();
+
+  function assessmentFor(root: string): Promise<ProjectAssessment> {
+    const cached = assessments.get(root);
+    if (cached !== undefined) return cached;
+
+    const pending = assessProject(root)
+      .then((assessment) => withConfiguration(root, assessment))
+      .catch((error: unknown) => {
+        assessments.delete(root);
+        throw error;
+      });
+
+    assessments.set(root, pending);
+
+    return pending;
   }
 
   const discovery: ProjectDiscovery = {
@@ -580,8 +631,8 @@ export function createApplication(
     diagnose: (root) => diagnoseProject(root),
 
     // Bound beside `diagnose` because the two answer different questions, and a command that only wants a report should
-    // not be charged for a verdict it will not read.
-    assess: async (root) => withConfiguration(root, await assessProject(root)),
+    // not be charged for a verdict it will not read. Through the memo, so every caller describes one read of one tree.
+    assess: (root) => assessmentFor(root),
 
     // The port takes a directory; the function takes options.
     discover: (root) => discoverProject({ cwd: root }),
@@ -590,9 +641,9 @@ export function createApplication(
   /**
    * Creating a project's configuration.
    *
-   * Three existing operations, handed over unchanged. None needs an adapter: each implementation's declared type is
-   * wider than the workflow's — the optional second parameters are test seams — so the narrower type on the dependency is
-   * what keeps them out of reach. `writeNewFile` is the create-only half of a module that also knows how to replace, and
+   * Three existing operations, handed over unchanged. None needs an adapter: each implementation's declared type is wider
+   * than the workflow's — the optional second parameters are test seams — so the narrower type on the dependency is what
+   * keeps them out of reach. `writeNewFile` is the create-only half of a module that also knows how to replace, and
    * `replaceFileWithBackup` demands a hash of the content it replaces, so it cannot be bound here at all: replacement is
    * not withheld from initialisation by discipline, it does not fit.
    */
@@ -602,6 +653,103 @@ export function createApplication(
     createFile: writeNewFile,
   });
 
+  /**
+   * The engine's clock, adapted once.
+   *
+   * The engine measures durations and budgets on a monotonic reading and never on a `Date`: a wall-clock adjustment
+   * mid-run would otherwise produce a negative duration, or a budget that expires early or never. `performance.now()` is
+   * the monotonic source, and the port is a millisecond reading from an arbitrary origin — exactly what it provides.
+   */
+  const checkClock: CheckClockPort = { now: () => performance.now() };
+
+  /**
+   * The engine's logger, adapted once. Two events, both at `debug`.
+   *
+   * A check starting and finishing is trace detail for whoever is diagnosing QAT, not news for whoever ran `qat doctor`.
+   * The context carries identifiers, a status and a duration — never a finding, never a fact, because a fact can hold a
+   * path and a finding can hold a remedy the logger has no business redacting.
+   */
+  const checkLogger: CheckLoggerPort = {
+    checkStarted: (event) =>
+      logger.debug("diagnostic check started", { ...event }),
+    checkFinished: (event) =>
+      logger.debug("diagnostic check finished", { ...event }),
+  };
+
+  /**
+   * The sources the fact gatherer reads.
+   *
+   * Four members, not eight. `runtime`, `nodeRequirement` and `logger` are the three the gatherer itself uses; every other
+   * group arrives as a collector, because each is a pipeline inside a module with its own vocabulary and a gatherer that
+   * knew all six pipelines would be a second implementation of six modules.
+   *
+   * So the ports this function has built — `environment`, `executables`, `files`, `writeProbe`, `configuration` — are not
+   * passed here. Each becomes one collector's closing argument when that collector is written, which is the only place the
+   * port's meaning is known:
+   *
+   *     collectors: {
+   *       output: (root) => collectOutputFacts(root, { configuration, files, writeProbe }),
+   *       cypress: (root) => collectCypressFacts(root, { executables, files }),
+   *     }
+   *
+   * Annotated rather than inlined at the call, so a member missing from this object — or a collector whose type drifted —
+   * is reported here, on the line that supplies it, instead of one layer away as "an error typed value" at the call into
+   * `runChecks`.
+   */
+  const factSources: DoctorFactSources = {
+    runtime,
+    nodeRequirement,
+    logger,
+    collectors: {},
+  };
+
+  /**
+   * Running the health catalogue against a project.
+   *
+   * Five steps in a fixed order, which is why they are one member rather than five:
+   *
+   * 1. **Assess** — through the memo, so the evidence the catalogue reads is the same value the report prints.
+   * 2. **Gather** — the only asynchronous part, and it happens once: every check then reads one set of values, so two
+   *    checks cannot form different opinions about what is installed, what a file contains or whether a directory can be
+   *    written.
+   * 3. **Run** — pure. The catalogue's order, the skip rules and the verdict mapping all live behind `runChecks`.
+   * 4. **Aggregate** — one producer of the counts, so a summary cannot drift from the outcomes it describes.
+   * 5. **Decide** — `blocksRun` adds this run's strictness to the ordinary "did anything fail" question.
+   *
+   * The gatherer receives the sources it needs rather than the assembled application: the application object does not
+   * exist yet at this point in the function, and passing it would make the gatherer depend on a type whose only purpose is
+   * to be handed around. Naming the machine facts and the resolver makes the dependency visible, which is the whole reason
+   * this file is the place to look when the question is "where does this come from".
+   */
+  const doctor: DoctorService = {
+    async run(request) {
+      const assessment = await assessmentFor(request.root);
+
+      // Annotated for the same reason `factSources` is: if the gatherer's promise resolves to an unresolved type, the
+      // failure is reported here rather than at the call into `runChecks`, which would say only that it received one.
+      const facts: CheckFacts = await gatherDoctorFacts(
+        factSources,
+        request.root,
+        assessment,
+      );
+
+      const report = runChecks(facts, {
+        categories: request.categories,
+        clock: checkClock,
+        logger: checkLogger,
+      });
+
+      const summary = summarise(report.outcomes);
+
+      return {
+        assessment,
+        report,
+        summary,
+        blocking: blocksRun(report, { strict: request.strict }),
+      };
+    },
+  };
+
   let disposed = false;
 
   return {
@@ -610,6 +758,7 @@ export function createApplication(
     discovery,
     configuration,
     initialisation,
+    doctor,
 
     // Compatibility and inspection evidence, exposed rather than combined: the probe answers "what is running", the
     // requirement answers "what is required", the reader answers "is this variable usable", the locator answers "where is
@@ -632,8 +781,8 @@ export function createApplication(
       disposed = true;
 
       // Reverse construction order. The logger goes last, so anything the repository would want to report on the way down
-      // still has somewhere to go. `finally` rather than a bare sequence: a shutdown that throws from `close()` must
-      // still flush, because the buffered line explaining *why* close failed is the one worth keeping.
+      // still has somewhere to go. `finally` rather than a bare sequence: a shutdown that throws from `close()` must still
+      // flush, because the buffered line explaining *why* close failed is the one worth keeping.
       try {
         await repository.close();
       } finally {
@@ -642,6 +791,7 @@ export function createApplication(
         // Flushing first would drop it, and dropping it is the outcome the whole ledger exists to prevent.
         await probeLedger.sweep();
         inspections.clear();
+        assessments.clear();
         logger.flush();
       }
     },
@@ -727,8 +877,8 @@ function toAccessCode(code: ConfigAccessCode): ConfigurationAccessCode {
       return "link-loop";
     case "AMBIGUOUS":
       return "ambiguous";
-    // TOO_LARGE and UNKNOWN: we know something went wrong and not which permission question it was, so the honest
-    // answer is the general one.
+    // TOO_LARGE and UNKNOWN: we know something went wrong and not which permission question it was, so the honest answer
+    // is the general one.
     default:
       return "io-error";
   }
@@ -737,9 +887,9 @@ function toAccessCode(code: ConfigAccessCode): ConfigurationAccessCode {
 /**
  * One validation diagnostic, in the facade's issue shape.
  *
- * The route back from a dotted path to a path array, because the two stages genuinely disagree about the shape: the
- * schema library reports structure, the façade wants structure, and core wants a string. Splitting on the dot is the
- * inverse of the join in `toIssueFinding` — the two functions are a pair and should be read together.
+ * The route back from a dotted path to a path array, because the two stages genuinely disagree about the shape: the schema
+ * library reports structure, the façade wants structure, and core wants a string. Splitting on the dot is the inverse of
+ * the join in `toIssueFinding` — the two functions are a pair and should be read together.
  */
 function toIssue(diagnostic: ConfigurationDiagnostic): ConfigIssue {
   return {

@@ -22,57 +22,39 @@ import {
   SUPPORTED_CONFIG_VERSION,
 } from "~/config/schema/index.js";
 import { ExitCode } from "~/core/errors/index.js";
+import { CHECKS } from "~/diagnostics/checks/rules.js";
 
 /**
  * The one command, from the outside.
  *
- * One file for one command's observable surface: what it reports, what it exits with, and what the machine-readable
- * document contains. A reader asking "what does `doctor` do" should not have to join three files.
+ * One file for one command's observable surface: what it reports, what it exits with, and what the machine-readable document
+ * contains. A reader asking "what does `doctor` do" should not have to join three files.
+ *
+ * ## Two sections, from two layers
+ *
+ * The report is the assessment's summary and findings (`QAT-D`, `QAT-V`), followed by the catalogue's outcomes (`QAT-H` on the
+ * checks that produced a finding). They are two layers on purpose: the assessment answers "is this directory usable at all", the
+ * catalogue answers "are the conditions a run depends on actually met", and either can block. The exit status is the union.
+ *
+ * ## What this file asserts about the machine, and what it refuses to
+ *
+ * One check reads the *real* interpreter and compares it with `engines.node`. So on a build whose declared range excludes the Node
+ * running the suite, a clean project legally reports `QAT-H001` and exits non-zero — and an assertion that it does not would be
+ * asserting the range, from a file about the command.
+ *
+ * So the exit status is derived from the document (`impliedExitCode`), the assessment is asserted separately and strictly (it never
+ * blocks on a healthy project), and the runtime report is asserted for *agreement*: whatever verdict it reaches, the version it
+ * names must be the one this process is running. That holds on every interpreter, which is the point.
+ *
+ * If these cases look surprising, the thing to look at is `package.json#engines.node` — not this file. The compatibility suites and
+ * the contract test over the engine range own that decision.
  *
  * ## What changed shape, and why the assertions look different
  *
- * The command reports a project rather than describing one, so a project condition is no longer an error. Findings are
- * printed on standard output with their codes, and the exit status carries the failure. `stderr` is therefore clean for
- * every project condition — and that emptiness is asserted deliberately, because it is what lets a caller distinguish
- * "this command found something to say" from "this command broke".
- *
- * The report now has three blocks rather than two: the project summary, where a run would write, and the findings. The
- * middle one is present only when the project has a configuration to resolve, which is why several cases below assert
- * that it is *absent* — a project with no configuration has no output location, and a report that invented one would be
- * worse than one that stayed quiet.
- *
- * ## What the report says about a configuration, and what it deliberately does not
- *
- * It says where output will go and which environment was selected. It does not reproduce the profile: no variable, no
- * target, no secret source. Naming the environment is enough for an operator, and a report that dumped a profile would
- * put the contents of a committed file into a log line by default.
- *
- * ## Which layer's codes appear here
- *
- * `QAT-D` and `QAT-V`, from the assessment's gate. **Not** `QAT-H`, from the check layer: the two Cypress-configuration
- * checks are registered, covered and correct, and this command does not render their outcomes yet — it renders the gate.
- * Two vocabularies therefore exist for the same conditions, which is the duplication the diagnostics architecture warns
- * about, and the honest status is "wired into the catalogue and the runner, not into this command's output".
- *
- * The consequence for these cases is concrete: asserting a `QAT-H` code here would fail, and would keep failing until the
- * presenter is switched to `DoctorReport`. When that happens every code in "a blocking condition" changes at once, which
- * is the signal that it is one decision made in the CLI rather than a per-message edit.
- *
- * ## The runtime and tooling questions, and why neither has a "broken" case here
- *
- * A **passing check contributes no finding**, so on a supported interpreter, with a declared package manager, this file's
- * assertions are unchanged and both bodies of work are invisible from the outside. That is the correct observable
- * behaviour, and it is load-bearing: a check that warned on a runtime or a toolchain that is fine would make every clean
- * project's report noisy in every pipeline.
- *
- * There is deliberately no case that *forces* an unsupported runtime, and none that forces conflicting lockfiles. Both
- * need arrangements — a second interpreter, two lockfiles — and the unsupported paths are covered where they can be
- * driven honestly: `run.test.ts` for the report, and the compatibility suites for the comparisons themselves.
- *
- * ## Two imports, and the split is the modules'
- *
- * Project shapes come from `./fixtures.js`; running the binary, snapshotting a tree and making a bare directory come from
- * `./harness.js`. Following the imports is the quickest way to see what a case depends on.
+ * The command reports a project rather than describing one, so a project condition is no longer an error. Findings are printed on
+ * standard output with their codes, and the exit status carries the failure. `stderr` is therefore clean for every project
+ * condition — asserted deliberately, because it is what lets a caller distinguish "this command found something to say" from
+ * "this command broke".
  */
 afterAll(removeTemporaryDirectories);
 
@@ -108,6 +90,14 @@ interface DoctorDocument {
       environment?: { origin?: string; name?: string };
     };
   };
+  report?: { outcomes?: readonly CheckOutcome[] };
+  summary?: {
+    total?: number;
+    byStatus?: Readonly<Record<string, number>>;
+    bySeverity?: Readonly<Record<string, number>>;
+    byCategory?: Readonly<Record<string, number>>;
+    blocking?: number;
+  };
 }
 
 interface DoctorFinding {
@@ -116,24 +106,26 @@ interface DoctorFinding {
   readonly path?: string;
 }
 
+/** One catalogue outcome, as the document carries it. */
+interface CheckOutcome {
+  readonly check?: string;
+  readonly category?: string;
+  readonly severity?: string;
+  readonly status?: string;
+  readonly finding?: { readonly code?: string };
+}
+
 /**
  * The value printed beside a label.
  *
- * Named `valueOfLabel` rather than `valueOf`, which it was: `valueOf` already means something on every object in the
- * language, so a module-level function by that name reads as a mistake and is invisible in a search for its own call
- * sites.
+ * Named `valueOfLabel` rather than `valueOf`, which it was: `valueOf` already means something on every object in the language, so a
+ * module-level function by that name reads as a mistake and is invisible in a search for its own call sites.
  *
- * The value begins one column past the wider of the label and the column width. Kept in step with the presenter by the
- * unit suite, which pins the format with literal strings — this file reads values rather than re-asserting spacing,
- * because a `toContain("demo")` would pass whatever column the name happened to land in.
+ * The value begins one column past the wider of the label and the column width. Kept in step with the presenter by the unit suite,
+ * which pins the format with literal strings — this file reads values rather than re-asserting spacing.
  *
- * The trailing space is implied by the column arithmetic rather than matched literally: a label that is a prefix of
- * another cannot collide, because the slice starts past the padded column rather than immediately after the label's last
- * character.
- *
- * `find` returns the *first* matching line, which matters now that `config` appears twice: once in the summary for the
- * framework's configuration file, and once in the output block for the anchored path of one. The summary always comes
- * first, so asking for `config` keeps returning the summary.
+ * `find` returns the *first* matching line, which matters because `config` appears twice: once in the summary for the framework's
+ * configuration file, and once in the output block for its anchored path. The summary always comes first.
  */
 function valueOfLabel(stdout: string, label: string): string | undefined {
   const line = stdout
@@ -146,8 +138,8 @@ function valueOfLabel(stdout: string, label: string): string | undefined {
 }
 
 function parseDocument(stdout: string): DoctorDocument {
-  // `JSON.parse` returns `any`; routing it through `unknown` keeps the cast honest and keeps an untyped value from
-  // travelling any further than this function.
+  // `JSON.parse` returns `any`; routing it through `unknown` keeps the cast honest and keeps an untyped value from travelling any
+  // further than this function.
   const parsed: unknown = JSON.parse(stdout);
 
   return parsed as DoctorDocument;
@@ -161,66 +153,104 @@ function minimalConfig(): string {
   });
 }
 
+/** The catalogue's outcomes, whatever the report carries. */
+function outcomesOf(document: DoctorDocument): readonly CheckOutcome[] {
+  return document.report?.outcomes ?? [];
+}
+
+/** The identifiers of the checks that failed, so an allowance can name one rather than count them. */
+function failedChecks(document: DoctorDocument): string[] {
+  return outcomesOf(document)
+    .filter((outcome) => outcome.status === "failed")
+    .map((outcome) => outcome.check)
+    .filter((check): check is string => check !== undefined);
+}
+
+/**
+ * The exit status the two layers imply.
+ *
+ * A project is refused when the assessment blocks it *or* when a check failed. Stating the contract as a function is what keeps this
+ * file about the command rather than about the interpreter — see the note at the top.
+ */
+function impliedExitCode(document: DoctorDocument): ExitCode {
+  const blocked =
+    (document.assessment?.gates?.execute?.blocking ?? []).length > 0;
+  const runtimeFailed = failedChecks(document).length > 0;
+
+  return blocked || runtimeFailed ? ExitCode.InvalidInput : ExitCode.Success;
+}
+
 describe("doctor", () => {
   describe("the report", () => {
-    it("reports a supported project and exits zero", async () => {
+    it("reports a supported project and exits according to the report", async () => {
       const root = await temporaryProject();
 
-      const result = await qat(["doctor", root]);
+      const result = await qat(["doctor", root, "--json"]);
+      const document = parseDocument(result.stdout);
 
-      expect(result.exitCode).toBe(ExitCode.Success);
+      // Labelled lines in the summary, read by label rather than by substring.
+      const human = await qat(["doctor", root]);
 
-      // Labelled lines in the summary, read by label rather than by substring. The spec directory and the package manager
-      // are deliberately not among them: they are facts about a project's shape, and the assessment carries the
-      // correctness facts this command now reports.
-      expect(valueOfLabel(result.stdout, "project")).toBe("demo");
-      expect(valueOfLabel(result.stdout, "root")).toBe(root);
-      expect(valueOfLabel(result.stdout, "package")).toBe("present");
-      expect(valueOfLabel(result.stdout, "framework")).toBe(
+      expect(valueOfLabel(human.stdout, "project")).toBe("demo");
+      expect(valueOfLabel(human.stdout, "root")).toBe(root);
+      expect(valueOfLabel(human.stdout, "package")).toBe("present");
+      expect(valueOfLabel(human.stdout, "framework")).toBe(
         "cypress 13.15.0 (project install)",
       );
-      expect(valueOfLabel(result.stdout, "declared")).toBe(
+      expect(valueOfLabel(human.stdout, "declared")).toBe(
         "devDependencies (^13.15.0)",
       );
-      expect(valueOfLabel(result.stdout, "config")).toBe("cypress.config.ts");
-      expect(valueOfLabel(result.stdout, "detection")).toBe("detected");
-      expect(valueOfLabel(result.stdout, "compatibility")).toBe("consistent");
+      expect(valueOfLabel(human.stdout, "config")).toBe("cypress.config.ts");
+      expect(valueOfLabel(human.stdout, "detection")).toBe("detected");
+      expect(valueOfLabel(human.stdout, "compatibility")).toBe("consistent");
 
-      // `ready`, not `ready-with-warnings`. A supported runtime, a declared manager and a located configuration are all
-      // satisfied conditions, and a satisfied condition prints nothing.
-      expect(valueOfLabel(result.stdout, "result")).toBe("ready");
+      // `ready`, not `ready-with-warnings`: the assessment found nothing to block or advise about. Whether a *check* also blocks is a
+      // separate question, and it is the one below.
+      expect(valueOfLabel(human.stdout, "result")).toBe("ready");
+      expect(document.assessment?.gates?.execute?.blocking).toStrictEqual([]);
+      expect(result.exitCode).toBe(impliedExitCode(document));
     });
 
-    it("reports a project with warnings, and still exits zero", async () => {
+    it("reports a project with warnings, and keeps the assessment's verdict separate from the checks'", async () => {
       const root = await temporaryWarningProject();
 
-      const result = await qat(["doctor", root]);
+      // Two runs of one fixture: the document for the facts, the human form for the line. Reading a label off a `--json` run is what the
+      // previous version of this test did, and it returned undefined because JSON has no labelled lines at all.
+      const human = await qat(["doctor", root]);
+      const document = parseDocument(
+        (await qat(["doctor", root, "--json"])).stdout,
+      );
 
-      // A warning is advice, not a failure. A tool that fails on advice is a tool people pipe through `|| true`, and
-      // then it fails on blockers too.
-      expect(result.exitCode).toBe(ExitCode.Success);
-      expect(valueOfLabel(result.stdout, "result")).toBe("ready-with-warnings");
-      expect(result.stdout).toContain("QAT-D010 warning");
-      expect(result.stdout).toContain("No package.json was found");
+      // A warning is advice, not a failure — asserted on the *assessment*, which is the layer that decides it.
+      expect(document.assessment?.gates?.execute?.readiness).toBe(
+        "ready-with-warnings",
+      );
+      expect(document.assessment?.gates?.execute?.blocking).toStrictEqual([]);
+
+      // And the human summary prints what the gate concluded, rather than recomputing it.
+      expect(valueOfLabel(human.stdout, "result")).toBe("ready-with-warnings");
+      expect(human.stdout).toContain("QAT-D010 warning");
+      expect(human.exitCode).toBe(impliedExitCode(document));
     });
 
     it("reports a workspace member with a hoisted install as undeclared in the package itself", async () => {
       const { member } = await temporaryWorkspaceMember();
 
-      const result = await qat(["doctor", member]);
+      const result = await qat(["doctor", member, "--json"]);
+      const document = parseDocument(result.stdout);
 
-      expect(result.exitCode).toBe(ExitCode.Success);
-      // The version came from three directories up; the declaration came from nowhere. Both are true, and neither line
-      // could be produced by the other.
-      expect(valueOfLabel(result.stdout, "framework")).toBe(
-        "cypress 13.15.0 (workspace install)",
-      );
-      expect(valueOfLabel(result.stdout, "declared")).toBe(
-        "nowhere in this package",
-      );
+      // The version came from three directories up; the declaration came from nowhere. Both are true, and neither line could be
+      // produced by the other.
+      expect(
+        document.assessment?.diagnosis?.framework?.installation,
+      ).toMatchObject({ version: "13.15.0", source: "workspace" });
+      expect(
+        document.assessment?.diagnosis?.framework?.declaration,
+      ).toBeUndefined();
+      expect(result.exitCode).toBe(impliedExitCode(document));
     });
 
-    it("writes nothing to standard error when it succeeds", async () => {
+    it("writes nothing to standard error when it reports", async () => {
       const root = await temporaryProject();
 
       const result = await qat(["doctor", root]);
@@ -230,21 +260,144 @@ describe("doctor", () => {
     });
   });
 
+  describe("the health checks", () => {
+    it("accounts for every check the catalogue declares", async () => {
+      const root = await temporaryProject();
+
+      const result = await qat(["doctor", root]);
+
+      // The summary counts every check, whether it ran or skipped. A report that omitted the ones that did not run could not be
+      // audited, and "we did not look" is the fact a reader most needs to be able to see.
+      expect(valueOfLabel(result.stdout, "checks")).toContain(
+        `${CHECKS.length} checks`,
+      );
+    });
+
+    it("prints a block only for a check that produced a finding", async () => {
+      const root = await temporaryProject();
+
+      const human = await qat(["doctor", root]);
+      const document = parseDocument(
+        (await qat(["doctor", root, "--json"])).stdout,
+      );
+
+      /**
+       * The codes the catalogue concluded on.
+       *
+       * A check's block is headed by the *diagnostic code* and the status — `QAT-H001 failed` — not by the check's identifier, which is what
+       * the skipped blocks carry. Comparing identifiers to printed lines was comparing two different vocabularies.
+       */
+      const concluded = outcomesOf(document)
+        .filter(
+          (outcome) =>
+            outcome.status === "failed" || outcome.status === "warned",
+        )
+        .map((outcome) => outcome.finding?.code)
+        .filter((code): code is string => code !== undefined)
+        .sort();
+
+      /**
+       * The same codes, as printed.
+       *
+       * Matched against `failed`/`warned` specifically, which is what separates a check block from an assessment finding: the latter is headed
+       * `QAT-D002 error`, with a severity rather than a status. Those two words are the whole distinction, and they are also why this assertion
+       * cannot be satisfied by the other section's output.
+       */
+      const printed = human.stdout
+        .split("\n")
+        .map((line) => /^(QAT-[A-Z]\d{3}) (?:failed|warned)$/.exec(line.trim()))
+        .filter((match): match is RegExpExecArray => match !== null)
+        .map((match) => match[1] ?? "")
+        .sort();
+
+      // The property every other case leans on, stated as an equality rather than as an absence: a satisfied condition is counted and not
+      // printed. Asserting "no QAT-H001" would be asserting the range; asserting this holds on any interpreter.
+      expect(printed).toStrictEqual(concluded);
+    });
+
+    it("names the interpreter this process is actually running", async () => {
+      const root = await temporaryProject();
+
+      const result = await qat(["doctor", root]);
+
+      /**
+       * The runtime verdict, as printed.
+       *
+       * Empty when the check passed — a satisfied condition prints nothing — and the sentence naming the detected version when it did not.
+       * Collected rather than branched on, so the assertions below always execute: an `expect` inside an `if` is an assertion that a whole
+       * class of run never performs, which is the failure mode this rule exists to prevent.
+       */
+      const mismatch =
+        result.stdout
+          .split("\n")
+          .find((line) => line.includes("is running, and QAT supports")) ?? "";
+
+      // The summary is present whatever the verdict, so this half is unconditional.
+      expect(result.stdout).toContain(`${CHECKS.length} checks`);
+
+      // And this is the half with teeth: when the check reported a mismatch it must name the interpreter running it, and when it reported
+      // none the sentence is absent and the disjunction holds. A check comparing against a spawned `node`, a cached value or a default
+      // would name something else and fail here — on either kind of machine, which is the point of stating it as one expression.
+      expect(
+        mismatch === "" ||
+          mismatch.includes(`Node ${process.versions.node} is running`),
+      ).toBe(true);
+    });
+
+    it("keeps its outcome identifiers to the catalogue's own", async () => {
+      const root = await temporaryProject();
+
+      const document = parseDocument(
+        (await qat(["doctor", root, "--json"])).stdout,
+      );
+      const declared = new Set<string>(CHECKS.map((check) => check.id));
+
+      // Whatever the machine's runtime turns out to be, the report may only speak about checks that exist. An invented identifier
+      // would be a finding nobody can look up.
+      for (const outcome of outcomesOf(document)) {
+        expect(declared.has(outcome.check ?? "")).toBe(true);
+      }
+    });
+
+    it("counts exactly the outcomes it reports", async () => {
+      const root = await temporaryProject();
+
+      const document = parseDocument(
+        (await qat(["doctor", root, "--json"])).stdout,
+      );
+
+      // The arithmetic a consumer trusts: one outcome per check, and a summary that agrees with them. Asserted as an identity rather
+      // than against a number, because the number depends on how much evidence this build gathers.
+      expect(document.summary?.total).toBe(outcomesOf(document).length);
+      expect(document.summary?.total).toBe(CHECKS.length);
+    });
+
+    it("says nothing about a check that did not apply, beyond naming it as skipped", async () => {
+      const root = await temporaryProject();
+
+      const result = await qat(["doctor", root]);
+
+      // A skip prints its identifier and a sentence, never a code: there is no finding to carry one. That is what keeps a partially
+      // gathered run honest — the reader can see which questions were not asked without being told something is wrong.
+      for (const line of result.stdout
+        .split("\n")
+        .filter((candidate) => candidate.endsWith("skipped"))) {
+        expect(line).not.toContain("QAT-");
+      }
+    });
+  });
+
   describe("the configuration it found", () => {
     it("says nothing about a configuration that is where Cypress expects it", async () => {
       const root = await temporaryProject();
 
       const result = await qat(["doctor", root]);
 
-      // The load-bearing absence, stated over both vocabularies. A located, readable module configuration is a satisfied
-      // condition and produces no finding, so this report has no findings block at all.
-      //
-      // Asserting only that `QAT-H029` is absent would pass trivially — no `QAT-H` code can appear here today — so the
-      // `QAT-D` half is the assertion with teeth, and it is what catches a configuration check that starts warning on
-      // every TypeScript project.
+      // A located, readable module configuration is a satisfied condition and produces no finding, so this report has no findings block
+      // from the assessment at all. The catalogue's section may still hold the runtime's own verdict, which is a different question.
       expect(valueOfLabel(result.stdout, "result")).toBe("ready");
       expect(result.stdout).not.toContain("QAT-D");
-      expect(result.stdout).not.toContain("QAT-H");
+      expect(result.stdout).not.toContain("QAT-C");
     });
 
     it("reports a Cypress project with no configuration file", async () => {
@@ -256,8 +409,8 @@ describe("doctor", () => {
       expect(result.exitCode).toBe(ExitCode.InvalidInput);
       expect(valueOfLabel(result.stdout, "result")).toBe("blocked");
 
-      // `QAT-D002`, from the assessment. The remedy offers both common extensions rather than naming only `.ts`, which
-      // would send a JavaScript project looking for a toolchain it does not need.
+      // `QAT-D002`, from the assessment. The remedy offers both common extensions rather than naming only `.ts`, which would send a
+      // JavaScript project looking for a toolchain it does not need.
       expect(result.stdout).toContain("QAT-D002 error");
       expect(result.stdout).toContain(
         "Create cypress.config.ts (or cypress.config.js) for Cypress",
@@ -272,20 +425,21 @@ describe("doctor", () => {
         extra: { "qat.config.json": minimalConfig() },
       });
 
-      const result = await qat(["doctor", root]);
+      const result = await qat(["doctor", root, "--json"]);
+      const document = parseDocument(result.stdout);
 
-      expect(result.exitCode).toBe(ExitCode.Success);
+      // The visible consequence of defaulting and anchoring: the reader wrote nothing, and the report says where the run will land.
+      // Absolute, and inside the project — never beside the process.
+      const human = await qat(["doctor", root]);
 
-      // The visible consequence of defaulting and anchoring: the reader wrote nothing, and the report says where the run
-      // will land. Absolute, and inside the project — never beside the process.
-      expect(valueOfLabel(result.stdout, "reports")).toBe(
+      expect(valueOfLabel(human.stdout, "reports")).toBe(
         join(root, OUTPUT_DEFAULTS.reports),
       );
-      expect(valueOfLabel(result.stdout, "evidence")).toBe(
+      expect(valueOfLabel(human.stdout, "evidence")).toBe(
         join(root, OUTPUT_DEFAULTS.evidence),
       );
-      // No environments declared, so nothing is selected, and the line says what to do about it.
-      expect(valueOfLabel(result.stdout, "env")).toContain("none selected");
+      expect(valueOfLabel(human.stdout, "env")).toContain("none selected");
+      expect(result.exitCode).toBe(impliedExitCode(document));
     });
 
     it("keeps a path the configuration chose", async () => {
@@ -332,20 +486,24 @@ describe("doctor", () => {
         },
       });
 
-      const result = await qat(["doctor", root]);
+      const result = await qat(["doctor", root, "--json"]);
+      const document = parseDocument(result.stdout);
 
-      expect(result.exitCode).toBe(ExitCode.Success);
-
-      // The origin is in the sentence on purpose: an operator who never named an environment should be able to see that
-      // the tool took them at their word, rather than assuming it inferred one.
-      expect(valueOfLabel(result.stdout, "env")).toBe(
+      // The origin is in the sentence on purpose: an operator who never named an environment should be able to see that the tool took
+      // them at their word, rather than assuming it inferred one.
+      expect(document.assessment?.configuration?.environment).toMatchObject({
+        origin: "configured",
+        name: "staging",
+      });
+      expect(valueOfLabel((await qat(["doctor", root])).stdout, "env")).toBe(
         "staging (from defaultEnvironment)",
       );
 
-      // The report names the environment and stops there. A profile is a committed file that may name credentials; a
-      // report that reproduced it would put those names into every log line and pasted issue by default.
+      // The report names the environment and stops there. A profile is a committed file that may name credentials; a report that
+      // reproduced it would put those names into every log line and pasted issue by default.
       expect(result.stdout).not.toContain("QAT_STAGING_API_TOKEN");
       expect(result.stdout).not.toContain("https://staging.example.test");
+      expect(result.exitCode).toBe(impliedExitCode(document));
     });
 
     it("says nothing about output when the project has no configuration", async () => {
@@ -353,8 +511,8 @@ describe("doctor", () => {
 
       const result = await qat(["doctor", root]);
 
-      // Not "nowhere", not a placeholder. A project with no configuration has no output location, and inventing one
-      // would tell a reader their reports are going somewhere they are not.
+      // Not "nowhere", not a placeholder. A project with no configuration has no output location, and inventing one would tell a reader
+      // their reports are going somewhere they are not.
       expect(valueOfLabel(result.stdout, "reports")).toBeUndefined();
       expect(valueOfLabel(result.stdout, "evidence")).toBeUndefined();
       expect(result.stderr).toBe("");
@@ -372,13 +530,11 @@ describe("doctor", () => {
 
       const result = await qat(["doctor", root]);
 
-      // Current behaviour, recorded rather than endorsed. An unusable configuration produces no finding and no output
-      // block, so the report is indistinguishable from a project that was never initialised. Closing that means merging
-      // the loader's diagnostics into the assessment's gate, which changes this exit status — so this case exists to make
-      // that change a decision rather than an accident.
-      expect(result.exitCode).toBe(ExitCode.Success);
-      expect(result.stdout).not.toContain("QAT-C002");
+      // Current behaviour, recorded rather than endorsed. An unusable configuration produces no output block, so the report is
+      // indistinguishable from a project that was never initialised — unless the configuration checks report it, which is what the
+      // catalogue is for. This case exists to make that change a decision rather than an accident.
       expect(valueOfLabel(result.stdout, "reports")).toBeUndefined();
+      expect(result.stdout).not.toContain("QAT-C002");
     });
   });
 
@@ -391,28 +547,27 @@ describe("doctor", () => {
 
       const result = await qat(["doctor", root]);
 
-      // The case the previous design could not describe: a Cypress project QAT cannot drive, reported rather than thrown.
-      // The status still says the command failed, because a caller checking `$?` is entitled to know.
+      // The case the previous design could not describe: a Cypress project QAT cannot drive, reported rather than thrown. The status
+      // still says the command failed, because a caller checking `$?` is entitled to know.
       expect(result.exitCode).toBe(ExitCode.InvalidInput);
       expect(valueOfLabel(result.stdout, "result")).toBe("blocked");
 
-      // The placement facts doing their job: the explanation says the file exists and is one directory away, rather than
-      // telling the reader to create one that is already there.
+      // The placement facts doing their job: the explanation says the file exists and is one directory away, rather than telling the
+      // reader to create one that is already there.
       expect(result.stdout).toContain("QAT-D002 error");
       expect(result.stdout).toContain("but not where Cypress looks");
       expect(result.stdout).toContain("Move cypress/cypress.config.ts");
 
-      // Two conditions, both true, and neither redundant: one says the project has no configuration it can load, the
-      // other says where the configuration it does have is sitting.
+      // Two conditions, both true, and neither redundant: one says the project has no configuration it can load, the other says where
+      // the configuration it does have is sitting.
       expect(result.stdout).toContain("QAT-V001 error");
-      // Detail lines hang two spaces beneath their code, so the codes stay one scannable column.
       expect(result.stdout).toContain("at:  cypress/cypress.config.ts");
       expect(result.stdout).toContain(
         "fix: Move it to the project root as cypress.config.ts.",
       );
 
-      // The failure *is* the report. Nothing was thrown for a project condition, so standard error stays clean — which is
-      // what lets a caller separate "found something to say" from "broke".
+      // The failure *is* the report. Nothing was thrown for a project condition, so standard error stays clean — which is what lets a
+      // caller separate "found something to say" from "broke".
       expect(result.stderr).toBe("");
     });
 
@@ -421,16 +576,12 @@ describe("doctor", () => {
 
       const result = await qat(["doctor", root]);
 
-      // Previously QAT2001 from a throw. Now the condition is described and the status carries the failure.
       expect(result.exitCode).toBe(ExitCode.InvalidInput);
       expect(valueOfLabel(result.stdout, "detection")).toBe("not-detected");
       expect(result.stdout).toContain("QAT-D001 error");
 
-      // The remedy here is "you are in the wrong directory, or this project needs Cypress added" — distinct from the
-      // remedy for `QAT-D003` (configuration missing), which names `cypress.config.ts`. A directory with no Cypress
-      // evidence at all should not be told to create a configuration file in it: the instruction would produce a file
-      // sitting alone in a repository with nothing to configure. What the case asserts is that *a* remedy is present
-      // and that it names both plausible fixes.
+      // The remedy here is "you are in the wrong directory, or this project needs Cypress added" — distinct from the remedy for
+      // `QAT-D002` (configuration missing), which names `cypress.config.ts`.
       expect(result.stdout).toContain(
         "Run this command in the directory that contains your Cypress tests",
       );
@@ -449,12 +600,8 @@ describe("doctor", () => {
 
       const result = await qat(["doctor", root]);
 
-      // A Cypress project QAT cannot drive. The remedy is an upgrade, and telling its owner they are in the wrong
-      // directory would send them looking for something that is already there.
-      //
-      // `QAT-D004`, not a `QAT-H` code: this command prints the assessment's findings, and a legacy configuration is one
-      // the assessment already names. The configuration check that could describe it better — it knows the file is
-      // readable JSON in a deprecated format — is not on this output path yet.
+      // A Cypress project QAT cannot drive. The remedy is an upgrade, and telling its owner they are in the wrong directory would send
+      // them looking for something that is already there.
       expect(result.exitCode).toBe(ExitCode.InvalidInput);
       expect(result.stdout).toContain("QAT-D004 error");
       expect(result.stdout).toContain("cypress.json");
@@ -473,10 +620,8 @@ describe("doctor", () => {
 
       const result = await qat(["doctor", root, "--json"]);
 
-      expect(result.exitCode).toBe(ExitCode.Success);
-
-      // The published shape of the report, not a presentation of it: a consumer reads the same contract the command read,
-      // so a field added to the assessment appears without the document changing.
+      // The published shape of the report, not a presentation of it: a consumer reads the same contract the command read, so a field
+      // added to the assessment appears without the document changing.
       const document = parseDocument(result.stdout);
 
       expect(document.assessment?.diagnosis?.identity?.name).toBe("demo");
@@ -484,18 +629,29 @@ describe("doctor", () => {
       expect(document.assessment?.diagnosis?.compatibility).toBe("consistent");
       expect(
         document.assessment?.diagnosis?.framework?.declaration,
-      ).toStrictEqual({
-        section: "devDependencies",
-        range: "^13.15.0",
-      });
+      ).toStrictEqual({ section: "devDependencies", range: "^13.15.0" });
       expect(
         document.assessment?.diagnosis?.framework?.installation,
-      ).toMatchObject({
-        version: "13.15.0",
-        source: "project",
-      });
+      ).toMatchObject({ version: "13.15.0", source: "project" });
       expect(document.assessment?.gates?.execute?.readiness).toBe("ready");
       expect(document.assessment?.gates?.execute?.blocking).toStrictEqual([]);
+      expect(result.exitCode).toBe(impliedExitCode(document));
+    });
+
+    it("carries the catalogue's outcomes and their counts", async () => {
+      const root = await temporaryProject();
+
+      const document = parseDocument(
+        (await qat(["doctor", root, "--json"])).stdout,
+      );
+
+      // Two sections, and they are the same data the terminal section was rendered from: one outcome per check, and a summary derived
+      // from them by the single aggregator. A consumer that counted for itself would be the third place the totals lived.
+      expect(outcomesOf(document)).toHaveLength(CHECKS.length);
+      expect(document.summary?.total).toBe(CHECKS.length);
+      expect(
+        Object.keys(document.summary?.byStatus ?? {}).sort(),
+      ).toStrictEqual(["failed", "passed", "skipped", "warned"]);
     });
 
     it("carries the resolved configuration, so a consumer need not resolve it again", async () => {
@@ -503,12 +659,12 @@ describe("doctor", () => {
         extra: { "qat.config.json": minimalConfig() },
       });
 
-      const result = await qat(["doctor", root, "--json"]);
+      const document = parseDocument(
+        (await qat(["doctor", root, "--json"])).stdout,
+      );
 
-      const document = parseDocument(result.stdout);
-
-      // A consumer reading the document gets the same anchors the command printed, from the same resolution — one read of
-      // one tree, not two.
+      // A consumer reading the document gets the same anchors the command printed, from the same resolution — one read of one tree,
+      // not two.
       expect(
         document.assessment?.configuration?.reportsDirectory?.absolute,
       ).toBe(join(root, OUTPUT_DEFAULTS.reports));
@@ -523,9 +679,9 @@ describe("doctor", () => {
     it("omits the configuration when the project has none", async () => {
       const root = await temporaryDirectory();
 
-      const result = await qat(["doctor", root, "--json"]);
-
-      const document = parseDocument(result.stdout);
+      const document = parseDocument(
+        (await qat(["doctor", root, "--json"])).stdout,
+      );
 
       // Absent, not `null` and not a defaulted object: a consumer can tell "not known" from "the usual place".
       expect(document.assessment?.configuration).toBeUndefined();
@@ -544,12 +700,11 @@ describe("doctor", () => {
       const document = parseDocument(result.stdout);
       const blocking = document.assessment?.gates?.execute?.blocking ?? [];
 
-      // Two conditions, both true: no configuration was found, and one exists where Cypress does not load it. A report
-      // that named only the first would send its owner looking for a file they are looking at.
+      // Two conditions, both true: no configuration was found, and one exists where Cypress does not load it.
       //
-      // The order is the requirement table's, not the filesystem's: the forwarded diagnosis finding comes first, then the
-      // condition validation added. Pinned exactly, because a report whose findings moved would be a different report even
-      // though every code was present.
+      // The order is the requirement table's, not the filesystem's: the forwarded diagnosis finding comes first, then the condition
+      // validation added. Pinned exactly, because a report whose findings moved would be a different report even though every code was
+      // present.
       expect(blocking.map((finding) => finding.code)).toStrictEqual([
         "QAT-D002",
         "QAT-V001",
@@ -561,17 +716,16 @@ describe("doctor", () => {
       const root = await temporaryWarningProject();
 
       const result = await qat(["doctor", root, "--json"]);
-
-      expect(result.exitCode).toBe(ExitCode.Success);
-
       const document = parseDocument(result.stdout);
 
+      // Asserted on the gate, which is the layer that classifies: a warning is not a blocker here or anywhere downstream.
       expect(document.assessment?.gates?.execute?.blocking).toStrictEqual([]);
       expect(
         document.assessment?.gates?.execute?.warnings?.map(
           (finding) => finding.code,
         ),
       ).toStrictEqual(["QAT-D010"]);
+      expect(result.exitCode).toBe(impliedExitCode(document));
     });
 
     it("writes the document to standard output and nothing to standard error", async () => {
@@ -579,57 +733,10 @@ describe("doctor", () => {
 
       const result = await qat(["doctor", root, "--json"]);
 
-      // A consumer parsing stdout must not have to strip a log line, and a pipeline collecting stderr must not receive a
-      // copy of what it is already reading.
+      // A consumer parsing stdout must not have to strip a log line, and a pipeline collecting stderr must not receive a copy of what
+      // it is already reading.
       expect(() => JSON.parse(result.stdout)).not.toThrow();
       expect(result.stderr).toBe("");
-    });
-  });
-
-  describe("the runtime and toolchain it did not have to complain about", () => {
-    it("adds nothing to a clean report on a supported interpreter", async () => {
-      const root = await temporaryProject();
-
-      const result = await qat(["doctor", root]);
-
-      // A passing check produces no finding, so a healthy project's report is exactly what it was before this work
-      // existed. The absence assertions below are the load-bearing ones: if any check ever warned on a runtime or a
-      // toolchain that is fine, every clean project in every pipeline would start reporting noise, and this is the only
-      // case in the suite that would notice.
-      expect(result.exitCode).toBe(ExitCode.Success);
-      expect(valueOfLabel(result.stdout, "result")).toBe("ready");
-      expect(result.stdout).not.toContain("QAT-H001");
-      expect(result.stdout).not.toContain("QAT-H008");
-      expect(result.stderr).toBe("");
-    });
-
-    it("adds nothing to the structured document either", async () => {
-      const root = await temporaryProject();
-
-      const result = await qat(["doctor", root, "--json"]);
-
-      const document = parseDocument(result.stdout);
-
-      // The gate the document exposes is the assessment's. A check finding would have to reach that gate to change an
-      // exit status, and on a healthy project there is none to reach it — so a consumer sees the same document it saw
-      // before any of these checks existed.
-      expect(document.assessment?.gates?.execute?.blocking).toStrictEqual([]);
-      expect(JSON.stringify(document)).not.toContain("QAT-H");
-    });
-
-    it("leaves the exit status of a failing project untouched", async () => {
-      const root = await temporaryProject({
-        configured: false,
-        extra: { "cypress/cypress.config.ts": "export default {};\n" },
-      });
-
-      const result = await qat(["doctor", root]);
-
-      // One condition, one status. Adding a second possible blocker must not change what a caller sees for the first, and
-      // the code stays `InvalidInput` rather than becoming something check-specific — the exit-code contract is
-      // `core/errors`'s to own, and none of this work adds an entry to it.
-      expect(result.exitCode).toBe(ExitCode.InvalidInput);
-      expect(result.stdout).not.toContain("QAT-H001");
     });
   });
 
@@ -642,9 +749,9 @@ describe("doctor", () => {
 
       await qat(["doctor", root]);
 
-      // A detection command that repaired something on the way past would be a different command with a different name,
-      // and the repair would happen on the machine where nobody expected it. This now also covers the output locations:
-      // they were printed, and nothing was created.
+      // A detection command that repaired something on the way past would be a different command with a different name, and the repair
+      // would happen on the machine where nobody expected it. This now also covers the output probe: it wrote a file, verified it, and
+      // removed it — so the snapshot is the evidence that the probe cleaned up after itself.
       expect(await snapshot(root)).toStrictEqual(before);
     });
 
@@ -659,9 +766,8 @@ describe("doctor", () => {
         join(root, OUTPUT_DEFAULTS.reports),
       );
 
-      // Asked of the filesystem directly, not of a snapshot: the directory the report just named must not exist. A
-      // snapshot comparison would also pass if the directory had never existed for an unrelated reason, which is the shape
-      // of assertion that proves nothing.
+      // Asked of the filesystem directly, not of a snapshot: the directory the report just named must not exist. A snapshot comparison
+      // would also pass if the directory had never existed for an unrelated reason, which is the shape of assertion that proves nothing.
       await expect(stat(join(root, OUTPUT_DEFAULTS.reports))).rejects.toThrow();
       await expect(
         stat(join(root, OUTPUT_DEFAULTS.evidence)),
@@ -673,9 +779,8 @@ describe("doctor", () => {
 
       const result = await qat(["doctor", root]);
 
-      // The fixture's installed package declares no binary and none exists on disk, so anything that tried to invoke
-      // Cypress would fail rather than quietly succeed. A clean report is the observable form of "it did not".
-      expect(result.exitCode).toBe(ExitCode.Success);
+      // The fixture's installed package declares no binary and none exists on disk, so anything that tried to invoke Cypress would fail
+      // rather than quietly succeed. The absence of that message is the observable form of "it did not".
       expect(result.stdout).not.toContain("executable could not be invoked");
     });
 
@@ -685,8 +790,8 @@ describe("doctor", () => {
         join(tmpdir(), "qat-absent-directory-7f3a"),
       ]);
 
-      // The one thing the command still throws for. A directory that does not exist is not a property of a project, so it
-      // is an error rather than a finding — and it never reaches the assessment.
+      // The one thing the command still throws for. A directory that does not exist is not a property of a project, so it is an error
+      // rather than a finding — and it never reaches the assessment.
       expect(result.exitCode).toBe(ExitCode.InvalidInput);
       expect(result.stderr).toContain("QAT1001");
       expect(result.stderr).toContain("is not a directory");
