@@ -13,6 +13,12 @@
  * Two ways out of a handler, and they mean different things. A throw is a condition that stopped the command before it
  * could say anything — a directory that does not exist, a stream that failed. A returned status is a condition the
  * command *did* say something about, and decided was a failure of the run. Both are legitimate; neither is a result.
+ *
+ * ## Global means global
+ *
+ * `GlobalOptions` holds only what every command accepts. Options that belong to one command are declared on that
+ * command's definition and arrive in `CommandContext.commandOptions`, already defaulted by the parser. Moving a
+ * command's flag up here is how two commands acquire subtly different behaviour for the same word.
  */
 import type { Application } from "../core/application/ports.js";
 import type { ExitCode } from "../core/errors/index.js";
@@ -23,25 +29,18 @@ export interface GlobalOptions {
   readonly cwd?: string;
   /** Log level as typed. Validated where it is used, not here. */
   readonly logLevel?: string;
-  /** Machine-readable output. */
-  readonly json: boolean;
-  /** Include developer diagnostics in error output. */
-  readonly debug: boolean;
-
-  /** Repeatable. Empty or absent means every category. */
-  readonly category?: readonly string[];
 
   /**
-   * Treat warnings as blocking for this run.
+   * Machine-readable output.
    *
-   * A *run* property, not a finding's: strict mode changes whether a warning stops the command, never what the check
-   * found or how severe it declared the finding to be. The doctor passes it straight through to the service, which is why
-   * the decision is not repeated here.
-   *
-   * Absent means `false` — a local run of a healthy project should not fail on advice — so a handler must compare against
-   * `true` rather than test for truthiness of a default.
+   * A program-wide *hint*, not an override. A command that declares its own `--format` keeps authority over its
+   * output contract: an explicit format wins, and `--json` only supplies the format when none was named. The
+   * resolution belongs to the command because only the command knows what its formats mean.
    */
-  readonly strict?: boolean;
+  readonly json: boolean;
+
+  /** Include developer diagnostics in error output. */
+  readonly debug: boolean;
 }
 
 /**
@@ -49,6 +48,10 @@ export interface GlobalOptions {
  *
  * Narrower than the assembly's own options on purpose: the CLI knows about a log level, and does not know that a log
  * destination or an injected repository exist. If it did, every one of those would become a flag by accident.
+ *
+ * `cwd` is deliberately absent. Where a command runs is decided by that command's project resolution — positional
+ * directory, then `--cwd`, then the working directory — so passing it here as well would give the process two
+ * opinions about the project root, and the one arriving second would silently win.
  */
 export interface ApplicationOverrides {
   readonly logLevel?: string;
@@ -76,13 +79,27 @@ export interface CommandArgument {
  * Global options are declared once on the program and are not repeated here. An option that applies to every command
  * belongs in `GlobalOptions`, and declaring it per command is how two commands end up with subtly different behaviour
  * for the same flag.
+ *
+ * The property a handler reads is derived from `flags` by the parser (`--category` becomes `category`), so the flag
+ * string is the single source of truth and is not restated as a separate key. Restating it would let a flag and its
+ * key disagree, and only one of them is what the user types.
  */
 export interface CommandOption {
-  /** Parser flag syntax, including the value placeholder where one is expected, e.g. `--suite <name>`. */
+  /**
+   * Parser flag syntax, including the value placeholder where one is expected, e.g. `--suite <name>`, and variadic
+   * syntax such as `--category <name...>` where the option may be repeated.
+   */
   readonly flags: string;
   readonly description: string;
   /** The value a handler receives when the flag is omitted. Shown in help when present. */
   readonly defaultValue?: string;
+  /**
+   * Documentation only.
+   *
+   * Repetition is enabled by the variadic placeholder in `flags`, not by this field. It exists so a definition can
+   * state an intent that help text and review can see, and so a handler author knows to expect an array.
+   */
+  readonly repeatable?: boolean;
 }
 
 export interface CommandContext {
@@ -99,8 +116,27 @@ export interface CommandContext {
    */
   readonly arguments: Readonly<Record<string, string | undefined>>;
 
-  /** Command-specific options, already defaulted by the parser. */
+  /**
+   * Command-specific options, already defaulted by the parser.
+   *
+   * Typed as `unknown` because that is what the parser produces. Narrowing happens in the command, once, by a
+   * validator that rejects an unusable value with a usage error rather than coercing it — the difference between a
+   * mistyped flag and a silently different run.
+   */
   readonly commandOptions: Readonly<Record<string, unknown>>;
+
+  /**
+   * Cancellation for this invocation.
+   *
+   * Aborted when the user interrupts the process (Ctrl-C, SIGTERM). The contract is cooperative: a handler should stop
+   * at its next safe boundary, finish what it can report, and return. It must not assume the process has ended —
+   * nothing exits while a handler is still running, which is what allows partial results to be written rather than
+   * lost.
+   *
+   * Always present. A handler that does nothing with it is correct; a handler that must not be interrupted simply
+   * ignores it. Making it optional would force every consumer to test for its existence in exchange for nothing.
+   */
+  readonly signal: AbortSignal;
 }
 
 export interface CommandDefinition {

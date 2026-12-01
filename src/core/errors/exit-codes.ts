@@ -8,10 +8,10 @@
  *
  *   0   success
  *   1   the tests ran and some failed
- *   2   the command or its inputs were wrong — arguments, project, configuration
+ *   2   the command or its inputs were wrong — arguments, project health, configuration
  *   3   the environment or infrastructure prevented the run
  *   4   an unexpected internal error
- *   130 the run was interrupted
+ *   130 interrupted by SIGINT (`128 + 2`); every other terminating signal follows the same rule
  *
  * ## Why 1 is reserved
  *
@@ -25,6 +25,16 @@
  * That is why `exitCodeForError` can never return `TestsFailed`. It is not a policy note;
  * a test asserts it.
  *
+ * ## Why a failed health check did not get its own number
+ *
+ * A blocked `qat doctor` run is a statement that the project cannot be used as it stands,
+ * which is precisely what category 2 already means: the inputs — arguments, project,
+ * configuration — do not make sense. Adding a sixth value would be an additive change to
+ * the contract rather than a breaking one, but it would buy nothing a pipeline can act on
+ * and would cost every pipeline one more branch. What was missing was never a number; it
+ * was a *name* for the mapping, so the doctor stops writing the decision inline. That is
+ * `exitCodeForHealthCheck`.
+ *
  * ## Changing these is a breaking change
  *
  * Renumbering, or assigning a new meaning to an existing value, breaks every pipeline that
@@ -34,7 +44,7 @@ import { ApplicationError } from "./application-error.js";
 import { ErrorCategory } from "./codes.js";
 import { InternalError } from "./errors.js";
 
-export const ExitCode = {
+export const ExitCode = Object.freeze({
   /** The command completed and everything it ran passed. */
   Success: 0,
 
@@ -51,7 +61,7 @@ export const ExitCode = {
   Internal: 4,
 
   /**
-   * Interrupted by a signal.
+   * Interrupted by SIGINT.
    *
    * `128 + SIGINT`, which is the shell convention and what a caller running several
    * commands in sequence already expects to see.
@@ -59,11 +69,32 @@ export const ExitCode = {
    * Deliberately unreachable from `exitCodeForError`: interruption is a terminal state,
    * not a failure classification. No error category maps to it, because an interruption
    * is not an error the program decided on — it is a signal it did not choose.
+   *
+   * This constant names SIGINT specifically. Other terminating signals produce their own
+   * `128 + signo` value through `exitCodeForSignal`, for the same reason: a caller that
+   * distinguishes SIGINT from SIGTERM is entitled to keep doing so.
    */
   Interrupted: 130,
-} as const;
+} as const);
 
 export type ExitCode = (typeof ExitCode)[keyof typeof ExitCode];
+
+/**
+ * Every code this contract defines, for validating a value that arrived as a plain number.
+ *
+ * A handler returns an `ExitCode`, but the value crosses a process boundary as an integer
+ * and — in a plugin, in a test double, in a future command written by somebody in a hurry —
+ * it can be any number at all. `7` would be recorded against the process, raising an exit
+ * status no documentation describes and no pipeline can interpret. The guard exists so that
+ * a value outside the contract is reported rather than propagated.
+ */
+const DOCUMENTED_CODES: ReadonlySet<number> = new Set<number>(
+  Object.values(ExitCode),
+);
+
+export function isExitCode(value: unknown): value is ExitCode {
+  return typeof value === "number" && DOCUMENTED_CODES.has(value);
+}
 
 /**
  * Category → exit code.
@@ -77,17 +108,18 @@ export type ExitCode = (typeof ExitCode)[keyof typeof ExitCode];
  * Not exported. Callers ask for the exit code of a specific error; exposing the table
  * invites a caller to consult it directly instead of going through the type guard.
  */
-const CATEGORY_EXIT_CODE: Readonly<Record<ErrorCategory, ExitCode>> = {
-  [ErrorCategory.UserInput]: ExitCode.InvalidInput,
-  [ErrorCategory.Project]: ExitCode.InvalidInput,
-  [ErrorCategory.Configuration]: ExitCode.InvalidInput,
-  [ErrorCategory.Environment]: ExitCode.Environment,
-  [ErrorCategory.Infrastructure]: ExitCode.Environment,
-  [ErrorCategory.Execution]: ExitCode.Environment,
-  [ErrorCategory.Storage]: ExitCode.Environment,
-  [ErrorCategory.Reporting]: ExitCode.Environment,
-  [ErrorCategory.Internal]: ExitCode.Internal,
-};
+const CATEGORY_EXIT_CODE: Readonly<Record<ErrorCategory, ExitCode>> =
+  Object.freeze({
+    [ErrorCategory.UserInput]: ExitCode.InvalidInput,
+    [ErrorCategory.Project]: ExitCode.InvalidInput,
+    [ErrorCategory.Configuration]: ExitCode.InvalidInput,
+    [ErrorCategory.Environment]: ExitCode.Environment,
+    [ErrorCategory.Infrastructure]: ExitCode.Environment,
+    [ErrorCategory.Execution]: ExitCode.Environment,
+    [ErrorCategory.Storage]: ExitCode.Environment,
+    [ErrorCategory.Reporting]: ExitCode.Environment,
+    [ErrorCategory.Internal]: ExitCode.Internal,
+  });
 
 /**
  * The exit code for anything that was caught, known or not.
@@ -104,6 +136,51 @@ export function exitCodeForError(error: unknown): ExitCode {
   return error instanceof ApplicationError
     ? CATEGORY_EXIT_CODE[error.category]
     : ExitCode.Internal;
+}
+
+/**
+ * The exit code for a completed health check.
+ *
+ * The doctor does not fail by throwing: it prints a report and returns a status. That status
+ * is this function's answer, and the point of naming it here is that the rule lives with the
+ * contract it belongs to rather than as a ternary inside one command.
+ *
+ * A blocked run maps to `InvalidInput`, because that is the meaning category 2 already
+ * carries — the project cannot be used as it stands. A run that produced findings but no
+ * blocking one succeeds, having said everything it had to say.
+ *
+ * @param blocking Whether the run decided that something prevents the project from being used.
+ */
+export function exitCodeForHealthCheck(blocking: boolean): ExitCode {
+  return blocking ? ExitCode.InvalidInput : ExitCode.Success;
+}
+
+/**
+ * Signal numbers for the signals a CLI can reasonably be asked to handle.
+ *
+ * `128 + signo` is the shell convention, and the numbers are the POSIX ones. Kept as a table
+ * rather than a single constant so a caller that sees 143 knows the process was terminated
+ * politely, not that it crashed with an undocumented status.
+ */
+const SIGNAL_NUMBERS = Object.freeze({
+  SIGHUP: 1,
+  SIGINT: 2,
+  SIGQUIT: 3,
+  SIGTERM: 15,
+} as const);
+
+export type TerminatingSignal = keyof typeof SIGNAL_NUMBERS;
+
+/**
+ * The convention-correct exit status for a terminating signal.
+ *
+ * Returns a plain number rather than `ExitCode`, deliberately: these values are the shell's
+ * convention, not enumerations this contract owns, and pretending otherwise would mean
+ * adding a member per signal to a closed union that pipelines branch on. `SIGINT` yields
+ * `130`, which is exactly `ExitCode.Interrupted`; `SIGTERM` yields `143`.
+ */
+export function exitCodeForSignal(signal: TerminatingSignal): number {
+  return 128 + SIGNAL_NUMBERS[signal];
 }
 
 /**

@@ -1,10 +1,10 @@
 # Manual end-to-end testing
 
-|                |                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Status**     | Normative                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| **Applies to** | The compiled binary, `dist/cli/index.js`                                                                                                                                                                                                                                                                                                                                                                                  |
-| **Companion**  | [testing-architecture.md](testing-architecture.md), [cli-output.md](../development/cli-output.md), [cli-commands.md](../development/cli-commands.md), [testing-standards.md](../development/testing-standards.md), [environment-profiles.md](../architecture/environment-profiles.md), [environment-resolution.md](../architecture/environment-resolution.md), [package-managers.md](../architecture/package-managers.md) |
+|                |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Status**     | Normative                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| **Applies to** | The compiled binary, `dist/cli/index.js`                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| **Companion**  | [testing-architecture.md](testing-architecture.md), [doctor.md](../cli/doctor.md), [cli-doctor.md](../development/cli-doctor.md), [cli-output.md](../development/cli-output.md), [cli-commands.md](../development/cli-commands.md), [testing-standards.md](../development/testing-standards.md), [environment-profiles.md](../architecture/environment-profiles.md), [environment-resolution.md](../architecture/environment-resolution.md), [package-managers.md](../architecture/package-managers.md) |
 
 What a human checks that the automated suite cannot, and how to check it the same way twice.
 
@@ -38,12 +38,13 @@ what a real person sees, which is why §3.5 records which tools were on the host
 | --------------------------------------------------------------- | ------------------------------------------------------------------------------- |
 | A release candidate                                             | The whole procedure, on at least Windows and Linux                              |
 | Any change to the report's wording, labels or ordering          | Sections 4.3 to 4.7, 4.11 and 4.12 — the reading checks                         |
-| Any change to the exit-status mapping                           | Sections 4.7 and 4.8                                                            |
+| Any change to the exit-status mapping                           | Sections 4.8 and 4.13                                                           |
 | Any change to defaults, path resolution or the output block     | Sections 4.3, 4.4 and 4.7                                                       |
 | Any change to environment profiles, or to the `env` line        | Sections 4.4 and 4.11                                                           |
 | Any change to the package-manager policy, ladder or its wording | Section 4.12, plus the PATH note in §9                                          |
 | Any change to the executable probe, or to `PATH` handling       | Section 4.12 and the platform rows in §5                                        |
 | Any change to initialisation or the safe writer                 | Sections 4.4, 4.9 and the `init` rows in §6                                     |
+| Any change to the option surface                                | Sections 4.1 and 4.13                                                           |
 | A CI platform failure you cannot reproduce                      | The platform section for that OS                                                |
 | Before quoting the README's example output                      | Section 4.3, because a README example that no longer matches is worse than none |
 
@@ -188,6 +189,15 @@ an `Examples:` block for each command. Exit `0` for all three.
 **Read for:** does the command list tell you which command you want? Is the example one you could paste and run? Help
 that lists names without saying what they do is help that sends the reader to `man`.
 
+For `doctor`, read the option list as well: `[directory]`, `--category`, `--strict`, `--format`, `--no-color` — and then
+the `Examples:` block. **The categories named in the `--category` description must be the eight the catalogue declares:**
+`runtime`, `package-manager`, `project-structure`, `cypress-installation`, `cypress-configuration`, `qat-configuration`,
+`environment-profiles`, `output-permissions`.
+
+A name that reads plausibly and exists nowhere — `dependencies`, `filesystem`, `ci` — is a defect this line exists to
+catch, and it is invisible in every other section: the JSON document shows only the outcomes, so a help text promising a
+filter that selects nothing looks exactly like a working one. The eight names have drifted once already.
+
 ### 4.2 Version and unknown input
 
 ```bash
@@ -297,14 +307,17 @@ not work is worse than no remedy, because it has been trusted.
 ### 4.7 The structured document
 
 ```bash
-node "$QAT" doctor --json | jq .assessment.diagnosis.identity
-node "$QAT" doctor --json | jq '.assessment.configuration'
-node "$QAT" doctor --json > /tmp/out.json 2>/tmp/err.txt
+node "$QAT" doctor --format json | jq .assessment.diagnosis.identity
+node "$QAT" doctor --format json | jq '.assessment.configuration'
+node "$QAT" doctor --format json > /tmp/out.json 2>/tmp/err.txt
 wc -c /tmp/err.txt
 ```
 
 **Expect** one JSON document per invocation, parseable by `jq` with no preprocessing, a populated
 `assessment.configuration` because 4.4 created the file, and an empty `/tmp/err.txt`.
+
+`--json` is the program-wide switch; `--format json` is this command's own. They are the same request, and §4.13 checks
+that they agree rather than assuming it.
 
 **Read for:** whether the document is the thing you would actually consume. Pipe it through `jq '.assessment.gates'` and
 ask whether the shape answers a question you have. If you have to join two fields to learn whether the project can run,
@@ -327,7 +340,11 @@ Repeat the first line after §4.12 has produced an advisory finding. It must sti
 and a tool that exits non-zero on advice is a tool people pipe through `|| true`, after which it exits zero on blockers
 too.
 
-### 4.9 Nothing new appeared
+Then repeat it with `--strict` and confirm it becomes `2`. An advisory condition is advice until the caller asks for
+strictness, and the transition is the whole contract of the flag — §4.13 exercises it in detail, and this line is the
+cross-check that the plain and strict runs are otherwise the same invocation.
+
+### 4.9 Nothing new appeared, and nothing ran
 
 ```bash
 ls -A /tmp/qat-manual
@@ -346,7 +363,30 @@ lazy-creation policy and it is visible only here:
 test -d results && echo "WRONG: doctor created the output directory" || echo "ok: named but not created"
 ```
 
-### 4.10 No terminal control in the output
+Then confirm that a run of the report does not run a spec. The marker file is the only effect the spec has, so its
+absence is the observable form of "no test was executed" — a stronger statement than the absence of an error about an
+executable, which is what an earlier version of this section relied on:
+
+```bash
+printf 'import { writeFileSync } from "node:fs";\nwriteFileSync("executed.txt", "a spec ran");\n' \
+  > cypress/e2e/marker.cy.ts
+node "$QAT" doctor >/dev/null
+test -f executed.txt && echo "WRONG: doctor executed a spec" || echo "ok: no spec executed"
+rm cypress/e2e/marker.cy.ts
+```
+
+And confirm the report is reproducible. Compare findings, not bytes: the document carries timings that legitimately
+differ, and a byte comparison either fails for that reason or gets loosened until it proves nothing.
+
+```bash
+node "$QAT" doctor --format json | jq -S '[.report.outcomes[] | {check, status}]' > /tmp/first.json
+node "$QAT" doctor --format json | jq -S '[.report.outcomes[] | {check, status}]' > /tmp/second.json
+diff /tmp/first.json /tmp/second.json
+```
+
+**Expect** no differences.
+
+### 4.10 Terminal control and colour
 
 ```bash
 node "$QAT" doctor | cat -v
@@ -356,6 +396,19 @@ node "$QAT" init | cat -v
 **Expect** no `^[` sequences anywhere, in either command. Paths and messages can carry text from a file or a subprocess,
 and a sequence that clears the screen can make a reader believe output came from this tool. `cat -v` renders an escape as
 `^[`, so a clean run has none.
+
+That covers the pipe. A capability decision has four inputs, and a pipe exercises one of them:
+
+| Situation               | Command                                                        | Expect                                                                   |
+| ----------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| Real terminal           | `node "$QAT" doctor`                                           | colour, if the terminal supports it                                      |
+| Piped                   | `node "$QAT" doctor \| cat -v`                                 | no `^[` anywhere                                                         |
+| Colour forced off a TTY | `FORCE_COLOR=1 node "$QAT" doctor \| cat -v`                   | escapes appear, which proves the switch is honoured rather than the pipe |
+| Explicitly disabled     | `node "$QAT" doctor --no-color \| cat -v`, then `NO_COLOR=1 …` | no `^[` in either                                                        |
+
+**Read for:** that colour never carries information. Run `--no-color` in a real terminal and confirm the status words and
+symbols still distinguish failed from warned from skipped. A report that only works in colour is a report that fails in
+every CI log.
 
 ### 4.11 A project that declares environments
 
@@ -520,6 +573,99 @@ fact.
 **Read for, overall:** that every message names the files or the tool it is about, and that none of them says
 "inconsistent state" where it could say "two lockfiles, delete the one you do not use".
 
+### 4.13 The options it accepts
+
+Four of these are refusals and two are equivalences, and the point of all six is that an option can be listed in `--help`
+and wired to nothing. No automated case can tell "accepted" from "acted on" unless it asserts the effect, so this is where
+an inert flag is caught.
+
+**The two spellings of one request agree:**
+
+```bash
+node "$QAT" doctor /tmp/qat-manual --json > /tmp/via-switch.json
+node "$QAT" doctor /tmp/qat-manual --format json > /tmp/via-format.json
+diff <(jq -S 'del(.assessment, .summary)' /tmp/via-switch.json) \
+     <(jq -S 'del(.assessment, .summary)' /tmp/via-format.json)
+```
+
+**Expect** no differences. Two spellings of one request must not be two code paths with two answers.
+
+**Read for:** whether the two documents list the same checks in the same order. An `--format` branch that rendered a
+different selection would show up here and nowhere else. (`assessment` and `summary` are excluded from the diff because
+they carry timings; the outcome list is what must be identical.)
+
+**An explicit format wins over the global switch:**
+
+```bash
+node "$QAT" doctor /tmp/qat-manual --json --format pretty | head -3
+```
+
+**Expect** the human summary — a labelled `project` line — not a JSON document. The more specific request wins. The
+reverse would make `--format pretty --json` silently ignore the format, which is the kind of surprise that costs an
+afternoon of reading the wrong output.
+
+**An unknown format is a usage error, and produces no result:**
+
+```bash
+node "$QAT" doctor /tmp/qat-manual --format yaml ; echo "exit=$?"
+```
+
+**Expect** exit `2`, **empty standard output**, and a message on standard error naming `yaml` alongside the two formats
+that would have worked. An empty result stream is the assertion: the command rejected the invocation, so it has nothing to
+say on the stream a pipeline reads.
+
+**An unknown category is refused by name, and a real one is offered:**
+
+```bash
+node "$QAT" doctor /tmp/qat-manual --category dependencies ; echo "exit=$?"
+```
+
+**Expect** exit `2`, empty standard output, `dependencies` quoted back, and at least one _real_ category in the list —
+`runtime` is the shortest to check for. This is the counterpart of §4.1: there the help text is read, here the parser is.
+
+**Options are refused before the directory is read:**
+
+```bash
+node "$QAT" doctor /nonexistent --format yaml ; echo "exit=$?"
+```
+
+**Expect** the message about `yaml`, and **not** a message about a directory. A bad flag must not send the reader to
+investigate a path. If this says "is not a directory", validation has moved after resolution and the ordering the first
+case relies on no longer holds either.
+
+**A category selects work rather than hiding it:**
+
+```bash
+node "$QAT" doctor /tmp/qat-manual --category runtime --format json \
+  | jq -r '.report.outcomes[] | "\(.status)\t\(.category)\t\(.check)"'
+```
+
+**Expect** every non-`skipped` line to say `runtime`, and every `skipped` line to name a check from another category. The
+count of outcomes must equal the count with no `--category`, because nothing is omitted — a filtered check is _skipped_,
+not dropped, and a report that hid what it did not look at could not be audited.
+
+**`--strict` promotes advice to a status, and only under `--strict`:**
+
+```bash
+node "$QAT" doctor /tmp/qat-manual ; echo "relaxed: $?"
+node "$QAT" doctor /tmp/qat-manual --strict ; echo "strict: $?"
+```
+
+with §4.12's advisory finding in place — a second lockfile is the quickest.
+
+**Expect** `relaxed: 0` and `strict: 2`. Then remove the advisory and confirm both return to `0`.
+
+**Read for:** whether the _report_ changes under `--strict`. It must not: strictness is a property of the run, not of a
+finding — the same words, the same codes, the same severities, and only the exit status moves. A report that got louder
+under `--strict` would be two reports, and a consumer would not know which one it had.
+
+**Restore the scratch project:**
+
+```bash
+rm -f pnpm-lock.yaml bun.lockb
+git -C /tmp/qat-manual status 2>/dev/null || ls -A /tmp/qat-manual
+```
+
 ## 5. Platform checks
 
 ### Windows
@@ -531,6 +677,7 @@ fact.
 | `qat doctor` and `qat init` from a Git Bash shell as well as `cmd.exe`            | Two shells, two quoting rules, one argument — and `init` writes a file, so a mangled argument is a file in the wrong place                                                                                           |
 | Redirect with `>` and confirm the file has no stray carriage returns              | Output written with `\r\n` in one place and `\n` in another produces a file that looks right and diffs badly                                                                                                         |
 | Run §4.12 on this host and note which managers `where npm pnpm yarn` finds        | `PATHEXT` decides what runs here, and a `.cmd` shim cannot be spawned without a shell — so a declared version is compared only when the shim is not the thing found. Silence from `QAT-H015` is correct, not missing |
+| Run §4.13 here as well                                                            | An `--format` refusal and a `--category` refusal are the two commands most likely to differ between shells, because both take a value                                                                                |
 | Open the file `init` wrote in Notepad                                             | One field per line, two-space indentation, and a trailing newline. A JSON file written with `\n` opens correctly; one with mixed endings does not                                                                    |
 
 ### Linux
@@ -540,6 +687,7 @@ fact.
 | A terminal narrower than 90 columns                 | The report is not wrapped by the tool, so the terminal wraps it. Confirm a wrapped line is still readable and still greppable                   |
 | A project path containing a character outside ASCII | Confirms nothing breaks on a path the tool did not choose — and it is the realistic case for many users                                         |
 | §4.12 on a host with pnpm installed as well as npm  | `PATH` order decides which binary a located tool is, and a host with both is the case where a `PATH`-only locator can be seen working correctly |
+| §4.10 with `FORCE_COLOR=1` and with `NO_COLOR=1`    | These are the two inputs a CI run never exercises, and both are one environment variable away from being wrong                                  |
 
 ### macOS
 
@@ -551,36 +699,41 @@ line may differ from the path you typed when the directory came from the process
 
 Read this before filing anything. Each of these is deliberate, and each has a reason recorded somewhere in `docs/`.
 
-| You will see                                                                 | Why it is not a bug                                                                                                                                                                               |
-| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| No `specs` or `manager` line in the report                                   | Two facts about a project's _shape_ left the report when it moved to the assessment, which carries _correctness_ facts. Restoring them is a contract change, not a one-line fix                   |
-| `qat init` on an initialised project exits `0`                               | The postcondition — a project with a usable configuration — already holds. A non-zero status would fail every provisioning script that runs twice                                                 |
-| `qat init` leaves an unreadable `qat.config.json` byte-identical             | It never repairs and never replaces. The file is named in the message, and the remedy is to fix or delete it                                                                                      |
-| `qat init --replace` is an unknown option                                    | The safe writer implements replacement with a declared intent; no command exposes it, so no command line can destroy a configuration by accident                                                  |
-| `qat init` writes two fields and no example environment                      | The document contains only what has no default. An environment scaffolded by default would be a target nobody chose                                                                               |
-| `qat doctor` says nothing about a `qat.config.json` it cannot read           | A known gap: an unusable configuration produces no finding and no output block. Closing it decides the exit status, so it is a separate decision                                                  |
-| `env none selected; declare one, or set defaultEnvironment` with exit `0`    | The project is valid; the _run_ has no target. Choosing one would be a guess, and the refusal is worth more than a plausible default                                                              |
-| A profile written as `{}` is refused                                         | It declares nothing and looks configured. The message names the field, and the fix is to add a target, variables or secrets, or to delete the environment                                         |
-| A variable whose value begins `env:` is refused                              | It is almost always a secret written into the wrong map. The remedy says to declare it under `secrets`, where the value is read at run time                                                       |
-| A secret reference carrying a `value` is refused                             | Secret values are never stored in the file. The property is unknown, and the message names it rather than committing a credential                                                                 |
-| A profile `baseUrl` with a username or password is refused                   | A credential in a committed URL is a leaked secret that keeps working until somebody rotates it, then fails with a message about the host                                                         |
-| A duplicate key in the JSON is silently the last one                         | `JSON.parse` cannot report it. A duplicated field is a defect nothing notices, and no validator can see it                                                                                        |
-| `qat doctor` has no `--environment`                                          | The `env` line reports the environment the configuration _names_, not one this invocation chose. There is no flag yet                                                                             |
-| The environment resolver exists but no command uses it                       | The run command is the consumer. Until it lands, that service is specified by its tests                                                                                                           |
-| A `.tmp` file beside the configuration after a killed `init`                 | The writer writes to a temporary name and links it into place. A crash leaves the temporary, which is inert, identifiable and safe to delete                                                      |
-| A component-testing project is blocked with `QAT-V002`                       | QAT has no component-test execution path, so refusing is more useful than starting a run that collects the wrong directory                                                                        |
-| A pre-10 project _with_ component tests is refused                           | The classifier prefers component evidence over the legacy folder, because the alternative error — treating every component project as runnable — is worse                                         |
-| A configuration at `cypress/nested/cypress.config.ts` is invisible           | The tool lists no directory, by design. The misplaced-configuration probe is a fixed list at one depth                                                                                            |
-| A `cypress.config.yaml` is invisible                                         | Same reason: finding an unknown extension means listing the directory, and determinism is worth more than the coverage                                                                            |
-| A corrupt `node_modules/cypress/package.json` is reported as "not installed" | The remedy is the same — install again — and blaming the project's own manifest would be wrong                                                                                                    |
-| `QAT-V004` never appears                                                     | Nothing verifies the executable yet, and `undefined` is never treated as `false`                                                                                                                  |
-| `qat run` does not exist                                                     | It is the next command, not a missing one. `--help` lists what the tool does, not what it intends to                                                                                              |
-| A `QAT-H` finding appears on a project with no lockfile and no declaration   | Nine package-manager codes, all advisory: `ready-with-warnings` and exit `0`. The project is runnable; we simply cannot say how it installs                                                       |
-| The package-manager finding changes between two machines                     | It reads `PATH` and asks nothing of a tool it did not find. A host with pnpm and one without are two different, both-correct reports — which is why §3.5 records the tools                        |
-| No package-manager finding about a version on Windows                        | A `.cmd`/`.bat` shim cannot be spawned without a shell, and enabling one to read a version is the trade this tool refuses. The comparison is skipped, and skipping is silent                      |
-| A version is never compared when the project declares none                   | Comparing against a bound QAT invented would be a support policy this tool does not have. Silence is the correct answer, and `QAT-H015` is reserved for a declared version that could not be read |
-| The package-manager finding names files but never their contents             | Identity is presence-based. `doctor` does not open a lockfile, does not read `.npmrc`, and does not install anything                                                                              |
-| `doctor` exits `0` while reporting a tool is missing from `PATH`             | That is advice about a future install, not a reason to refuse a run of an already-installed suite. Only strict mode turns it into a status                                                        |
+| You will see                                                                 | Why it is not a bug                                                                                                                                                                                  |
+| ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| No `specs` or `manager` line in the report                                   | Two facts about a project's _shape_ left the report when it moved to the assessment, which carries _correctness_ facts. Restoring them is a contract change, not a one-line fix                      |
+| `qat init` on an initialised project exits `0`                               | The postcondition — a project with a usable configuration — already holds. A non-zero status would fail every provisioning script that runs twice                                                    |
+| `qat init` leaves an unreadable `qat.config.json` byte-identical             | It never repairs and never replaces. The file is named in the message, and the remedy is to fix or delete it                                                                                         |
+| `qat init --replace` is an unknown option                                    | The safe writer implements replacement with a declared intent; no command exposes it, so no command line can destroy a configuration by accident                                                     |
+| `qat init` writes two fields and no example environment                      | The document contains only what has no default. An environment scaffolded by default would be a target nobody chose                                                                                  |
+| `qat doctor` says nothing about a `qat.config.json` it cannot read           | A known gap: an unusable configuration produces no finding and no output block. Closing it decides the exit status, so it is a separate decision                                                     |
+| `env none selected; declare one, or set defaultEnvironment` with exit `0`    | The project is valid; the _run_ has no target. Choosing one would be a guess, and the refusal is worth more than a plausible default                                                                 |
+| A profile written as `{}` is refused                                         | It declares nothing and looks configured. The message names the field, and the fix is to add a target, variables or secrets, or to delete the environment                                            |
+| A variable whose value begins `env:` is refused                              | It is almost always a secret written into the wrong map. The remedy says to declare it under `secrets`, where the value is read at run time                                                          |
+| A secret reference carrying a `value` is refused                             | Secret values are never stored in the file. The property is unknown, and the message names it rather than committing a credential                                                                    |
+| A profile `baseUrl` with a username or password is refused                   | A credential in a committed URL is a leaked secret that keeps working until somebody rotates it, then fails with a message about the host                                                            |
+| A duplicate key in the JSON is silently the last one                         | `JSON.parse` cannot report it. A duplicated field is a defect nothing notices, and no validator can see it                                                                                           |
+| `qat doctor` has no `--environment`                                          | The `env` line reports the environment the configuration _names_, not one this invocation chose. There is no flag yet                                                                                |
+| The environment resolver exists but no command uses it                       | The run command is the consumer. Until it lands, that service is specified by its tests                                                                                                              |
+| A `.tmp` file beside the configuration after a killed `init`                 | The writer writes to a temporary name and links it into place. A crash leaves the temporary, which is inert, identifiable and safe to delete                                                         |
+| A component-testing project is blocked with `QAT-V002`                       | QAT has no component-test execution path, so refusing is more useful than starting a run that collects the wrong directory                                                                           |
+| A pre-10 project _with_ component tests is refused                           | The classifier prefers component evidence over the legacy folder, because the alternative error — treating every component project as runnable — is worse                                            |
+| A configuration at `cypress/nested/cypress.config.ts` is invisible           | The tool lists no directory, by design. The misplaced-configuration probe is a fixed list at one depth                                                                                               |
+| A `cypress.config.yaml` is invisible                                         | Same reason: finding an unknown extension means listing the directory, and determinism is worth more than the coverage                                                                               |
+| A corrupt `node_modules/cypress/package.json` is reported as "not installed" | The remedy is the same — install again — and blaming the project's own manifest would be wrong                                                                                                       |
+| `QAT-V004` never appears                                                     | Nothing verifies the executable yet, and `undefined` is never treated as `false`                                                                                                                     |
+| `qat run` does not exist                                                     | It is the next command, not a missing one. `--help` lists what the tool does, not what it intends to                                                                                                 |
+| A `QAT-H` finding appears on a project with no lockfile and no declaration   | Nine package-manager codes, all advisory: `ready-with-warnings` and exit `0`. The project is runnable; we simply cannot say how it installs                                                          |
+| The package-manager finding changes between two machines                     | It reads `PATH` and asks nothing of a tool it did not find. A host with pnpm and one without are two different, both-correct reports — which is why §3.5 records the tools                           |
+| No package-manager finding about a version on Windows                        | A `.cmd`/`.bat` shim cannot be spawned without a shell, and enabling one to read a version is the trade this tool refuses. The comparison is skipped, and skipping is silent                         |
+| A version is never compared when the project declares none                   | Comparing against a bound QAT invented would be a support policy this tool does not have. Silence is the correct answer, and `QAT-H015` is reserved for a declared version that could not be read    |
+| The package-manager finding names files but never their contents             | Identity is presence-based. `doctor` does not open a lockfile, does not read `.npmrc`, and does not install anything                                                                                 |
+| `doctor` exits `0` while reporting a tool is missing from `PATH`             | That is advice about a future install, not a reason to refuse a run of an already-installed suite. Only strict mode turns it into a status                                                           |
+| `--format pretty --json` prints human output rather than JSON                | An explicit format wins over the program-wide switch. The reverse would make the more specific request silently ignored                                                                              |
+| `--strict` exits `2` on a finding every other run reports at exit `0`        | Strictness is a property of the _run_. The findings, their codes and their severities are unchanged; only the status moves                                                                           |
+| `--category <one>` reports every other check as `skipped`                    | A filtered check is not omitted. A report that hid what it did not look at could not be audited, and "we did not look" is the fact a reader most needs to see                                        |
+| A first Ctrl-C prints the report and exits normally, not `130`               | The signal asks the run to stop at the next check boundary, so the report describes what was established rather than nothing. A second Ctrl-C terminates the process, and that is when `130` appears |
+| A category name in `--help` that selects nothing                             | Not a defect in the report — it is a defect in the help text, and `qat doctor --category <that name>` refuses it. §4.1 exists for this                                                               |
 
 ## 7. Recording the result
 
@@ -631,6 +784,19 @@ QAT-H014/H015/H016/H017 not observable on this host: no version was declared, no
 node_modules, and removing it also blocks QAT-D005. The unit fixtures cover those rungs.
 ```
 
+```
+4.13 options — PASS on the same host, all six cases.
+Output:
+  --json and --format json      identical outcome lists (diff empty)
+  --json --format pretty        human summary printed, not JSON
+  --format yaml                 exit 2, stdout empty, "Unknown output format "yaml"." + "Valid formats: pretty, json"
+  --category dependencies       exit 2, stdout empty, "Unknown category: dependencies." + eight real names
+  /nonexistent --format yaml    complained about the format, not the directory
+  --category runtime            skipped outcomes in other categories, non-skipped all runtime, total unchanged
+  --strict                      relaxed: 0 → strict: 2 with the 4.12 advisory in place; report text identical
+Notes: the four refusals produced byte-identical standard output (empty) and differ only on standard error.
+```
+
 A `PASS` with no output is a claim, not evidence — the same argument this whole tool makes about a green build.
 
 Never paste a real customer path, a repository name you do not own, or a project directory from a machine that is not
@@ -650,6 +816,10 @@ A manual finding is worth filing when it meets one of these:
 - **A package-manager finding blames the wrong party.** "Not supported" for a project with no tool on `PATH`, "not
   identified" for a project that names Bun, "not installed" for a tree that exists. These four conditions are deliberately
   separate codes, and a message that confuses two of them is a defect even though the exit status is right.
+- **An option is advertised but does nothing.** A flag in `--help` that never reaches the handler: a `--format` that is
+  ignored, a `--strict` that never promotes, a `--category` list naming something the catalogue does not declare. Every
+  exit status can be right and the flag still be inert, which is why this is filed as a defect rather than as a
+  preference — §4.13 is the check for it.
 - **It contradicts a document.** `docs/` is normative; a behavioural difference between it and the binary is a defect in
   whichever is newer.
 
@@ -699,6 +869,13 @@ file, or to `qat init`'s refusal message, not to `doctor`.
 **The `env` line is not a selection.** It reports what the configuration names as the default, and nothing about the
 command being run. Reading it as "this is what `qat run` will use" is the natural mistake — and it will be correct only
 once a command exists that can choose differently.
+
+**A flag can be listed in `--help` and wired to nothing.** The help table and the parser read the same declaration, but the
+handler reads a third thing — the parsed options — and a name can be right in the first two and absent from the third.
+Nothing in the automated suite distinguishes "accepted" from "acted on" unless a case asserts the _effect_: that the JSON
+document changed shape under `--format json`, that the exit status moved under `--strict`, that the outcomes outside the
+requested category are skipped rather than run. Treat every new flag as suspect until one of those assertions exists, and
+until §4.13 has been run against it once.
 
 **Section 6 grows.** Every entry is a deliberate decision somebody will be tempted to file again. When you add one, say
 what the reason is and where it is recorded, or the next reader will assume it was an oversight and "fix" it.
