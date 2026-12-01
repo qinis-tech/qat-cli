@@ -19,7 +19,7 @@
  * evidence will land leaves the most consequential decision of the run undocumented — and the first
  * time it matters is the first time it is wrong.
  *
- * ## One renderer, two vocabularies
+ * ## One renderer, three vocabularies
  *
  * The finding block, the label column and the padding are exported rather than private, because a
  * second reporter (the initialisation command) prints findings from a different vocabulary: a project
@@ -28,6 +28,12 @@
  * never produce one would be a type that lies. Their *shape* is identical, and a block renderer needs
  * the shape. Without the export, the alternative is a copy of this function in the file next door,
  * which is exactly the drift this module exists to prevent.
+ *
+ * The doctor's outcomes are a third vocabulary again, and they are *not* squeezed into
+ * `RenderableFinding`. An outcome is a check with a status — passed, warned, failed or skipped — and a
+ * skipped outcome has no finding at all. Flattening that into four optional strings would lose the
+ * distinction between "this check found nothing" and "this check never ran", which is the distinction
+ * the whole catalogue is built on.
  *
  * ## Two indents, two jobs
  *
@@ -46,10 +52,15 @@
  * ## What this module does not decide
  *
  * Whether the project is usable, what the findings mean, and what any of them should say. It reads a
- * diagnosis, a gate and a resolved configuration and lays them out. The only judgement it makes is the
- * exit status, and even that is a mapping from one field rather than a rule.
+ * diagnosis, a gate, a resolved configuration and a check report, and lays them out. The only judgement
+ * it makes is the exit status, and even that is a mapping from one field rather than a rule.
  */
-
+import {
+  CheckStatus,
+  type CheckOutcome,
+  type CheckSummary,
+  type DoctorReport,
+} from "../../core/application/checks.js";
 import type {
   ResolvedEnvironment,
   ResolvedProjectConfiguration,
@@ -63,11 +74,21 @@ import { Framework } from "../../core/domain/index.js";
 import { ExitCode } from "../../core/errors/index.js";
 
 /**
- * Every label padded to this width, so a longer label added later cannot misalign the column beside
- * it.
+ * Width of the label column: ten, plus one separator space added by `row`.
  *
- * Exported for the second reporter, so both blocks put their values in the same column. A copy of
- * `padEnd(10)` in another module would agree today and disagree after the first edit.
+ * Sized for the labels that dominate the report, not for the longest one. `compatibility` is thirteen characters and
+ * therefore cannot fit; `padEnd` leaves it untouched and it takes its single separator space, so its value starts at
+ * column 14 while every other value starts at 11.
+ *
+ * That one crooked row is deliberate, and `tests/unit/cli/diagnostics.test.ts` asserts the exact column of three values
+ * so it cannot change silently. Widening the column to thirteen would align that row and push the other eight three
+ * columns to the right — nine lines of extra whitespace in every report ever printed, to tidy a row nobody reads twice.
+ *
+ * Adding a longer label is therefore a decision rather than an accident: it costs exactly one misaligned row, and the
+ * test says so.
+ *
+ * Exported for the second reporter, so both blocks put their values in the same column. A copy of `padEnd(10)` in
+ * another module would agree today and disagree after the first edit.
  */
 export const LABEL_WIDTH = 10;
 
@@ -108,8 +129,11 @@ export interface RenderableFinding {
  * `QAT-D010` in one straight line, while the sentences that explain them hang beneath their code
  * instead of competing with it. With two conditions in one report the difference stops being cosmetic.
  *
- * `at:` and `fix:` are omitted when absent rather than printed empty: a line saying `at: (none)` is
- * noise, and a consumer parsing a report should be able to tell "no file" from "a file named (none)".
+ * `at:` and `fix:` align their values with each other, so the two detail lines read as one column
+ * rather than as two stray sentences.
+ *
+ * Both are omitted when absent rather than printed empty: a line saying `at: (none)` is noise, and a
+ * consumer parsing a report should be able to tell "no file" from "a file named (none)".
  */
 export function findingBlock(finding: RenderableFinding): readonly string[] {
   return [
@@ -195,8 +219,8 @@ export function configurationLines(
   return [
     row("reports", configuration.reportsDirectory.absolute),
     row("evidence", configuration.evidenceDirectory.absolute),
-    // Present only when the project or its configuration supplied one. Label shortened to keep the
-    // column: `row` pads to ten characters and a longer label would shift the value beside it.
+    // Present only when the project or its configuration supplied one. The label is shortened to
+    // `config` rather than `framework config` so it stays inside the column.
     ...(configuration.frameworkConfigFile === undefined
       ? []
       : [row("config", configuration.frameworkConfigFile.absolute)]),
@@ -250,4 +274,86 @@ export function reportLines(
  */
 export function exitCodeFor(assessment: ProjectAssessment): ExitCode {
   return isExecutable(assessment) ? ExitCode.Success : ExitCode.InvalidInput;
+}
+
+/* -------------------------------------------------------------------------- */
+/* The catalogue's section                                                    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The catalogue's section of the report.
+ *
+ * Only what a reader must act on is printed: passes are counted, not listed, because fifteen "passed"
+ * lines bury the two that matter. Failures come first, then everything else that is not a pass, then the
+ * counts — so a reader who stops after the first block has read the reason the command failed.
+ *
+ * The parameter is named `counts` rather than `summary` because this module already has a `summary`
+ * function that renders the project description. Two things called `summary` in one file is the kind of
+ * shadowing that compiles and then confuses the next reader for an afternoon.
+ */
+export function doctorReportLines(
+  report: DoctorReport,
+  counts: CheckSummary,
+): readonly string[] {
+  const notable = report.outcomes.filter(
+    (outcome) => outcome.status !== CheckStatus.Passed,
+  );
+  const failing = notable.filter(
+    (outcome) => outcome.status === CheckStatus.Failed,
+  );
+  const rest = notable.filter(
+    (outcome) => outcome.status !== CheckStatus.Failed,
+  );
+
+  return [
+    ...(failing.length === 0 ? [] : ["", ...failing.flatMap(outcomeBlock)]),
+    ...(rest.length === 0 ? [] : ["", ...rest.flatMap(outcomeBlock)]),
+    "",
+    row("checks", tally(counts)),
+  ];
+}
+
+/**
+ * One check, laid out like a finding block.
+ *
+ * Four statuses, three shapes: a pass prints nothing, a skip prints its explanation because a skip with
+ * no sentence is the least useful line in any report, and a warned or failed check prints the finding it
+ * produced — code first, body indented, `at:` and `fix:` aligned under it.
+ *
+ * A skipped outcome has no `finding`, and that is not an inconvenience to be flattened away: it is the
+ * difference between "this check looked and found nothing" and "this check never looked", which is the
+ * distinction the catalogue exists to preserve.
+ */
+function outcomeBlock(outcome: CheckOutcome): readonly string[] {
+  switch (outcome.status) {
+    case CheckStatus.Passed:
+      return [];
+
+    case CheckStatus.Skipped:
+      return [`${outcome.check} skipped`, `  ${outcome.explanation}`];
+
+    default: {
+      const { finding } = outcome;
+
+      return [
+        `${finding.code} ${outcome.status}`,
+        `  ${finding.explanation}`,
+        ...(finding.path === undefined ? [] : [`  at:  ${finding.path}`]),
+        ...(finding.remediation === undefined
+          ? []
+          : [`  fix: ${finding.remediation}`]),
+      ];
+    }
+  }
+}
+
+/** Plain ASCII, like the rest of this module: commas, not middots. */
+function tally(counts: CheckSummary): string {
+  return [
+    `${counts.total} checks`,
+    `${counts.byStatus[CheckStatus.Passed]} passed`,
+    `${counts.byStatus[CheckStatus.Warned]} warned`,
+    `${counts.byStatus[CheckStatus.Failed]} failed`,
+    `${counts.byStatus[CheckStatus.Skipped]} skipped`,
+  ].join(", ");
 }

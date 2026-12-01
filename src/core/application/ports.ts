@@ -17,15 +17,15 @@
  * The rule for *asynchrony* is that it follows from I/O, not from habit. A member is
  * synchronous only when it performs no I/O — in which case a promise would announce work
  * that never happens, and every caller would begin handling a failure that cannot occur.
- * Five members qualify: `ConfigurationResolver.resolve` (a pure function of a validated
+ * Six members qualify: `ConfigurationResolver.resolve` (a pure function of a validated
  * document and an absolute root), `RuntimeProbe.readNodeVersion` (a property read of a value
  * already in memory), `EnvironmentReader.probe` (a lookup in the in-memory map the runtime
- * already maintains), and the two capability ports at the bottom of this file, `Clock.now`
- * and `IdGenerator.next`, which are pure calls by definition. The first three are the ones
- * that would otherwise be *tempted* into an async signature — each looks as though it ought
- * to touch the world — so their own documentation states the reasoning; the last two are
- * uncontroversial. Asynchrony is never dropped for convenience, and it is never added to
- * make an interface look uniform.
+ * already maintains), `Clock.now` and `Clock.monotonicMs` (property reads of counters the
+ * runtime maintains), and `IdGenerator.next`, which is a pure call by definition. The first
+ * three are the ones that would otherwise be *tempted* into an async signature — each looks
+ * as though it ought to touch the world — so their own documentation states the reasoning;
+ * the rest are uncontroversial. Asynchrony is never dropped for convenience, and it is never
+ * added to make an interface look uniform.
  *
  * Path convention: a **live request** carries absolute paths, resolved once at the
  * composition boundary. **Stored and returned data** carries paths relative to a declared
@@ -57,12 +57,6 @@
  * many names there are.
  */
 
-// The widened name, because there is now only one. What this shape describes has grown —
-// the runtime QAT requires, the bound a project's framework declares, and the version a
-// project pins for its package manager — and the runtime-era alias in `core/compatibility`
-// exists solely so that call sites in flight keep compiling. Importing it here would put a
-// deprecated name on the application's own surface, which is the one place it can least
-// afford to be ambiguous.
 import type { VersionRequirement } from "../compatibility/index.js";
 import type {
   ConfigurationInput,
@@ -80,6 +74,7 @@ import type {
   ProjectInfo,
 } from "../domain/index.js";
 
+import type { CheckCategory, CheckSummary, DoctorReport } from "./checks.js";
 import type { ConfigurationResolver } from "./configuration.js";
 import type { ProjectDiagnosis } from "./diagnostics.js";
 import type { InitialisationService } from "./initialisation.js";
@@ -656,8 +651,8 @@ export interface EnvironmentReader {
  *
  * The shape mirrors what the process layer already produces, so binding one to the other is
  * a structural match rather than an adapter with a mapping table. Any tool-specific probe
- * shape elsewhere (a framework's binary check, a package-manager probe, a configuration
- * loader) should be deleted in favour of this one, since this is the layer that owns the
+ * shape elsewhere — a framework's binary check, a package-manager probe, a configuration
+ * loader — should be deleted in favour of this one, since this is the layer that owns the
  * machine-level vocabulary.
  */
 export type CommandOutcome =
@@ -764,6 +759,21 @@ export interface ExecutableLocator {
 }
 
 /**
+ * What is actually at a path, described without following it.
+ *
+ * Everything here is `lstat` semantics: whether something *is* a link is a fact a caller
+ * needs before deciding whether following it is safe.
+ */
+export interface FileEntryInspection {
+  readonly isFile: boolean;
+  readonly isDirectory: boolean;
+  /** True for the entry itself; following it is `resolveRealPath`'s job, and a separate decision. */
+  readonly isSymbolicLink: boolean;
+  /** Size in bytes. Absent when the entry is not a regular file. */
+  readonly sizeBytes?: number;
+}
+
+/**
  * Inspecting the filesystem, read-only.
  *
  * One question — "what is actually at this path" — plus the follow-ups a health check
@@ -803,15 +813,6 @@ export interface ExecutableLocator {
  * a caller: the application layer has no business knowing which runtime supplied the bytes,
  * and a fake can produce them from a string literal.
  */
-export interface FileEntryInspection {
-  readonly isFile: boolean;
-  readonly isDirectory: boolean;
-  /** True for the entry itself; following it is `resolveRealPath`'s job, and a separate decision. */
-  readonly isSymbolicLink: boolean;
-  /** Size in bytes. Absent when the entry is not a regular file. */
-  readonly sizeBytes?: number;
-}
-
 export interface FileInspector {
   /**
    * Describes the entry at `path` without following a symlink.
@@ -960,9 +961,9 @@ export interface WriteProbe {
   /**
    * Attempts a single probe write in `directory`.
    *
-   * @param directory Absolute path. A live request, resolved once at the composition boundary —
+   * _@param_ directory Absolute path. A live request, resolved once at the composition boundary —
    *   path convention as stated at the top of this file.
-   * @throws {ApplicationError} only when the probe could not be attempted at all: a deadline
+   * _@throws_ {ApplicationError} only when the probe could not be attempted at all: a deadline
    *   configured as zero or negative, an argument that is not an absolute path. A refusal by
    *   the filesystem is an outcome, not a throw.
    */
@@ -1001,20 +1002,43 @@ export interface Logger {
 }
 
 /**
- * Current time.
+ * Time, in the two forms a caller actually needs.
  *
- * Not ceremony. Without it, every test of anything timestamped asserts "roughly now" and
- * every duration is approximate. With it, a test supplies a fixed clock and asserts an
- * exact value — the difference between a test that proves something and one that proves the
- * code did not crash.
+ * One member was not enough, and the reason is a defect rather than tidiness: a `Date` is
+ * wall-clock, and wall-clock can move backwards. A duration computed by subtracting two of
+ * them can come out negative, and a budget derived from one can expire early or never —
+ * both of which end up in values that are stored, sorted and compared across runs.
  *
- * Returns a `Date` rather than the domain's `IsoTimestamp` deliberately: this is a
+ * Splitting the two keeps each honest:
+ *
+ * - `now()` is an instant a human reads or a record stores. It is allowed to jump.
+ * - `monotonicMs()` is a reading used only for subtraction. It never decreases, and no
+ *   caller may treat its origin as a point in time.
+ *
+ * A fake supplies both, and they are independent: a test that wants an exact duration
+ * advances the monotonic reading alone, and a test that wants an exact timestamp fixes the
+ * date alone. That separation is what lets a rendered report be asserted byte for byte
+ * while still proving the timing behaviour.
+ *
+ * `now()` returns a `Date` rather than the domain's `IsoTimestamp` deliberately: this is a
  * machine-level port, and the file's own rule is that machine ports borrow no domain type.
  * Formatting happens once, at the boundary that writes a timestamp into a record, so there
  * is exactly one place that decides what an ISO timestamp looks like.
+ *
+ * Both members are synchronous because both read a value the runtime already maintains.
  */
 export interface Clock {
+  /** Wall-clock instant, for anything a human reads or a record stores. */
   now(): Date;
+
+  /**
+   * Milliseconds from an arbitrary, unchanging origin. Non-decreasing.
+   *
+   * Implementations use a monotonic source — `performance.now()` or
+   * `process.hrtime.bigint()` — and never `Date.now()`. That is the entire point of the
+   * member: it is the only reading a duration or a run budget may be derived from.
+   */
+  monotonicMs(): number;
 }
 
 /**
@@ -1213,6 +1237,49 @@ export interface Application {
    */
   readonly initialisation: InitialisationService;
 
+  /**
+   * Reports the project's health.
+   *
+   * Beside `discovery` rather than inside it: discovery describes a directory and never rejects for an unfavourable
+   * project, while this runs the catalogue over gathered evidence and returns a verdict. Folding it in would make
+   * `assess` a different question depending on who asked.
+   */
+  readonly doctor: DoctorService;
+
   /** Releases everything the application holds. Safe to call more than once. */
   dispose(): Promise<void>;
+}
+
+export interface DoctorRunRequest {
+  /** Absolute. Resolved once, at the composition boundary. */
+  readonly root: string;
+  /** Requested check categories. Empty means "no filter". */
+  readonly categories: readonly CheckCategory[];
+  /** Whether warnings are unacceptable for this run. */
+  readonly strict: boolean;
+}
+
+/**
+ * The whole answer to one diagnostic run.
+ *
+ * The assessment travels with the report because it is both the evidence the catalogue read and the first thing a
+ * reader sees; returning them separately would let a caller print one and act on the other.
+ */
+export interface DoctorRun {
+  readonly assessment: ProjectAssessment;
+  readonly report: DoctorReport;
+  readonly summary: CheckSummary;
+  /** True when the run should stop the caller, `strict` already applied. */
+  readonly blocking: boolean;
+}
+
+/**
+ * Runs the health catalogue against a project.
+ *
+ * One member, because the order of the steps is the implementation's business. The types it names are all
+ * `core/application` vocabulary — `DoctorReport`, `CheckSummary`, `ProjectAssessment` — so this port adds no
+ * dependency on the diagnostics layer to the interface every command depends on.
+ */
+export interface DoctorService {
+  run(request: DoctorRunRequest): Promise<DoctorRun>;
 }

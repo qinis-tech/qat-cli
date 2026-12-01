@@ -774,6 +774,21 @@ export interface DoctorReport {
   readonly outcomes: readonly CheckOutcome[];
 }
 
+/**
+ * Counts over a completed run.
+ *
+ * Lives with the report rather than with the code that computes it: every consumer of a report may need the
+ * counts, and `cli/` may only see `core/application`. A summary type declared in the diagnostics implementation
+ * would be unreachable from the one layer that prints it.
+ */
+export interface CheckSummary {
+  readonly total: number;
+  readonly byStatus: Readonly<Record<CheckStatus, number>>;
+  readonly bySeverity: Readonly<Record<CheckSeverity, number>>;
+  readonly byCategory: Readonly<Record<CheckCategory, number>>;
+  readonly blocking: number;
+}
+
 /** One check's outcome, or `undefined` when the run never covered it. */
 export function outcomeOf(
   report: DoctorReport,

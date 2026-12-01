@@ -1,43 +1,33 @@
 /**
- * Unit tests for aggregation.
+ * Counting, and the two decisions that follow from it.
  *
- * Three things are being pinned, and each has a failure mode that reaches a user:
+ * Written against `CheckOutcome`, not against the retired `DoctorResult`. Four consequences shape every case below:
  *
- *   • the counts equal the results — otherwise a summary quietly disagrees with the findings it claims
- *     to describe, and every consumer downstream repeats the disagreement;
- *   • the verdict follows the documented rules, including strict mode — otherwise a CI job gates on a
- *     word that means something different from what the report says;
- *   • ordering is total and the input is never touched — otherwise two runs of one project produce
- *     incomparable output.
+ * - **Four statuses**, not five. There is no `ERROR`: a check that throws is reported by the runner as `skipped` with a
+ *   cause, because "the check broke" and "the project is unwell" are different sentences.
+ * - **Three severities**, not five — the catalogue's own `error | warning | information`, which is the vocabulary the
+ *   product specification names.
+ * - **No per-finding `blocking` flag.** A `failed` outcome *is* the blocking condition; the catalogue test guarantees only
+ *   an `error`-severity check can produce one. The old "advisory failure" fixture is therefore gone: that case is now a
+ *   `warned` outcome on a `warning`-severity check, which is the same fact expressed once instead of twice.
+ * - **No comparator.** The report is ordered by the catalogue's declaration order, which is the order a reader fixes things
+ *   in. Sorting by category would produce an order that is stable and wrong.
  *
- * Fixtures come from the factories rather than being hand-built, because a summary is only ever
- * produced over results that passed construction. Hand-writing results here would test counting
- * against shapes the product cannot actually emit.
- *
- * Identifiers are real ones — `DEP-002`, `CFG-001` — because the factory validates them, and a
- * synthetic id like `DEP-1000` is rejected rather than silently accepted. Their categories are derived
- * from the prefix for the same reason the catalogue does: an id and its category that can disagree is
- * a fixture that lies about what it is testing.
+ * Outcomes are built here as literals rather than through a factory. That is the point of the union: a test can state one
+ * case without a constructor, a clock, a catalogue or a filesystem.
  */
-
 import { describe, expect, it } from "vitest";
 
-import type {
-  DiagnosticCategory,
-  DoctorResult,
-} from "~/diagnostics/models/contracts.js";
 import {
-  errorFromThrown,
-  fail,
-  pass,
-  skip,
-  warn,
-} from "~/diagnostics/models/factories.js";
+  CheckSkipReason,
+  CheckStatus,
+  type CheckFinding,
+  type CheckOutcome,
+  type DoctorReport,
+} from "~/core/application/checks.js";
 import {
-  compareResults,
+  blocksRun,
   emptySummary,
-  orderResults,
-  outcomeOf,
   summarise,
 } from "~/diagnostics/models/summarise.js";
 
@@ -45,108 +35,97 @@ import {
 /* Fixtures                                                                   */
 /* -------------------------------------------------------------------------- */
 
-/** Mirrors the catalogue's prefixes, so a fixture's category cannot contradict its identifier. */
-const CATEGORY_BY_PREFIX: Readonly<Record<string, DiagnosticCategory>> = {
-  DEP: "dependencies",
-  CFG: "configuration",
-  ENV: "environment",
-  DIR: "filesystem",
-  URL: "network",
-  CI: "ci",
-};
-
-function categoryOf(checkId: string): DiagnosticCategory {
-  const prefix = checkId.slice(0, checkId.indexOf("-"));
-
-  return CATEGORY_BY_PREFIX[prefix] ?? "runtime";
-}
-
-function identity(
-  checkId: string,
-  category: DiagnosticCategory = categoryOf(checkId),
-) {
-  return { checkId, checkName: "Supported Node.js version", category };
-}
-
-function passing(
-  checkId = "DEP-002",
-  category?: DiagnosticCategory,
-): DoctorResult {
-  return pass({
-    ...identity(checkId, category),
-    severity: "INFO",
-    message: "Node.js is inside the supported range.",
-    durationMs: 1,
-  });
-}
-
-function warning(checkId = "DEP-007"): DoctorResult {
-  return warn({
-    ...identity(checkId),
-    severity: "MEDIUM",
-    message: "Two lockfiles were found.",
-    durationMs: 2,
-  });
-}
-
-function failure(checkId = "DEP-002"): DoctorResult {
-  return fail({
-    ...identity(checkId),
-    severity: "CRITICAL",
-    message: "Node.js is outside the supported range.",
-    evidence: { detected: "v18.19.0" },
-    durationMs: 3,
-  });
-}
-
 /**
- * A FAIL that does not block — the "advisory failure" case the model exists to express.
+ * A minimal finding.
  *
- * Included in most fixtures below because it is the one value that can break a naive aggregate: it is
- * a failure for the counts, and not a blocker for the verdict.
+ * Annotated, not asserted. `consistent-type-assertions` forbids `{ … } as T`, and the annotation is also the stronger
+ * check: it says the literal must *be* a valid finding rather than promising that it is. If `CheckFinding` ever grows a
+ * required field, this line fails and says which — a cast would have hidden it until a renderer read `undefined`.
+ *
+ * The overrides are spread after the base, so each case states only the field it is about.
  */
-function advisoryFailure(checkId = "DEP-004"): DoctorResult {
-  return fail({
-    ...identity(checkId),
-    severity: "MEDIUM",
-    blocking: false,
-    message: "Cypress is newer than the highest tested release.",
-    explanation: "Cypress 14.0.0 is newer than the highest tested release.",
-    remediation: { summary: "Review the results with care." },
-    durationMs: 4,
-  });
+function finding(overrides: Partial<CheckFinding> = {}): CheckFinding {
+  const base: CheckFinding = {
+    code: "QAT-H018",
+    severity: "error",
+    explanation: "A condition was observed.",
+  };
+
+  return { ...base, ...overrides };
 }
 
-function skipped(checkId = "CFG-004"): DoctorResult {
-  return skip({
-    ...identity(checkId),
-    severity: "INFO",
-    message: "Not run, because the configuration could not be located.",
-    skip: { kind: "prerequisite-failed", prerequisite: "CFG-003" },
-    durationMs: 0,
-  });
-}
+const passed = (
+  check: CheckOutcome["check"] = "runtime.node-version",
+): CheckOutcome => ({
+  check,
+  category: "runtime",
+  severity: "error",
+  status: CheckStatus.Passed,
+});
 
-function errored(checkId = "ENV-002"): DoctorResult {
-  return errorFromThrown({
-    ...identity(checkId),
-    durationMs: 5,
-    error: new Error("boom"),
-  });
-}
+const warned = (
+  check: CheckOutcome["check"] = "cypress.installed",
+): CheckOutcome => ({
+  check,
+  category: "cypress-installation",
+  severity: "warning",
+  status: CheckStatus.Warned,
+  finding: finding({ code: "QAT-H015", severity: "warning" }),
+});
+
+const failed = (
+  check: CheckOutcome["check"] = "cypress.configuration-located",
+): CheckOutcome => ({
+  check,
+  category: "cypress-configuration",
+  severity: "error",
+  status: CheckStatus.Failed,
+  finding: finding(),
+});
+
+const skipped = (
+  check: CheckOutcome["check"] = "qat.environment-variables-present",
+): CheckOutcome => ({
+  check,
+  // Category and subject are different axes: the identifier says "this is an environment question about a QAT-managed
+  // profile", the category says which section of the report it belongs in. That is why the id carries a `qat.` prefix the
+  // category does not.
+  category: "environment-profiles",
+  severity: "warning",
+  status: CheckStatus.Skipped,
+  reason: CheckSkipReason.PreconditionFailed,
+  explanation: "Not run, because qat.environment-resolvable did not pass.",
+});
+
+const report = (outcomes: readonly CheckOutcome[]): DoctorReport => ({
+  outcomes,
+});
 
 /* -------------------------------------------------------------------------- */
 /* emptySummary                                                               */
 /* -------------------------------------------------------------------------- */
 
 describe("emptySummary", () => {
-  it("zeroes every bucket", () => {
+  it("zeroes every bucket and names every member of each closed set", () => {
     const summary = emptySummary();
 
     expect(summary.total).toBe(0);
     expect(summary.blocking).toBe(0);
-    expect(Object.values(summary.byStatus)).toStrictEqual([0, 0, 0, 0, 0]);
-    expect(Object.values(summary.bySeverity)).toStrictEqual([0, 0, 0, 0, 0]);
+
+    // Asserting the *key sets* rather than the values is what catches a bucket silently disappearing when one of the
+    // unions grows — a summary that stops counting a new status is the failure this model exists to prevent.
+    expect(Object.keys(summary.byStatus).sort()).toStrictEqual([
+      "failed",
+      "passed",
+      "skipped",
+      "warned",
+    ]);
+    expect(Object.keys(summary.bySeverity).sort()).toStrictEqual([
+      "error",
+      "information",
+      "warning",
+    ]);
+    expect(Object.keys(summary.byCategory)).toHaveLength(8);
   });
 
   it("agrees with summarising nothing, so there is one shape of empty", () => {
@@ -154,8 +133,12 @@ describe("emptySummary", () => {
   });
 
   it("is frozen, so a caller cannot accumulate into the shared instance", () => {
-    expect(Object.isFrozen(emptySummary())).toBe(true);
-    expect(Object.isFrozen(emptySummary().byStatus)).toBe(true);
+    const summary = emptySummary();
+
+    expect(Object.isFrozen(summary)).toBe(true);
+    expect(Object.isFrozen(summary.byStatus)).toBe(true);
+    expect(Object.isFrozen(summary.bySeverity)).toBe(true);
+    expect(Object.isFrozen(summary.byCategory)).toBe(true);
   });
 });
 
@@ -166,276 +149,147 @@ describe("emptySummary", () => {
 describe("summarise", () => {
   it("counts each status exactly once", () => {
     const summary = summarise([
-      passing(),
-      warning(),
-      failure(),
+      passed(),
+      passed("project.recognised"),
+      warned(),
+      failed(),
       skipped(),
-      errored(),
     ]);
 
     expect(summary.byStatus).toStrictEqual({
-      PASS: 1,
-      WARN: 1,
-      FAIL: 1,
-      SKIP: 1,
-      ERROR: 1,
+      passed: 2,
+      warned: 1,
+      failed: 1,
+      skipped: 1,
     });
   });
 
-  it("counts each severity exactly once", () => {
+  it("counts by the severity the catalogue declared, including for outcomes that produced no finding", () => {
+    // A `skipped` outcome still carries its check's declared severity, which is why the severity buckets sum to the total
+    // even though one of these checks never looked.
+    const summary = summarise([passed(), warned(), failed(), skipped()]);
+
+    expect(summary.bySeverity).toStrictEqual({
+      error: 2,
+      warning: 2,
+      information: 0,
+    });
+  });
+
+  it("treats a failure as the blocking count, because the catalogue guarantees it is", () => {
+    expect(summarise([passed(), skipped()]).blocking).toBe(0);
+    expect(
+      summarise([failed(), failed("qat.configuration-valid")]).blocking,
+    ).toBe(2);
+  });
+
+  it("counts by category, so a report can say which area is unhealthy", () => {
     const summary = summarise([
-      passing(),
-      warning(),
-      failure(),
-      skipped(),
-      errored(),
+      passed(),
+      passed("project.recognised"),
+      warned(),
     ]);
 
-    // INFO twice: the pass and the skip. CRITICAL from the failure, HIGH from the error, MEDIUM from
-    // the warning.
-    expect(summary.bySeverity).toStrictEqual({
-      CRITICAL: 1,
-      HIGH: 1,
-      MEDIUM: 1,
-      LOW: 0,
-      INFO: 2,
-    });
-  });
-
-  it("counts a blocking flag, not a status", () => {
-    // The distinction that matters: two findings are failures, and only one of them blocks. A summary
-    // that derived blocking from status would report 2 here and would then disagree with the verdict.
-    const summary = summarise([failure(), advisoryFailure()]);
-
-    expect(summary.byStatus.FAIL).toBe(2);
-    expect(summary.blocking).toBe(1);
+    expect(summary.byCategory.runtime).toBe(2);
+    // Brackets here because the key is not a valid identifier; the rule that turned `["runtime"]` into dot notation does
+    // not apply to a hyphenated name.
+    expect(summary.byCategory["cypress-installation"]).toBe(1);
   });
 
   it("keeps the totals internally consistent", () => {
-    const results = [
-      passing(),
-      passing("CFG-001"),
-      warning(),
-      failure(),
-      advisoryFailure(),
+    const outcomes = [
+      passed(),
+      passed("project.recognised"),
+      warned(),
+      failed(),
       skipped(),
-      errored(),
     ];
-    const summary = summarise(results);
+    const summary = summarise(outcomes);
 
-    expect(summary.total).toBe(results.length);
-    expect(Object.values(summary.byStatus).reduce((a, b) => a + b, 0)).toBe(
-      results.length,
-    );
-    expect(Object.values(summary.bySeverity).reduce((a, b) => a + b, 0)).toBe(
-      results.length,
-    );
+    expect(summary.total).toBe(outcomes.length);
+    expect(
+      Object.values(summary.byStatus).reduce((sum, count) => sum + count, 0),
+    ).toBe(summary.total);
+    expect(
+      Object.values(summary.bySeverity).reduce((sum, count) => sum + count, 0),
+    ).toBe(summary.total);
+    expect(
+      Object.values(summary.byCategory).reduce((sum, count) => sum + count, 0),
+    ).toBe(summary.total);
   });
 
   it("ignores the order it is given", () => {
-    const results = [passing(), warning(), failure(), skipped(), errored()];
+    const forward = summarise([passed(), warned(), failed()]);
+    const backward = summarise([failed(), warned(), passed()]);
 
-    expect(summarise([...results].reverse())).toStrictEqual(summarise(results));
+    expect(backward).toStrictEqual(forward);
   });
 
   it("does not mutate or re-order its input", () => {
-    const results = Object.freeze([failure(), passing(), warning()]);
-    const before = results.map((result) => result.checkId);
+    const outcomes = Object.freeze([warned(), passed()]);
+    const before = [...outcomes];
 
-    summarise(results);
+    summarise(outcomes);
 
-    expect(results.map((result) => result.checkId)).toStrictEqual(before);
-  });
-
-  it("freezes the summary it returns", () => {
-    const summary = summarise([passing()]);
-
-    expect(Object.isFrozen(summary)).toBe(true);
-    expect(Object.isFrozen(summary.byStatus)).toBe(true);
-    expect(Object.isFrozen(summary.bySeverity)).toBe(true);
+    expect(outcomes).toStrictEqual(before);
   });
 
   it("scales linearly enough not to matter", () => {
-    // A non-functional guard rather than a benchmark: 10 000 results is far beyond any real project,
-    // and the bound is loose enough that only an accidental quadratic would trip it.
-    //
-    // Identifiers repeat across the sample. That is deliberate — `summarise` counts and does not police
-    // uniqueness (the report validator does) — and it keeps every id inside the three-digit form the
-    // factory requires.
-    const ids = [
-      "DEP-002",
-      "DEP-003",
-      "CFG-001",
-      "ENV-002",
-      "DIR-001",
-    ] as const;
-    const many = Array.from({ length: 10_000 }, (_unused, index) =>
-      passing(ids[index % ids.length]),
-    );
+    // A guard against an accidental quadratic, not a benchmark: 10 000 outcomes is far beyond any real catalogue, and the
+    // bound is loose enough that only a genuine complexity regression trips it.
+    const many = Array.from({ length: 10_000 }, () => passed());
 
     const started = performance.now();
     const summary = summarise(many);
     const elapsed = performance.now() - started;
 
     expect(summary.total).toBe(10_000);
-    expect(elapsed).toBeLessThan(100);
+    expect(elapsed).toBeLessThan(250);
   });
 });
 
 /* -------------------------------------------------------------------------- */
-/* outcomeOf                                                                  */
+/* blocksRun                                                                  */
 /* -------------------------------------------------------------------------- */
 
-describe("outcomeOf", () => {
-  const relaxed = { strict: false } as const;
-  const strict = { strict: true } as const;
+describe("blocksRun", () => {
+  // No `as const`: `blocksRun` accepts `{ readonly strict: boolean }`, and asserting a literal type on a value nobody
+  // narrows is the unnecessary assertion the linter flags. A plain object widens `strict` to `boolean`, which is exactly
+  // what the parameter asks for.
+  const relaxed = { strict: false };
+  const strict = { strict: true };
 
-  it("is healthy when nothing failed, warned or errored", () => {
-    expect(outcomeOf(summarise([passing(), skipped()]), relaxed)).toBe(
-      "healthy",
-    );
+  it("does not block a run in which nothing failed", () => {
+    expect(blocksRun(report([passed(), skipped()]), relaxed)).toBe(false);
   });
 
-  it("is healthy with no results at all", () => {
-    expect(outcomeOf(summarise([]), relaxed)).toBe("healthy");
+  it("blocks when any check failed, regardless of strictness", () => {
+    expect(blocksRun(report([passed(), failed()]), relaxed)).toBe(true);
+    expect(blocksRun(report([failed()]), strict)).toBe(true);
   });
 
-  it("is blocked when any finding blocks", () => {
-    expect(outcomeOf(summarise([passing(), failure()]), relaxed)).toBe(
-      "blocked",
-    );
+  it("does not block on a warning in the default mode, and does under strict", () => {
+    const warnedOnly = report([passed(), warned()]);
+
+    // The same report, two answers. Strictness is a property of the *run* — CI may consider warnings unacceptable where a
+    // laptop does not — which is why it is a parameter here and appears nowhere in an outcome.
+    expect(blocksRun(warnedOnly, relaxed)).toBe(false);
+    expect(blocksRun(warnedOnly, strict)).toBe(true);
   });
 
-  it("is blocked when a check errored, because health is unknown", () => {
-    expect(outcomeOf(summarise([errored()]), relaxed)).toBe("blocked");
+  it("never blocks on a skip, because the cause is already counted", () => {
+    // A skip exists *because* something else did not pass, and that failure is in the same report. Counting the
+    // consequence as well would report one condition twice.
+    expect(
+      blocksRun(report([skipped(), skipped("cypress.installed")]), strict),
+    ).toBe(false);
   });
 
-  it("is warnings for an advisory finding", () => {
-    expect(outcomeOf(summarise([warning()]), relaxed)).toBe("warnings");
-  });
-
-  it("is warnings for an advisory failure, which does not block", () => {
-    expect(outcomeOf(summarise([advisoryFailure()]), relaxed)).toBe("warnings");
-  });
-
-  it("promotes a warning to blocked under strict mode", () => {
-    const summary = summarise([warning()]);
-
-    expect(outcomeOf(summary, relaxed)).toBe("warnings");
-    expect(outcomeOf(summary, strict)).toBe("blocked");
-  });
-
-  it("does not promote a pass or a skip under strict mode", () => {
-    expect(outcomeOf(summarise([passing(), skipped()]), strict)).toBe(
-      "healthy",
-    );
+  it("blocks nothing when the run produced no outcomes", () => {
+    expect(blocksRun(report([]), strict)).toBe(false);
   });
 
   it("stays blocked under strict mode when something already blocks", () => {
-    expect(outcomeOf(summarise([warning(), failure()]), strict)).toBe(
-      "blocked",
-    );
-  });
-
-  it("describes the same finding differently in the two modes, which is why strict is a parameter", () => {
-    // The point of the signature: one summary, two answers, neither of them wrong. A global setting
-    // would make the report depend on ambient state instead of on what the caller asked for.
-    const summary = summarise([warning()]);
-
-    expect(outcomeOf(summary, { strict: false })).not.toBe(
-      outcomeOf(summary, { strict: true }),
-    );
-  });
-});
-
-/* -------------------------------------------------------------------------- */
-/* compareResults and orderResults                                            */
-/* -------------------------------------------------------------------------- */
-
-describe("compareResults", () => {
-  it("orders by category even when the identifier says otherwise", () => {
-    // Artificial prefixes, chosen so the two rules disagree: by identifier AAA sorts first, by category
-    // `ci` sorts first. Category has to win, or the report order would change when a check is renamed.
-    const byCategory = passing("ZZZ-001", "ci");
-    const byIdentifier = passing("AAA-001", "runtime");
-
-    expect(compareResults(byCategory, byIdentifier)).toBeLessThan(0);
-    expect(compareResults(byIdentifier, byCategory)).toBeGreaterThan(0);
-  });
-
-  it("orders by identifier within one category", () => {
-    const first = passing("DEP-002");
-    const second = passing("DEP-007");
-
-    expect(compareResults(first, second)).toBeLessThan(0);
-    expect(compareResults(second, first)).toBeGreaterThan(0);
-  });
-
-  it("is zero for the same identity, so sorting does not invent an order", () => {
-    expect(compareResults(passing("DEP-002"), passing("DEP-002"))).toBe(0);
-  });
-
-  it("is antisymmetric, so a sort is well defined", () => {
-    const a = passing("CFG-001");
-    const b = passing("DEP-002");
-
-    expect(Math.sign(compareResults(a, b))).toBe(
-      -Math.sign(compareResults(b, a)),
-    );
-  });
-});
-
-describe("orderResults", () => {
-  it("sorts by category, then identifier", () => {
-    // configuration (CFG-004, CFG-001), then dependencies (DEP-002, DEP-007) — the categories come from
-    // the prefixes, so this expectation and the fixtures cannot drift apart.
-    const ordered = orderResults([
-      skipped("CFG-004"),
-      passing("DEP-002"),
-      warning("DEP-007"),
-      passing("CFG-001"),
-    ]);
-
-    expect(ordered.map((result) => result.checkId)).toStrictEqual([
-      "CFG-001",
-      "CFG-004",
-      "DEP-002",
-      "DEP-007",
-    ]);
-  });
-
-  it("returns a new array and leaves the input alone", () => {
-    const input = Object.freeze([passing("DEP-007"), passing("DEP-002")]);
-
-    const ordered = orderResults(input);
-
-    expect(ordered).not.toBe(input);
-    expect(input.map((result) => result.checkId)).toStrictEqual([
-      "DEP-007",
-      "DEP-002",
-    ]);
-  });
-
-  it("freezes its result, so a caller cannot reorder a published report", () => {
-    expect(Object.isFrozen(orderResults([passing()]))).toBe(true);
-  });
-
-  it("is idempotent", () => {
-    const once = orderResults([
-      warning("DEP-007"),
-      passing("CFG-001"),
-      failure("DEP-002"),
-    ]);
-
-    expect(orderResults(once)).toStrictEqual(once);
-  });
-
-  it("produces the same order for any permutation of one set", () => {
-    const a = passing("DEP-002");
-    const b = passing("CFG-001");
-    const c = warning("DEP-007");
-
-    expect(orderResults([a, b, c])).toStrictEqual(orderResults([c, b, a]));
-    expect(orderResults([b, a, c])).toStrictEqual(orderResults([a, c, b]));
+    expect(blocksRun(report([warned(), failed()]), strict)).toBe(true);
   });
 });

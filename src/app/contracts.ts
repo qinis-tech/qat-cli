@@ -16,6 +16,27 @@
  * Nothing here is a feature flag. No option changes behaviour a user can rely on, and none of them may be set by a caller
  * outside a test without raising the question of what the build actually supports.
  *
+ * ## Why there is no seam for the doctor
+ *
+ * The application's newest member — the one that runs the health catalogue — has no option here, and that is a decision
+ * with a reason rather than an omission.
+ *
+ * A seam exists to replace a property of the machine. The doctor is not one: it is a *workflow* over six machine facts and
+ * one resolver, every one of which already has a seam in this file. A test drives the whole catalogue by supplying a
+ * runtime version, a declared range, a PATH, a filesystem, a write probe and an environment — the same six values the
+ * gatherer turns into evidence — and then asserts on the report. Adding `doctor?: DoctorService` on top of that would let
+ * a caller replace the *workflow* as well, and a test that replaced it would be asserting against its own fake rather than
+ * against the catalogue, the skip rules, the ordering or the aggregation. It is the failure mode a mocking framework
+ * invites: a green suite that proves nothing.
+ *
+ * The rule is the one stated above, applied strictly: an option exists because the thing it replaces is a property of the
+ * machine. The doctor is a property of this program.
+ *
+ * What that costs is worth naming. A test cannot inject a report; it has to build facts and let the real catalogue run.
+ * That is more work per test and it is the work that has value, because it exercises the thing that ships. And the one
+ * case a workflow seam would make easy — "the engine throws" — is already covered where it happens, by the orchestrator's
+ * own tests, which supply a check that throws rather than a service that pretends to.
+ *
  * ## Why `writeProbe` is the last seam in the file, and why it looks different
  *
  * The other seams replace a source of *facts*: a runtime version, a PATH, a filesystem, an environment. A caller supplies
@@ -31,7 +52,7 @@
  *   where a fake that ignores `close()` gets no cleanup from the assembler either. Consistency is not the same as
  *   coverage: if a test needs to prove the real probe cleans up, it must run the real probe.
  *
- * - **Supplying a probe does not disable the write path.** The check that reads `facts.output` will call whatever this
+ * - **Supplying a probe does not disable the write path.** The check that reads the output facts will call whatever this
  *   member provides, and the verdict it produces flows through the same `QAT-H` codes and the same severity ladder.
  *   A fake that always reports `writable` is how the "unwritable" branch of the report is driven without a permissions
  *   dance on the CI filesystem, and a fake that reports `unverifiable` is how the "we could not establish this" row is
@@ -58,7 +79,13 @@ export interface ApplicationOptions {
   /** Log level as supplied on the command line, not yet validated. */
   readonly logLevel?: string;
 
-  /** Where environment variables are read from. Defaults to `process.env`. */
+  /**
+   * Where environment variables are read from. Defaults to `process.env`.
+   *
+   * Replacing the *source* is the seam; the reader built over it is constructed once by the assembler, so every probe in
+   * one run answers about the same environment. A fake source therefore yields a fully working reader, which is why
+   * there is no separate option for the reader itself.
+   */
   readonly environment?: EnvironmentSource;
 
   /** Where log entries go. Defaults to standard error. */
