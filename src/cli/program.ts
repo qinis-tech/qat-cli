@@ -1,27 +1,37 @@
 /**
  * The Commander program.
  *
- * A function that builds a program, not a module that has one. A module-level program would be created on import,
- * shared by every test in the file, and impossible to configure twice with different options.
+ * A function that builds a program, not a module that has one. A module-level program would be created
+ * on import, shared by every test in the file, and impossible to configure twice with different options.
  *
- * ## Four decisions worth reading before changing anything
+ * ## Five decisions worth reading before changing anything
  *
  * **`exitOverride` is not optional.** By default Commander calls `process.exit()` on a usage error, which is
  * untestable, bypasses the exit-code contract, and trips the lint rule that reserves exiting for one module.
  * Overriding makes it throw instead, and the entry point decides the code.
  *
- * **The log level is not validated here.** Commander could list the accepted values, but the list lives in the logging
- * module and the CLI is not permitted to import an implementation. It is validated by the assembly, which already
- * raises a structured error naming the supported values.
+ * **The log level is not validated here.** Commander could list the accepted values, but the list lives in the
+ * logging module and the CLI is not permitted to import an implementation. It is validated by the assembly,
+ * which already raises a structured error naming the supported values.
  *
- * **Help is generated from the command definition.** A command's arguments, options and examples are declared as data
- * and turned into help text here, so an argument a command accepts but does not describe cannot be expressed. Writing
- * help separately is how the two drift apart.
+ * **Help is generated from the command definition.** A command's arguments, options and examples are declared as
+ * data and turned into help text here, so an argument a command accepts but does not describe cannot be
+ * expressed. Writing help separately is how the two drift apart.
  *
  * **A command's returned status is recorded here, and nowhere else.** A reporting command fails by describing a
- * condition rather than by raising one, so it returns a status instead of throwing — and something has to put that
- * status where the process can see it. The action wrapper does, after the command's output has been written and after
- * its application has been disposed. Nothing is printed twice, because the command has already said everything.
+ * condition rather than by raising one, so it returns a status instead of throwing — and something has to put
+ * that status where the process can see it. The action wrapper does, after the command's output has been written
+ * and after its application has been disposed. Nothing is printed twice, because the command has already said
+ * everything.
+ *
+ * **Cancellation is signalled, never enforced.** Each action owns a short-lived `AbortController` whose signal is
+ * handed to the command. On SIGINT the controller aborts once and the listeners are removed; the program does not
+ * exit, and does not decide a code. Long-running checks stop at their next boundary and report what they
+ * established, which is more useful than a process that vanishes mid-run.
+ *
+ * A note on output switches: `--json` is the program-wide machine-output flag, while some commands also declare
+ * their own `--format`. Both are passed through untouched; resolving which wins is a command concern, because only
+ * the command knows what its formats mean.
  */
 import { Command } from "commander";
 
@@ -56,9 +66,9 @@ export function createProgram(
     .exitOverride()
     .showSuggestionAfterError(true)
     .configureHelp({ sortSubcommands: true })
-    // The program's own action receives operands that matched no command. Without this, Commander treats them as excess
-    // arguments on the program and reports "too many arguments for 'qat'" — which names neither the typo nor the likely
-    // correction.
+    // The program's own action receives operands that matched no command. Without this, Commander treats them as
+    // excess arguments on the program and reports "too many arguments for 'qat'" — which names neither the typo nor
+    // the likely correction.
     .allowExcessArguments(true);
 
   program
@@ -115,8 +125,8 @@ export function createProgram(
 /**
  * Reads the global options into a typed shape.
  *
- * `opts` is a bag of `unknown` by declaration and `any` by default. Narrowing every field here means the rest of the
- * file has a real type, and the assertion lives in one place instead of spreading.
+ * `opts` is a bag of `unknown` by declaration and `any` by default. Narrowing every field here means the rest of
+ * the file has a real type, and the assertion lives in one place instead of spreading.
  */
 export function readGlobalOptions(program: Command): GlobalOptions {
   const raw = program.opts<Record<string, unknown>>();
@@ -138,6 +148,13 @@ export function readGlobalOptions(program: Command): GlobalOptions {
   };
 }
 
+/**
+ * Builds the overrides the assembly understands.
+ *
+ * `cwd` is deliberately absent: where a command runs is decided by that command's project resolution, using the
+ * established precedence — positional directory, then `--cwd`, then the working directory. Passing it here as well
+ * would give the process two opinions about the project root, and the one that arrives second would silently win.
+ */
 function buildOverrides(options: GlobalOptions): {
   readonly logLevel?: string;
 } {
@@ -179,33 +196,73 @@ function registerCommand(
     command.option(option.flags, option.description, option.defaultValue);
   }
 
-  command.addHelpText("after", formatExamples(definition));
+  // Only appended when there is something to append. An empty examples list would otherwise emit a heading with
+  // nothing under it, which reads as a documentation bug in every command that has no examples yet.
+  if ((definition.examples ?? []).length > 0) {
+    command.addHelpText("after", formatExamples(definition));
+  }
 
   command.action(async () => {
     const options = readGlobalOptions(program);
 
-    const status = await withApplication(
-      () => dependencies.createApplication(buildOverrides(options)),
-      (application) =>
-        definition.run({
-          application,
-          options,
-          arguments: readPositionalArguments(definition, command),
-          commandOptions: command.opts<Record<string, unknown>>(),
-        }),
-    );
+    // One controller per action. Signals are process-wide, so the listeners must not outlive the command they serve —
+    // otherwise the second command in a process would abort the first one's controller.
+    const controller = new AbortController();
+    const detachSignals = forwardSignals(controller);
 
-    // Applied after the command has written its output and after the application has been disposed, so a report that
-    // decided its own status is not competing with anything. `typeof` rather than a comparison with `undefined`,
-    // because the handler's return type is `ExitCode | void` and narrowing `void` is a question about the type system
-    // rather than about the value.
-    //
-    // This is the only place on the success path that touches the process status, and it records an intent rather than
-    // ending the process: `src/cli/index.ts` still performs the exit. If the lint rule that reserves exiting for one
-    // module objects to this as well, the alternative is a `onStatus` sink on `ProgramDependencies` — three lines, and
-    // it moves the write into the entry point where that rule expects it.
-    if (typeof status === "number") process.exitCode = status;
+    try {
+      const status = await withApplication(
+        () => dependencies.createApplication(buildOverrides(options)),
+        (application) =>
+          definition.run({
+            application,
+            options,
+            arguments: readPositionalArguments(definition, command),
+            commandOptions: command.opts<Record<string, unknown>>(),
+            signal: controller.signal,
+          }),
+      );
+
+      // Applied after the command has written its output and after the application has been disposed, so a report
+      // that decided its own status is not competing with anything. `typeof` rather than a comparison with
+      // `undefined`, because the handler's return type is `ExitCode | void` and narrowing `void` is a question about
+      // the type system rather than about the value.
+      //
+      // This is the only place on the success path that touches the process status, and it records an intent rather
+      // than ending the process: `src/cli/index.ts` still performs the exit.
+      if (typeof status === "number") process.exitCode = status;
+    } finally {
+      detachSignals();
+    }
   });
+}
+
+/**
+ * Forwards termination signals to a controller, once.
+ *
+ * The listener aborts and then removes itself: a second Ctrl-C should reach the default handler rather than aborting
+ * an already-aborted controller, because an impatient user pressing twice is asking to stop *now*, not to stop more
+ * politely. Nothing here exits — the entry point owns that decision, and a command that has partial results should
+ * still be allowed to report them.
+ *
+ * @returns A disposer, always called in a `finally`, so a successful run does not leave listeners behind in a
+ *   long-lived process such as a test harness.
+ */
+function forwardSignals(controller: AbortController): () => void {
+  const abort = (): void => {
+    controller.abort();
+    detach();
+  };
+
+  const detach = (): void => {
+    process.removeListener("SIGINT", abort);
+    process.removeListener("SIGTERM", abort);
+  };
+
+  process.once("SIGINT", abort);
+  process.once("SIGTERM", abort);
+
+  return detach;
 }
 
 /**

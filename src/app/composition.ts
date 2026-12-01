@@ -87,6 +87,29 @@
  * - **Not** pushed into the checks: the range reaches them through `RuntimeFacts.required`, so the value a check compares
  *   against is the value the guidance table quotes back.
  *
+ * ## Where the execution bounds are *not* composed, yet
+ *
+ * The engine bounds one check and one run using constants that live inside `src/diagnostics`. This file deliberately has
+ * no seam for them, because the seam would be a **policy** override rather than an infrastructure one — the same
+ * category as `nodeRequirement`, and the same review flag — and it is only worth adding once two things exist:
+ * `runChecks` accepting a bounds argument, and the policy module exporting the shipped defaults so a contract test can
+ * pin them. Adding the option before either exists would produce a setting that is accepted and ignored, which reads as
+ * wired and is not.
+ *
+ * When they do exist, the shape is already decided: one option here, validated at this boundary (a run budget below the
+ * per-check timeout describes a configuration in which no check can run at all), and passed through to the engine.
+ *
+ * ## Where time comes from
+ *
+ * A `Clock` with two readings, and the difference is the point: the wall clock is what a report prints, the monotonic
+ * reading is what a duration or a budget is derived from. One clock rather than two sources keeps them consistent — a run
+ * whose duration came from one machine and whose timestamp came from another would be a report that cannot be reproduced.
+ *
+ * The system implementation is four lines here rather than in `core/environment`, which is where it belongs and where it
+ * should move as soon as that module exports a factory. Composition is the layer allowed to name an implementation, so
+ * this is the least disruptive place for it to live in the meantime — and it is the only place it appears, which is what
+ * makes the substitution below a single decision.
+ *
  * ## Where environment evidence comes from
  *
  * One machine fact — whether a variable the project's selected profile references is usable — and it arrives as an enum,
@@ -170,10 +193,10 @@
  *
  * ## One seam per port, never one per object
  *
- * `executables` is the only test seam for tooling, `files` the only one for inspection, `environmentReader` the only one
- * for host variables and `writeProbe` the only one for writability. An option for the implementation as well would let a
- * caller swap the factory *without* swapping the port, which is a configuration with no meaning: the port is what the
- * workflow asks, and the implementation is what it happens to have.
+ * `executables` is the only test seam for tooling, `files` the only one for inspection, `environment` the only one for
+ * host variables, `writeProbe` the only one for writability and `clock` the only one for time. An option for the
+ * implementation as well would let a caller swap the factory *without* swapping the port, which is a configuration with
+ * no meaning: the port is what the workflow asks, and the implementation is what it happens to have.
  */
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -205,6 +228,7 @@ import type {
 } from "../core/application/configuration.js";
 import type {
   Application,
+  Clock,
   DoctorService,
   EnvironmentReader,
   ExecutableLocator,
@@ -286,7 +310,7 @@ type PortConfiguration = Extract<
 >["configuration"];
 
 /**
- * The façade's access vocabulary, taken from the state that carries it.
+ * The facade's access vocabulary, taken from the state that carries it.
  *
  * Derived rather than imported because `ConfigAccessCode` is not part of the published surface, and a permanent name for
  * a shape exactly one adapter reads is a name that has to be maintained for no consumer.
@@ -294,12 +318,27 @@ type PortConfiguration = Extract<
 type ConfigAccessCode = InaccessibleConfig["code"];
 
 /**
- * The façade's issue shape, taken from the state that carries it.
+ * The facade's issue shape, taken from the state that carries it.
  *
  * Same reasoning: `SchemaInvalidConfig["issues"][number]` cannot describe a different shape from the one the inspection
  * actually carries, because it is read off the inspection's own type.
  */
 type ConfigIssue = SchemaInvalidConfig["issues"][number];
+
+/**
+ * The system clock.
+ *
+ * Module-level and frozen because it holds nothing: two readings of counters the runtime maintains. It lives here rather
+ * than in `core/environment` only because that module does not export a factory yet; the moment it does, this constant
+ * becomes an import and `createApplication` does not change.
+ *
+ * `monotonicMs` uses `performance.now()` and never `Date.now()`. That is the whole point of the second reading: a
+ * wall-clock adjustment mid-run would otherwise produce a negative duration, or a budget that expires early or never.
+ */
+const SYSTEM_CLOCK: Clock = Object.freeze({
+  now: () => new Date(),
+  monotonicMs: () => performance.now(),
+});
 
 /**
  * Assembles an application.
@@ -331,6 +370,14 @@ export function createApplication(
   });
 
   const repository = options.repository ?? new InMemoryExecutionRepository();
+
+  /**
+   * Time, behind its port.
+   *
+   * One substitution point, which is what makes a duration assertion possible without sleeping: a test that supplies a
+   * clock controls both the durations a report prints and the point at which the engine decides it has seen enough.
+   */
+  const clock: Clock = options.clock ?? SYSTEM_CLOCK;
 
   /**
    * The supported runtime range, read once from the package's own declaration.
@@ -656,11 +703,11 @@ export function createApplication(
   /**
    * The engine's clock, adapted once.
    *
-   * The engine measures durations and budgets on a monotonic reading and never on a `Date`: a wall-clock adjustment
-   * mid-run would otherwise produce a negative duration, or a budget that expires early or never. `performance.now()` is
-   * the monotonic source, and the port is a millisecond reading from an arbitrary origin — exactly what it provides.
+   * Bound to the assembly's clock rather than to `performance` directly, which is what makes `options.clock` mean
+   * something: a test that supplies a clock controls what the engine measures. The engine never sees a `Date` — durations
+   * and budgets are derived from the monotonic reading alone.
    */
-  const checkClock: CheckClockPort = { now: () => performance.now() };
+  const checkClock: CheckClockPort = { now: () => clock.monotonicMs() };
 
   /**
    * The engine's logger, adapted once. Two events, both at `debug`.
@@ -712,7 +759,9 @@ export function createApplication(
    * 2. **Gather** — the only asynchronous part, and it happens once: every check then reads one set of values, so two
    *    checks cannot form different opinions about what is installed, what a file contains or whether a directory can be
    *    written.
-   * 3. **Run** — pure. The catalogue's order, the skip rules and the verdict mapping all live behind `runChecks`.
+   * 3. **Run** — pure. The catalogue's order, the skip rules, the bounds and the verdict mapping all live behind
+   *    `runChecks`, and so does the cancellation signal: the engine decides when a check has had enough time and when to
+   *    stop, and a caller that passed its own timeouts would be a second policy.
    * 4. **Aggregate** — one producer of the counts, so a summary cannot drift from the outcomes it describes.
    * 5. **Decide** — `blocksRun` adds this run's strictness to the ordinary "did anything fail" question.
    *
@@ -737,6 +786,9 @@ export function createApplication(
         categories: request.categories,
         clock: checkClock,
         logger: checkLogger,
+        // Forwarded as given. Absent means "never aborted", not "unknown": the engine must not have to distinguish the
+        // two, and a caller with no cancellation concept should not have to invent a controller to say so.
+        ...(request.signal === undefined ? {} : { signal: request.signal }),
       });
 
       const summary = summarise(report.outcomes);
@@ -769,6 +821,9 @@ export function createApplication(
     // `environment` is a member of that list rather than something folded into `configuration`, for the reason the ports
     // file gives: the profile a project selects is a committed fact, and whether its references are present is the host's
     // answer. One question with two sources is paired by the gatherer, not by the assembly.
+    //
+    // `clock` is deliberately *not* exposed. A command that could read the clock would eventually format its output
+    // around it — "finished in" lines, elapsed hints — and the report already carries every duration a reader needs.
     runtime,
     nodeRequirement,
     environment,
@@ -810,7 +865,7 @@ export function createApplication(
  * - **Access codes.** The configuration module reports the platform's errno names; core publishes reasons a reader can act
  *   on. `TOO_LARGE` and `UNKNOWN` both land on `io-error` — the first because "the file is bigger than the reader" is not
  *   a permission question, the second because we genuinely do not know, and inventing a cause would be worse.
- * - **Issue paths.** The schema library reports structured paths in the façade; core publishes the dotted form a command
+ * - **Issue paths.** The schema library reports structured paths in the facade; core publishes the dotted form a command
  *   prints. Joining here keeps the structure available below and the string available above.
  * - **The resolved configuration.** The valid branch carries it already anchored, so a consumer never re-resolves.
  */
@@ -888,7 +943,7 @@ function toAccessCode(code: ConfigAccessCode): ConfigurationAccessCode {
  * One validation diagnostic, in the facade's issue shape.
  *
  * The route back from a dotted path to a path array, because the two stages genuinely disagree about the shape: the schema
- * library reports structure, the façade wants structure, and core wants a string. Splitting on the dot is the inverse of
+ * library reports structure, the facade wants structure, and core wants a string. Splitting on the dot is the inverse of
  * the join in `toIssueFinding` — the two functions are a pair and should be read together.
  */
 function toIssue(diagnostic: ConfigurationDiagnostic): ConfigIssue {

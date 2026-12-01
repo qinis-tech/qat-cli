@@ -21,14 +21,15 @@ import {
   SecretSource,
   SUPPORTED_CONFIG_VERSION,
 } from "~/config/schema/index.js";
+import { CheckCategory } from "~/core/application/checks.js";
 import { ExitCode } from "~/core/errors/index.js";
 import { CHECKS } from "~/diagnostics/checks/rules.js";
 
 /**
  * The one command, from the outside.
  *
- * One file for one command's observable surface: what it reports, what it exits with, and what the machine-readable document
- * contains. A reader asking "what does `doctor` do" should not have to join three files.
+ * One file for one command's observable surface: what it reports, what it exits with, what the machine-readable document
+ * contains, and which options it accepts. A reader asking "what does `doctor` do" should not have to join three files.
  *
  * ## Two sections, from two layers
  *
@@ -169,15 +170,25 @@ function failedChecks(document: DoctorDocument): string[] {
 /**
  * The exit status the two layers imply.
  *
- * A project is refused when the assessment blocks it *or* when a check failed. Stating the contract as a function is what keeps this
- * file about the command rather than about the interpreter — see the note at the top.
+ * A project is refused when the assessment blocks it *or* when a check failed — and, under `--strict`, when a check warned.
+ * Stating the contract as a function is what keeps this file about the command rather than about the interpreter: every case
+ * compares the process against this, so none of them encodes a runtime verdict.
  */
-function impliedExitCode(document: DoctorDocument): ExitCode {
+function impliedExitCode(
+  document: DoctorDocument,
+  options: { readonly strict?: boolean } = {},
+): ExitCode {
   const blocked =
     (document.assessment?.gates?.execute?.blocking ?? []).length > 0;
   const runtimeFailed = failedChecks(document).length > 0;
+  const runtimeWarned = outcomesOf(document).some(
+    (outcome) => outcome.status === "warned",
+  );
 
-  return blocked || runtimeFailed ? ExitCode.InvalidInput : ExitCode.Success;
+  const refused =
+    blocked || runtimeFailed || (options.strict === true && runtimeWarned);
+
+  return refused ? ExitCode.InvalidInput : ExitCode.Success;
 }
 
 describe("doctor", () => {
@@ -299,9 +310,9 @@ describe("doctor", () => {
       /**
        * The same codes, as printed.
        *
-       * Matched against `failed`/`warned` specifically, which is what separates a check block from an assessment finding: the latter is headed
-       * `QAT-D002 error`, with a severity rather than a status. Those two words are the whole distinction, and they are also why this assertion
-       * cannot be satisfied by the other section's output.
+       * Matched against `failed`/`warned` specifically, which is what separates a check block from an assessment finding: the latter
+       * is headed `QAT-D002 error`, with a severity rather than a status. Those two words are the whole distinction, and they are
+       * also why this assertion cannot be satisfied by the other section's output.
        */
       const printed = human.stdout
         .split("\n")
@@ -323,9 +334,9 @@ describe("doctor", () => {
       /**
        * The runtime verdict, as printed.
        *
-       * Empty when the check passed — a satisfied condition prints nothing — and the sentence naming the detected version when it did not.
-       * Collected rather than branched on, so the assertions below always execute: an `expect` inside an `if` is an assertion that a whole
-       * class of run never performs, which is the failure mode this rule exists to prevent.
+       * Empty when the check passed — a satisfied condition prints nothing — and the sentence naming the detected version when it did
+       * not. Collected rather than branched on, so the assertions below always execute: an `expect` inside an `if` is an assertion
+       * that a whole class of run never performs, which is the failure mode this rule exists to prevent.
        */
       const mismatch =
         result.stdout
@@ -335,9 +346,10 @@ describe("doctor", () => {
       // The summary is present whatever the verdict, so this half is unconditional.
       expect(result.stdout).toContain(`${CHECKS.length} checks`);
 
-      // And this is the half with teeth: when the check reported a mismatch it must name the interpreter running it, and when it reported
-      // none the sentence is absent and the disjunction holds. A check comparing against a spawned `node`, a cached value or a default
-      // would name something else and fail here — on either kind of machine, which is the point of stating it as one expression.
+      // And this is the half with teeth: when the check reported a mismatch it must name the interpreter running it, and when it
+      // reported none the sentence is absent and the disjunction holds. A check comparing against a spawned `node`, a cached value or
+      // a default would name something else and fail here — on either kind of machine, which is the point of stating it as one
+      // expression.
       expect(
         mismatch === "" ||
           mismatch.includes(`Node ${process.versions.node} is running`),
@@ -740,6 +752,141 @@ describe("doctor", () => {
     });
   });
 
+  describe("the options it accepts", () => {
+    it("treats --format json exactly as --json", async () => {
+      const root = await temporaryProject();
+
+      const viaFormat = parseDocument(
+        (await qat(["doctor", root, "--format", "json"])).stdout,
+      );
+      const viaSwitch = parseDocument(
+        (await qat(["doctor", root, "--json"])).stdout,
+      );
+
+      // Two spellings of one request must not be two code paths with two answers.
+      expect(viaFormat.assessment?.diagnosis?.identity?.name).toBe(
+        viaSwitch.assessment?.diagnosis?.identity?.name,
+      );
+      expect(
+        outcomesOf(viaFormat).map((outcome) => outcome.check),
+      ).toStrictEqual(outcomesOf(viaSwitch).map((outcome) => outcome.check));
+    });
+
+    it("lets an explicit --format override the global --json switch", async () => {
+      const root = await temporaryProject();
+
+      const result = await qat([
+        "doctor",
+        root,
+        "--json",
+        "--format",
+        "pretty",
+      ]);
+
+      // The more specific request wins. The reverse would make `--format pretty --json` silently ignore the format, which is the kind
+      // of surprise that costs an afternoon of reading the wrong output.
+      expect(() => JSON.parse(result.stdout)).toThrow();
+      expect(result.stdout).toContain("checks");
+    });
+
+    it("refuses an unknown format as a usage error, on standard error and nowhere else", async () => {
+      const root = await temporaryProject();
+
+      const result = await qat(["doctor", root, "--format", "yaml"]);
+
+      expect(result.exitCode).toBe(ExitCode.InvalidInput);
+      // No result was produced, so the result stream is empty.
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain("yaml");
+      expect(result.stderr).toContain("json");
+    });
+
+    it("refuses a category the catalogue does not declare, and names one that it does", async () => {
+      const root = await temporaryProject();
+
+      const result = await qat(["doctor", root, "--category", "dependencies"]);
+
+      // `dependencies` is the plausible-looking name the command used to advertise. It must be refused, and the refusal must list
+      // real ones — otherwise `--help` and the parser have drifted apart again without anyone noticing.
+      expect(result.exitCode).toBe(ExitCode.InvalidInput);
+      expect(result.stderr).toContain("dependencies");
+      expect(result.stderr).toContain(CheckCategory.Runtime);
+      expect(result.stdout).toBe("");
+    });
+
+    it("validates options before it reads a directory", async () => {
+      const result = await qat([
+        "doctor",
+        join(tmpdir(), "qat-absent-a1b2"),
+        "--format",
+        "yaml",
+      ]);
+
+      // Ordering, stated as an observation: a bad flag is refused without the directory ever being resolved, so the message is about
+      // the flag rather than about a path the reader would then go and investigate instead.
+      expect(result.exitCode).toBe(ExitCode.InvalidInput);
+      expect(result.stderr).toContain("yaml");
+      expect(result.stderr).not.toContain("is not a directory");
+    });
+
+    it("runs only the category it was asked for, and reports the rest as skipped", async () => {
+      const root = await temporaryProject();
+
+      const outcomes = outcomesOf(
+        parseDocument(
+          (
+            await qat([
+              "doctor",
+              root,
+              "--json",
+              "--category",
+              CheckCategory.Runtime,
+            ])
+          ).stdout,
+        ),
+      );
+
+      const ran = outcomes.filter((outcome) => outcome.status !== "skipped");
+      const filtered = outcomes.filter(
+        (outcome) => outcome.status === "skipped",
+      );
+
+      // Asserted on the offending items rather than with `every`, so a failure shows which outcome disagreed rather than that
+      // some unnamed outcome did. Two collections rather than one branch: an `expect` inside an `if` is an assertion a whole class
+      // of run never performs.
+      expect(
+        ran.filter((outcome) => outcome.category !== CheckCategory.Runtime),
+      ).toStrictEqual([]);
+      expect(
+        filtered.filter((outcome) => outcome.check === undefined),
+      ).toStrictEqual([]);
+
+      // Both halves have to be non-empty, or the case passes by having nothing to examine: one line proves the category selected
+      // work, the other proves it deselected some — a filter that silently ran everything would pass the assertions above.
+      expect(ran.length).toBeGreaterThan(0);
+      expect(filtered.length).toBeGreaterThan(0);
+    });
+
+    it("turns a warning into a refusal under --strict, and only under --strict", async () => {
+      const root = await temporaryWarningProject();
+
+      const relaxed = await qat(["doctor", root]);
+      const strict = await qat(["doctor", root, "--strict"]);
+      const document = parseDocument(
+        (await qat(["doctor", root, "--json"])).stdout,
+      );
+
+      // The fixture's warning is the thing strict mode promotes, so its presence is part of the setup rather than the result.
+      expect(
+        outcomesOf(document).some((outcome) => outcome.status === "warned"),
+      ).toBe(true);
+
+      expect(relaxed.exitCode).toBe(impliedExitCode(document));
+      expect(strict.exitCode).toBe(impliedExitCode(document, { strict: true }));
+      expect(strict.exitCode).toBe(ExitCode.InvalidInput);
+    });
+  });
+
   describe("what it does not do", () => {
     it("does not modify the project it inspects", async () => {
       const root = await temporaryProject({
@@ -782,6 +929,53 @@ describe("doctor", () => {
       // The fixture's installed package declares no binary and none exists on disk, so anything that tried to invoke Cypress would fail
       // rather than quietly succeed. The absence of that message is the observable form of "it did not".
       expect(result.stdout).not.toContain("executable could not be invoked");
+    });
+
+    it("does not execute the project's tests", async () => {
+      const root = await temporaryProject({
+        extra: {
+          // A spec whose only effect would be felt if anything ever imported it.
+          "cypress/e2e/harmless.cy.ts": [
+            'import { writeFileSync } from "node:fs";',
+            'writeFileSync("qat-executed-a-test.txt", "the doctor ran a spec");',
+            'describe("nothing", () => { it("is never executed by the doctor", () => {}); });',
+            "",
+          ].join("\n"),
+        },
+      });
+
+      await qat(["doctor", root]);
+
+      // Asked of the filesystem directly: the marker is either there or it is not, and "it is not" is the whole promise. The case above
+      // infers this from the absence of an executable; this one observes it.
+      await expect(
+        stat(join(root, "qat-executed-a-test.txt")),
+      ).rejects.toThrow();
+    });
+
+    it("reports the same findings twice for an unchanged project", async () => {
+      const root = await temporaryProject();
+
+      const first = parseDocument(
+        (await qat(["doctor", root, "--json"])).stdout,
+      );
+      const second = parseDocument(
+        (await qat(["doctor", root, "--json"])).stdout,
+      );
+
+      // Compared as findings rather than as bytes: the document carries timings that legitimately differ between runs, and a byte
+      // comparison would either fail for that reason or be loosened until it proved nothing.
+      expect(
+        second.report?.outcomes?.map((outcome) => [
+          outcome.check,
+          outcome.status,
+        ]),
+      ).toStrictEqual(
+        first.report?.outcomes?.map((outcome) => [
+          outcome.check,
+          outcome.status,
+        ]),
+      );
     });
 
     it("writes an invalid directory to standard error, because that is an argument defect", async () => {

@@ -80,6 +80,9 @@ $ echo $?
 2
 ```
 
+The report is the failure message. Nothing is written to standard error for a project condition, which is what lets a
+pipeline tell "this command found something to say" from "this command broke" without parsing prose.
+
 `qat init` writes that configuration, and never touches a file it did not create:
 
 ```console
@@ -125,22 +128,23 @@ into a fix.
 **Pre-alpha.** The engineering foundation is in place and the first two user-facing commands work; the product is not
 finished, and the package is not published.
 
-| Area                                                                 | State                  |
-| -------------------------------------------------------------------- | ---------------------- |
-| Domain contracts, error model, exit-code mapping                     | Built                  |
-| Structured logging, safe filesystem utilities                        | Built                  |
-| Package metadata and Cypress project detection                       | Built                  |
-| Diagnostics, validation and per-operation readiness                  | Built                  |
-| Configuration schema, defaults and path resolution                   | Built                  |
-| Environment profiles, including secret references                    | Built                  |
-| Environment selection, approved overrides, secret resolution         | Built — no command yet |
-| CLI entry point, `qat doctor`, `qat init`, exit-status contract      | Built                  |
-| Safe configuration writing — create-only, backed up if ever replaced | Built                  |
-| Lint, format, type, test and decision-record gates                   | Built                  |
-| Continuous integration, git hooks, publication safeguards            | Built                  |
-| Architecture decision records                                        | 35 accepted            |
-| Cypress adapter and `qat run`                                        | Not started            |
-| Reports, history, diff and `qat diagnose`                            | Not started            |
+| Area                                                                 | State                                           |
+| -------------------------------------------------------------------- | ----------------------------------------------- |
+| Domain contracts, error model, exit-code mapping                     | Built                                           |
+| Structured logging, safe filesystem utilities                        | Built                                           |
+| Package metadata and Cypress project detection                       | Built                                           |
+| Diagnostics, validation and per-operation readiness                  | Built                                           |
+| Configuration schema, defaults and path resolution                   | Built                                           |
+| Environment profiles, including secret references                    | Built                                           |
+| Environment selection, approved overrides, secret resolution         | Built — no command yet                          |
+| CLI entry point, `qat doctor`, `qat init`, exit-status contract      | Built                                           |
+| `qat doctor` option surface: categories, strict mode, JSON document  | Built                                           |
+| Safe configuration writing — create-only, backed up if ever replaced | Built                                           |
+| Lint, format, type, test and decision-record gates                   | Built                                           |
+| Continuous integration, git hooks, publication safeguards            | Built                                           |
+| Architecture decision records                                        | Built — indexed and checked by `npm run verify` |
+| Cypress adapter and `qat run`                                        | Not started                                     |
+| Reports, history, diff and `qat diagnose`                            | Not started                                     |
 
 This table is updated as work lands. If it says "Built", there is code and a test behind it. One row says "no command
 yet", and means exactly that: the service is specified by its tests, and the command that will call it is the next piece
@@ -191,7 +195,17 @@ Full contract and rationale: [error model](docs/architecture/error-model.md).
 Framework-agnostic by design, Cypress-native first: the Cypress adapter is the reference implementation, and everything
 above it is meant to be unaware that Cypress exists.
 
-Both commands take a positional directory and a global `--cwd`, and both accept `--json`. `qat doctor --json` emits the
+Both commands take a positional directory and a global `--cwd`, and both accept `--json`. `qat doctor` additionally takes:
+
+| Option                        | Purpose                                                                                       |
+| ----------------------------- | --------------------------------------------------------------------------------------------- |
+| `-c, --category <name...>`    | Limit the run to one or more of the eight declared categories. Repeatable; commas accepted    |
+| `--strict`                    | Treat warnings as blocking. The recommended setting in CI                                     |
+| `-f, --format <pretty\|json>` | Output format. Overrides `--json` when the two disagree                                       |
+| `--no-color`                  | Disable colour. `NO_COLOR` is honoured as well, and colour is never used when output is piped |
+
+A category the catalogue does not declare is refused **by name**, with the valid set listed in the same message — so
+`--category dependencies` fails immediately instead of quietly selecting nothing. And `qat doctor --json` emits the
 assessment itself — the same contract the command read — so a consumer is never parsing a presentation of it.
 
 ---
@@ -220,6 +234,10 @@ One consequence worth knowing, because it shaped the first command: **detecting 
 run are separate questions.** A directory with no framework configuration is perfectly describable and not runnable, and
 a tool that can only answer the second has to refuse to answer the first — which is exactly when a reader most needs it.
 
+A second consequence: **the CLI may not import an implementation.** A `qat doctor` handler that could reach the
+diagnostics engine directly could run part of a diagnostic and print a report that never happened, so the dependency is
+forbidden by lint rather than by review, and the command's own documentation says what it may and may not do.
+
 Full matrix, prohibited edges, and what is enforced by lint versus by review:
 [module boundaries](docs/architecture/module-boundaries.md).
 
@@ -246,6 +264,8 @@ Every one of these is a real document with a real job, not a placeholder.
 | [Testing standards](docs/development/testing-standards.md)                | Layout, naming, coverage rules, and why no threshold is enforced yet       |
 | [CLI commands](docs/development/cli-commands.md)                          | The command contract, argument conventions, how help is generated          |
 | [CLI output](docs/development/cli-output.md)                              | Streams, the report shape, and what a `--json` consumer receives           |
+| [The `doctor` command, for users](docs/cli/doctor.md)                     | Options, output, exit codes and the findings you are most likely to meet   |
+| [The `doctor` command, for maintainers](docs/development/cli-doctor.md)   | Where each rule lives, what the command may never do, and how it is tested |
 | [Logging](docs/development/logging.md)                                    | Levels, correlation, redaction, and the output/log split                   |
 | [Continuous integration](docs/development/continuous-integration.md)      | Jobs, required checks, the Node policy                                     |
 | [Git hooks](docs/development/git-hooks.md)                                | What runs locally, and why it is a courtesy rather than a gate             |
@@ -328,6 +348,10 @@ typed boundary. `any` is a lint error for a reason.
 
 **Nothing fails silently.** A log write that breaks cannot take down a command; a test that asserts nothing fails lint;
 a rule that only exists in a document is labelled as such.
+
+**A command translates; it does not decide.** The CLI validates its own arguments, calls one application service, renders
+the result and returns one exit code. It holds no diagnostic logic, no presentation policy and no error handling — which
+is why what it does can be tested without a project and what the application does can be tested without a terminal.
 
 **Boring where it counts.** Exit codes, file writes and error classification are deliberately unclever, because those are
 the parts a pipeline depends on at 3am.

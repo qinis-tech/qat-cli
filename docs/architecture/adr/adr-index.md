@@ -18,6 +18,7 @@ Newest first.
 
 | # | Title | Status | Date |
 | --- | --- | --- | --- |
+| [ADR-0042](0042-treat-the-doctor-command-as-a-translator.md) | Treat the doctor command as a translator | Accepted | 2026-12-01 |
 | [ADR-0041](0041-run-checks-sequentially-under-a-shared-deadline-and-convert.md) | Convert every check failure into a result | Proposed | 2026-12-01 |
 | [ADR-0040](0040-model-diagnostic-outcome-as-three-orthogonal-axes-and-enforc.md) | Model diagnostic outcome as three orthogonal axes and enforce it at construction | Accepted | 2026-11-30 |
 | [ADR-0039](0039-prove-write-access-with-one-exclusive-self-deleting-probe-fi.md) | Prove write access with one exclusive, self-deleting probe file | Accepted | 2026-11-28 |

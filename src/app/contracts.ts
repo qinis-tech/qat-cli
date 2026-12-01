@@ -6,15 +6,17 @@
  *
  * Almost every member here is a seam for something a test cannot otherwise control. That is the rule: an option exists
  * because the thing it replaces is a property of the *machine* — an environment, a stream, a repository file, a runtime,
- * a PATH, a declared range, a filesystem — and a test that exercised the real one would be testing the CI image rather
- * than the code.
+ * a clock, a PATH, a declared range, a filesystem — and a test that exercised the real one would be testing the CI image
+ * rather than the code.
  *
  * `logLevel` is the exception and is here for a different reason: it is an input a command parsed, passed to the factory
  * so validation happens once at the boundary rather than in every caller. It is not a seam and nothing is substituted by
  * passing it.
  *
  * Nothing here is a feature flag. No option changes behaviour a user can rely on, and none of them may be set by a caller
- * outside a test without raising the question of what the build actually supports.
+ * outside a test without raising the question of what the build actually supports. Two options override *policy* rather
+ * than infrastructure — `nodeRequirement` and `limits` — and both carry the review flag that makes them the exception
+ * rather than the pattern.
  *
  * ## Why there is no seam for the doctor
  *
@@ -37,12 +39,27 @@
  * case a workflow seam would make easy — "the engine throws" — is already covered where it happens, by the orchestrator's
  * own tests, which supply a check that throws rather than a service that pretends to.
  *
+ * ## A doctor *call* still takes four things, and none of them is a seam
+ *
+ * Worth stating beside the section above, because the distinction is easy to miss and the next reviewer will ask about
+ * it. `run({ root, categories, strict, signal })` accepts four arguments, and none belongs in this file:
+ *
+ * - `root` is resolved by the caller through the shared resolver before anything is read. A door around that resolver
+ *   would let a test point straight at a directory and quietly bypass the precedence rule the resolver exists to state.
+ * - `categories` is the user's filter, validated against the closed set by the command. It selects work; it does not
+ *   replace any of it.
+ * - `strict` is a property of the *run*, decided by the caller. Putting it here would make it a property of the process,
+ *   and two calls in one process would then be unable to disagree about it.
+ * - `signal` is cancellation, forwarded untouched. It changes when the workflow stops, never what it does.
+ *
+ * All four are observable in the report. A value that shows up in the answer was an input, not a seam.
+ *
  * ## Why `writeProbe` is the last seam in the file, and why it looks different
  *
- * The other seams replace a source of *facts*: a runtime version, a PATH, a filesystem, an environment. A caller supplies
- * a fake and the check downstream reads whatever it says. `writeProbe` is a source of *effects* — the only member of the
- * application that writes without a command having asked it to — and the seam has to be honest about that in a way the
- * others do not.
+ * The other seams replace a source of *facts*: a runtime version, a clock, a PATH, a filesystem, an environment. A caller
+ * supplies a fake and the check downstream reads whatever it says. `writeProbe` is a source of *effects* — the only
+ * member of the application that writes without a command having asked it to — and the seam has to be honest about that
+ * in a way the others do not.
  *
  * Two consequences worth stating once, because both surprise a reviewer:
  *
@@ -61,6 +78,8 @@
 import type { DestinationStream } from "pino";
 
 import type {
+  Clock,
+  ExecutionLimits,
   ExecutionRepository,
   ExecutableLocator,
   FileInspector,
@@ -106,6 +125,24 @@ export interface ApplicationOptions {
    * the version, never the parsing or the comparison, which stay in one place no matter who supplies the string.
    */
   readonly runtime?: RuntimeProbe;
+
+  /**
+   * Replaces the monotonic clock. Defaults to the high-resolution timer the runtime provides.
+   *
+   * Time is a property of the machine, and it is the one every other seam quietly depends on: durations appear in the
+   * report, in every structured log line and in the per-check metadata, and a suite that asserts any of them against a
+   * real clock is asserting that the CI runner was not busy at that moment. Supplying a clock makes those numbers
+   * deterministic, which is what turns "the run took about a second" into an assertion with a value in it.
+   *
+   * A second use, and the one that pays for the seam: a shared budget can be exhausted by advancing the clock rather than
+   * by sleeping. The alternative is a test that waits ten seconds to prove the ten-second budget works — the kind of test
+   * that gets marked slow, then skipped, then deleted.
+   *
+   * Be honest about the limit: a fake clock makes the *arithmetic* deterministic; it does not make timers fire early. The
+   * hard bound on a hanging check still comes from the runtime's timer, so the case "the check never finishes" is driven
+   * by a check that never resolves, and the fake clock only decides what durations the report then shows.
+   */
+  readonly clock?: Clock;
 
   /**
    * Replaces PATH resolution, so a test does not depend on the machine it runs on.
@@ -155,6 +192,23 @@ export interface ApplicationOptions {
    * put it back. Same reasoning as `executables`: a real filesystem makes the suite a test of the machine.
    */
   readonly files?: FileInspector;
+
+  /**
+   * Replaces the execution bounds: per-check timeouts, per-category overrides and the shared run budget.
+   *
+   * The second policy seam, and held to the same standard as `nodeRequirement`. What it buys is the cheapest version of
+   * a genuinely awkward case: "a check that exceeds its bound is reported as unverified and the run continues" is
+   * testable in milliseconds with a five-millisecond bound and a check that never resolves, and untestable in any
+   * pleasant way with the shipped five-second default. A test that has to wait five seconds per timeout case is a test
+   * that gets marked slow, then skipped, then deleted — and the behaviour it guarded goes with it.
+   *
+   * The shipped values are the ones that matter, so they are not defended here but in a contract test that reads the
+   * policy module and asserts the documented numbers. An override that contradicted them could only be written by the
+   * same reviewer who could edit the policy directly, which is to say it cannot smuggle in a different support claim.
+   *
+   * Absent means the policy module's values. A caller outside a test that sets this is a review flag.
+   */
+  readonly limits?: ExecutionLimits;
 
   /**
    * Replaces the write probe, so a test does not depend on the CI filesystem's permissions.
