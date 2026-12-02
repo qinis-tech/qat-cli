@@ -5,6 +5,7 @@
  *
  *   contracts.ts    a bridge: re-exports core's vocabulary, plus the JSON value types that live nowhere else
  *   summarise.ts    counting, and the two decisions that follow from it
+ *   verdict.ts      the run's verdict word — derived from the outcomes, never assigned
  *   <check>.ts      one evidence shape per check family — node-runtime, package-manager, directory, environment,
  *                   qat-configuration, cypress-health, cypress-config
  *
@@ -12,6 +13,18 @@
  * validates it, and no serialiser that writes it — a check returns a `CheckVerdict`, the runner maps it to core's
  * `CheckOutcome`, and the report is core's `DoctorReport`. Everything this barrel used to publish for that model went with
  * it, which is why the list below is short enough to read in one glance.
+ *
+ * ## Why `blocksRun` and `deriveVerdict` are both here
+ *
+ * They answer different questions and neither may be re-derived by a caller:
+ *
+ *   `blocksRun(summary, { strict })`  does anything stop this run?      a boolean
+ *   `deriveVerdict({ outcomes })`      which of three words describes it?  the verdict
+ *
+ * The word is composed *from* the decision, not instead of it: the verdict answers "blocked" only because `blocksRun` did,
+ * and adds the one thing a boolean cannot express — the difference between a run with no findings and a run that never
+ * established anything. Two definitions of blocking is the defect this layer was rebuilt to remove; two *questions* is what
+ * a command and a renderer actually need.
  *
  * ## Why the per-check evidence shapes are not exported here
  *
@@ -68,7 +81,7 @@ export type { JsonPrimitive, JsonValue } from "./contracts.js";
 /* -------------------------------------------------------------------------- */
 
 /**
- * Counting, and the run's verdict.
+ * Counting, and the blocking decision that follows from it.
  *
  * `summarise` is the only producer of the counts, and `blocksRun` is the only definition of blocking outside core's
  * `isBlocked` — it adds strict mode to it and never re-derives it. Both are exported because a renderer needs the first and
@@ -83,3 +96,44 @@ export { blocksRun, emptySummary, summarise } from "./summarise.js";
  * putting it in the contract file would invite a second one.
  */
 export type { CheckSummary } from "./summarise.js";
+
+/* -------------------------------------------------------------------------- */
+/* Verdict                                                                    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The verdict word for a completed run: `ready`, `ready-with-warnings` or `blocked`.
+ *
+ * Exactly one module produces it. The command reads it to choose an exit status, and every renderer reads it to write the
+ * `result` line — neither recomputes it, because a verdict that is assigned rather than derived is how a report came to say
+ * `ready` while a blocking finding said otherwise and the process exited 2.
+ */
+export { deriveVerdict } from "./verdict.js";
+
+export type { Verdict } from "./verdict.js";
+
+/**
+ * The single definition of a "gap": an outcome that set out to establish something and did not.
+ *
+ * Exported because `summarise` derives `CheckSummary.incomplete` from it and a test asserts the two agree. Anywhere else that
+ * needs the number before summarising — an early exit, a progress line — calls this rather than counting skips again, so
+ * there is one rule for what counts and one place to change it.
+ */
+export { countIncomplete } from "./verdict.js";
+
+/**
+ * The guard for the invariant the whole command rests on: verdict word, finding list and exit status describe the same run.
+ *
+ * Asserted where the report is assembled. It throws rather than warns — a divergence is unrecoverable, and continuing would
+ * emit output nobody should trust.
+ */
+export { assertVerdictConsistent } from "./verdict.js";
+
+/**
+ * Raised when a recorded verdict contradicts its own outcomes.
+ *
+ * Carries the code `QAT-DIAG-VERDICT-DIVERGED` so the top-level handler reports it as an internal fault rather than as a
+ * project problem. This is a programmer error: the only way to see it is if a future change starts computing the verdict
+ * somewhere else.
+ */
+export { VerdictDivergedError } from "./verdict.js";

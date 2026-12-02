@@ -12,10 +12,21 @@
  * The assertions are about properties the catalogue must have, not about the wording of individual findings. A message belongs to
  * the guidance table and is asserted where it is written; here a test that pinned one would break on a copy edit and tell nobody
  * anything.
+ *
+ * Identifiers and categories come from `CheckId` and `CheckCategory` rather than from string literals. An identifier is
+ * permanent and is quoted in documentation and bug reports; a literal copy in a test compiles even when it names a check that no
+ * longer exists, and the failure then reads as "the catalogue produced no outcome" rather than as "this identifier is stale".
  */
 import { describe, expect, it } from "vitest";
 
-import { CheckStatus, type DoctorReport } from "~/core/application/checks.js";
+import {
+  CheckCategory,
+  CheckId,
+  CheckSeverity,
+  CheckStatus,
+  type CheckOutcome,
+  type DoctorReport,
+} from "~/core/application/checks.js";
 import type {
   CheckFacts,
   RuntimeFacts,
@@ -33,13 +44,13 @@ const NO_FACTS: CheckFacts = {};
 /**
  * A runtime group: what the host reports, and the range this build declares.
  *
- * The range is fully pinned — `<21.0.0`, not `<21` — because every comparator must name a complete version. A partial bound is not
- * expanded; it makes the whole range unreadable, and the check then reports unreadable policy instead of comparing anything. That
- * is correct behaviour and it is asserted on its own below, but it is not what the version cases are about.
+ * The range is fully pinned — `<21.0.0`, not `<21` — because every comparator must name a complete version. A partial bound is
+ * not expanded; it makes the whole range unreadable, and the check then reports unreadable policy instead of comparing
+ * anything. That is correct behaviour and it is asserted on its own below, but it is not what the version cases are about.
  *
  * `nodeVersion` is optional here because "the host reported nothing" is a case worth a test, and
- * `exactOptionalPropertyTypes` distinguishes an omitted property from one holding `undefined` — so the field is spread in or left
- * out rather than assigned.
+ * `exactOptionalPropertyTypes` distinguishes an omitted property from one holding `undefined` — so the field is spread in or
+ * left out rather than assigned.
  */
 function runtimeFacts(
   nodeVersion: string | undefined,
@@ -51,13 +62,20 @@ function runtimeFacts(
 }
 
 /** The outcome for one identifier, failing loudly when the catalogue reported none. */
-function outcomeFor(report: DoctorReport, id: string) {
+function outcomeFor(report: DoctorReport, id: string): CheckOutcome {
   const found = report.outcomes.find((outcome) => outcome.check === id);
 
   if (found === undefined)
     throw new Error(`The catalogue produced no outcome for "${id}".`);
 
   return found;
+}
+
+/** Every outcome with a given status, as identifiers. */
+function checksWith(report: DoctorReport, status: CheckStatus): string[] {
+  return report.outcomes
+    .filter((outcome) => outcome.status === status)
+    .map((outcome) => outcome.check);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -92,17 +110,16 @@ describe("the shipped catalogue", () => {
     const report = runChecks(NO_FACTS);
 
     expect(blocksRun(report, { strict: false })).toBe(false);
-    expect(
-      report.outcomes.every((outcome) => outcome.status !== CheckStatus.Failed),
-    ).toBe(true);
+    expect(checksWith(report, CheckStatus.Failed)).toStrictEqual([]);
   });
 
-  it("keeps every check non-failing on an empty fact set, rather than one of them throwing on absent evidence", () => {
-    // The catalogue's own guards (`present`, `requireFact`) throw when a check reads a group it did not declare. A throw here would
-    // surface as a skip carrying a QAT-defect sentence, so "no failure" also asserts "no guard fired".
-    for (const outcome of runChecks(NO_FACTS).outcomes) {
-      expect(outcome.status).not.toBe(CheckStatus.Failed);
-    }
+  it("does not throw on an empty fact set, however many groups the catalogue declares", () => {
+    // The catalogue's own guards (`present`, `requireFact`) throw when a check reads a group it did not declare — and the
+    // previous version of this case asserted "no failure", which cannot distinguish a guard that fired from one that did not:
+    // the runner turns a throw into a skip, and a skip is not a failure either way.
+    //
+    // A throw escaping `runChecks` is the observable form. This asserts exactly that, and nothing else.
+    expect(() => runChecks(NO_FACTS)).not.toThrow();
   });
 });
 
@@ -115,7 +132,7 @@ describe("a runtime group, end to end", () => {
     expect(
       outcomeFor(
         runChecks({ runtime: runtimeFacts("v20.11.1") }),
-        "runtime.node-version",
+        CheckId.NodeVersion,
       ).status,
     ).toBe(CheckStatus.Passed);
   });
@@ -123,29 +140,30 @@ describe("a runtime group, end to end", () => {
   it("fails the runtime check on a version below the declared range, and blocks the run", () => {
     const report = runChecks({ runtime: runtimeFacts("v18.19.0") });
 
-    expect(outcomeFor(report, "runtime.node-version").status).toBe(
+    expect(outcomeFor(report, CheckId.NodeVersion).status).toBe(
       CheckStatus.Failed,
     );
     expect(blocksRun(report, { strict: false })).toBe(true);
   });
 
   it("fails on a version above the declared range, because newer is not automatically compatible", () => {
-    // The upper bound is part of the range, not decoration: a major nobody tested is an unsupported runtime, and the catalogue's
-    // severity for it is decided once rather than at the point of failure.
+    // The upper bound is part of the range, not decoration: a major nobody tested is an unsupported runtime, and the
+    // catalogue's severity for it is decided once rather than at the point of failure.
     expect(
       outcomeFor(
         runChecks({ runtime: runtimeFacts("v22.1.0") }),
-        "runtime.node-version",
+        CheckId.NodeVersion,
       ).status,
     ).toBe(CheckStatus.Failed);
   });
 
   it("passes on the inclusive floor of the range", () => {
-    // `>=20.11.0` includes its own boundary; a check that read it as exclusive would report a supported runtime as unsupported.
+    // `>=20.11.0` includes its own boundary; a check that read it as exclusive would report a supported runtime as
+    // unsupported.
     expect(
       outcomeFor(
         runChecks({ runtime: runtimeFacts("v20.11.0") }),
-        "runtime.node-version",
+        CheckId.NodeVersion,
       ).status,
     ).toBe(CheckStatus.Passed);
   });
@@ -154,16 +172,16 @@ describe("a runtime group, end to end", () => {
     expect(
       outcomeFor(
         runChecks({ runtime: runtimeFacts("v20.10.9") }),
-        "runtime.node-version",
+        CheckId.NodeVersion,
       ).status,
     ).toBe(CheckStatus.Failed);
   });
 
   it("warns rather than passing when the host reported no version at all", () => {
-    // Absence is modelled *inside* the group — the range is pinned here so this test is about the missing version and not about
-    // the range being readable.
+    // Absence is modelled *inside* the group — the range is pinned here so this test is about the missing version and not
+    // about the range being readable.
     const report = runChecks({ runtime: runtimeFacts(undefined) });
-    const outcome = outcomeFor(report, "runtime.node-version");
+    const outcome = outcomeFor(report, CheckId.NodeVersion);
 
     expect(outcome.status).toBe(CheckStatus.Warned);
     // Never a pass: silence must not read as consent…
@@ -177,20 +195,19 @@ describe("a runtime group, end to end", () => {
     expect(
       outcomeFor(
         runChecks({ runtime: runtimeFacts("v20.11.1", "twenty") }),
-        "runtime.node-version",
+        CheckId.NodeVersion,
       ).status,
     ).toBe(CheckStatus.Warned);
   });
 
   it("warns on a partial bound, because the parser refuses to guess a patch level", () => {
-    // `<21` could mean `<21.0.0` or `<21.999.999`, and the check will not invent either: it reports unreadable policy, which warns
-    // and never passes. Worth its own case because a fixture written with a partial bound looks supported and is not — it produced
-    // six identical failures in this file before the default was pinned.
+    // `<21` could mean `<21.0.0` or `<21.999.999`, and the check will not invent either: it reports unreadable policy, which
+    // warns and never passes. Worth its own case because a fixture written with a partial bound looks supported and is not.
     const report = runChecks({
       runtime: runtimeFacts("v18.19.0", ">=20.11.0 <21"),
     });
 
-    expect(outcomeFor(report, "runtime.node-version").status).toBe(
+    expect(outcomeFor(report, CheckId.NodeVersion).status).toBe(
       CheckStatus.Warned,
     );
     expect(blocksRun(report, { strict: false })).toBe(false);
@@ -202,9 +219,17 @@ describe("a runtime group, end to end", () => {
 /* -------------------------------------------------------------------------- */
 
 describe("preconditions across the real catalogue", () => {
+  it("declares at least one dependency, or the cascade cases below prove nothing", () => {
+    // A guard on the guard. If the catalogue ever loses its only precondition, the two cases beneath this one become loops
+    // over an empty list — green, and testing nothing at all. That is the failure mode this suite has already produced once.
+    expect(
+      CHECKS.filter((check) => check.precondition !== undefined),
+    ).not.toStrictEqual([]);
+  });
+
   it("skips a dependent when its gate could not conclude", () => {
-    // Whatever the catalogue's own dependency graph is, the property must hold: an outcome whose precondition did not pass is a
-    // skip naming that precondition, never a second failure.
+    // Whatever the catalogue's own dependency graph is, the property must hold: an outcome whose precondition did not pass is
+    // a skip naming that precondition, never a second failure.
     const report = runChecks(NO_FACTS);
 
     for (const check of CHECKS) {
@@ -223,21 +248,28 @@ describe("preconditions across the real catalogue", () => {
     }
   });
 
-  it("never reports a failure whose cause is a gate that did not pass", () => {
-    // The collapse the whole diagnostics chain exists to prevent: one broken condition reported five times because four checks
-    // depended on it. Each consequence is a skip, so the failure count stays at the number of actual problems.
+  it("reports one failure, not one per dependent", () => {
+    // The collapse the whole diagnostics chain exists to prevent: one broken condition reported five times because four
+    // checks depended on it.
     const report = runChecks({ runtime: runtimeFacts("v18.19.0") });
 
-    for (const failure of report.outcomes.filter(
-      (outcome) => outcome.status === CheckStatus.Failed,
-    )) {
-      const precondition = CHECKS.find(
-        (check) => check.id === failure.check,
-      )?.precondition;
-      if (precondition === undefined) continue;
+    // Named rather than counted — a count of one would still pass if the wrong check failed.
+    expect(checksWith(report, CheckStatus.Failed)).toStrictEqual([
+      CheckId.NodeVersion,
+    ]);
 
-      expect(outcomeFor(report, precondition).status).toBe(CheckStatus.Passed);
-    }
+    // And whatever the catalogue declares as depending on the runtime is a skip, not a second failure. Written as a filter
+    // over the dependents rather than as a loop with a `continue`: the loop form asserted nothing when the failing check had
+    // no precondition, which is exactly the scenario here.
+    const dependents = CHECKS.filter(
+      (check) => check.precondition === CheckId.NodeVersion,
+    );
+
+    expect(
+      dependents
+        .map((check) => outcomeFor(report, check.id))
+        .filter((outcome) => outcome.status === CheckStatus.Failed),
+    ).toStrictEqual([]);
   });
 });
 
@@ -249,14 +281,14 @@ describe("category filtering", () => {
   it("runs only the selected categories and reports the rest as skipped", () => {
     const report = runChecks(
       { runtime: runtimeFacts("v18.19.0") },
-      { categories: ["runtime"] },
+      { categories: [CheckCategory.Runtime] },
     );
 
     // Still one outcome per check: filtering changes what runs, not what the report accounts for.
     expect(report.outcomes).toHaveLength(CHECKS.length);
 
     for (const check of CHECKS.filter(
-      (candidate) => candidate.category !== "runtime",
+      (candidate) => candidate.category !== CheckCategory.Runtime,
     )) {
       expect(outcomeFor(report, check.id).status).toBe(CheckStatus.Skipped);
     }
@@ -265,15 +297,13 @@ describe("category filtering", () => {
   it("does not block on anything outside the selected category", () => {
     const report = runChecks(
       { runtime: runtimeFacts("v20.11.1") },
-      { categories: ["runtime"] },
+      { categories: [CheckCategory.Runtime] },
     );
 
-    // Asserted on failures rather than on `strict`. Strict mode promotes *any* warning in scope, and the runtime category contains
-    // more than one check — one of which may be advisory about something this run cannot establish. Tying this to `strict: true`
-    // would make it a statement about those checks instead of about filtering.
-    expect(
-      report.outcomes.some((outcome) => outcome.status === CheckStatus.Failed),
-    ).toBe(false);
+    // Asserted on failures rather than on `strict`. Strict mode promotes *any* warning in scope, and the runtime category
+    // contains more than one check — one of which may be advisory about something this run cannot establish. Tying this to
+    // `strict: true` would make it a statement about those checks instead of about filtering.
+    expect(checksWith(report, CheckStatus.Failed)).toStrictEqual([]);
     expect(blocksRun(report, { strict: false })).toBe(false);
   });
 
@@ -285,7 +315,7 @@ describe("category filtering", () => {
     );
 
     expect(report.outcomes).toHaveLength(CHECKS.length);
-    expect(outcomeFor(report, "runtime.node-version").status).toBe(
+    expect(outcomeFor(report, CheckId.NodeVersion).status).toBe(
       CheckStatus.Failed,
     );
   });
@@ -310,10 +340,13 @@ describe("the report", () => {
   });
 
   it("carries the check's declared severity on every outcome, including the ones that never ran", () => {
-    // A skipped check still belongs to a severity class: that is what lets a report group "everything about dependencies" without
-    // the run having concluded anything about any of them.
+    // A skipped check still belongs to a severity class: that is what lets a report group "everything about dependencies"
+    // without the run having concluded anything about any of them. Compared against the closed set rather than a restated
+    // list, so a renamed severity fails here rather than in a renderer.
+    const severities = Object.values(CheckSeverity);
+
     for (const outcome of runChecks(NO_FACTS).outcomes) {
-      expect(["error", "warning", "information"]).toContain(outcome.severity);
+      expect(severities).toContain(outcome.severity);
     }
   });
 });

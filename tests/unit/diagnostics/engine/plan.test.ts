@@ -2,7 +2,7 @@
  * Planning is the one pure step before anything runs, so these tests are mostly about *decisions*: what will run, what will
  * not and why, in what order, and when the catalogue itself is contradictory.
  *
- * Three properties are load-bearing and appear repeatedly below:
+ * Four properties are load-bearing and appear repeatedly below:
  *
  * - **Order is declaration order**, not a computed sort. The catalogue is curated — dependencies before configuration, causes
  *   before consequences — and a planner that re-sorted would silently discard that intent.
@@ -10,9 +10,11 @@
  *   plan with their reason, because a report that omits what it did not do cannot be audited.
  * - **A contradictory catalogue is returned as data.** It is the one situation where the doctor must diagnose itself, and it
  *   must do so before executing half a run.
+ * - **Required evidence is what the run will *read*, not what the catalogue declares.** Only entries marked `run` contribute,
+ *   which is what lets a filtered invocation start on an assembly that has no collector for the categories it excluded.
  *
- * Identifiers are the catalogue's own dotted slugs, matching `CheckId`; evidence is supplied as literals, which is the whole
- * reason `planExecution` takes facts rather than ports.
+ * Identifiers are the catalogue's own dotted slugs, matching `CheckId` — a union, not a string, so a fixture cannot invent one.
+ * Evidence is supplied as literals, which is the whole reason `planExecution` takes facts rather than ports.
  *
  * Every entry is read through `entryAt`. `noUncheckedIndexedAccess` makes `plan.checks[0]` a `PlannedCheck | undefined`, and
  * the tempting `?.` would turn a missing entry into a silently passing assertion — which is precisely what a test must not
@@ -83,6 +85,14 @@ function facts(...groups: readonly FactGroup[]): CheckFacts {
   }, {});
 }
 
+/**
+ * The two fabricable groups, gathered.
+ *
+ * Module scope rather than inside one `describe`: two of them use it — the required-evidence cases and the immutability ones —
+ * and a constant declared in one block is not visible in the next, which is a compile error rather than a subtle failure.
+ */
+const RUNNABLE: CheckFacts = facts("runtime", "cypress");
+
 /** The plan, failing loudly when the catalogue was rejected instead. */
 function planned(input: {
   readonly checks: readonly CheckDefinition[];
@@ -151,8 +161,8 @@ describe("planExecution", () => {
       const plan = planned({
         checks: [
           check({ id: "runtime.node-version" }),
-          check({ id: "cypress.installed" }),
-          check({ id: "project.recognised" }),
+          check({ id: "cypress.installed", category: "cypress-installation" }),
+          check({ id: "project.recognised", category: "project-structure" }),
         ],
       });
 
@@ -177,7 +187,12 @@ describe("planExecution", () => {
     });
 
     it("plans nothing for an empty catalogue", () => {
-      expect(planned({ checks: [] })).toStrictEqual({ checks: [] });
+      // Both members, written out. An empty plan still owes a caller a requirement list — `[]` is a statement ("this run
+      // reads no evidence"), and omitting the field would make an empty catalogue and an unbuilt plan the same shape.
+      expect(planned({ checks: [] })).toStrictEqual({
+        checks: [],
+        requiredEvidence: [],
+      });
     });
   });
 
@@ -333,6 +348,114 @@ describe("planExecution", () => {
   });
 
   /* ------------------------------------------------------------------------ */
+  /* Required evidence                                                        */
+  /* ------------------------------------------------------------------------ */
+
+  describe("required evidence", () => {
+    it("is empty when nothing will run", () => {
+      // The filtered case, stated alone first: an empty list is the truthful answer for a run that reads nothing, and it is
+      // what lets a filtered invocation start on an assembly with no collector for the excluded categories.
+      expect(
+        planned({ checks: [], facts: RUNNABLE }).requiredEvidence,
+      ).toStrictEqual([]);
+    });
+
+    it("lists the groups a running check reads", () => {
+      const plan = planned({
+        checks: [
+          check({ id: "cypress.installed", requires: ["runtime", "cypress"] }),
+        ],
+        facts: RUNNABLE,
+      });
+
+      expect([...plan.requiredEvidence].sort()).toStrictEqual([
+        "cypress",
+        "runtime",
+      ]);
+    });
+
+    it("omits the groups of a filtered check", () => {
+      const plan = planned({
+        checks: [
+          check({
+            id: "cypress.installed",
+            category: "cypress-installation",
+            requires: ["cypress"],
+          }),
+        ],
+        categories: ["runtime"],
+        facts: RUNNABLE,
+      });
+
+      // The check will not execute, so its evidence need not exist — and demanding a collector for it would refuse a run
+      // that is perfectly capable of answering every question it was asked.
+      expect(plan.requiredEvidence).toStrictEqual([]);
+    });
+
+    it("omits the groups of a check already skipped for missing evidence", () => {
+      const plan = planned({
+        checks: [
+          check({ id: "cypress.installed", requires: ["runtime", "cypress"] }),
+        ],
+        facts: facts("runtime"),
+      });
+
+      // The subtle half. This check requires `cypress`, and `cypress` is exactly what is absent. Listing it would turn the
+      // one honest skip in the plan into a startup failure about a collector that is working correctly.
+      expect(plan.requiredEvidence).toStrictEqual([]);
+    });
+
+    it("names a group once, however many checks read it", () => {
+      const plan = planned({
+        checks: [
+          check({ id: "cypress.installed", requires: ["cypress"] }),
+          check({
+            id: "cypress.version-supported",
+            category: "cypress-installation",
+            requires: ["cypress"],
+          }),
+        ],
+        facts: RUNNABLE,
+      });
+
+      // One collector serves both. Two entries would suggest two fixes.
+      expect(plan.requiredEvidence).toStrictEqual(["cypress"]);
+    });
+
+    it("orders the groups canonically, not by the order the checks declare them", () => {
+      // Same check, same evidence present, two declaration orders. The requirement list must not depend on how the author
+      // wrote the `requires` array, or two plans for identical work would differ and a snapshot of either would be
+      // meaningless.
+      //
+      // The identifier is a real `CheckId`: `id` is a closed union, so a fixture cannot invent one, and an invented one
+      // fails to compile rather than naming a check the catalogue has never heard of.
+      const oneWay = planned({
+        checks: [
+          check({ id: "cypress.installed", requires: ["runtime", "cypress"] }),
+        ],
+        facts: RUNNABLE,
+      });
+      const theOther = planned({
+        checks: [
+          check({ id: "cypress.installed", requires: ["cypress", "runtime"] }),
+        ],
+        facts: RUNNABLE,
+      });
+
+      expect(theOther.requiredEvidence).toStrictEqual(oneWay.requiredEvidence);
+    });
+
+    it("is empty when the only checks that run read nothing", () => {
+      const plan = planned({
+        checks: [check({ id: "project.recognised" })],
+        facts: RUNNABLE,
+      });
+
+      expect(plan.requiredEvidence).toStrictEqual([]);
+    });
+  });
+
+  /* ------------------------------------------------------------------------ */
   /* Contradictory catalogue                                                  */
   /* ------------------------------------------------------------------------ */
 
@@ -426,8 +549,8 @@ describe("planExecution", () => {
     });
 
     it("returns the defect as data rather than throwing", () => {
-      // The distinction that matters: an invalid plan is reportable, so the doctor can say "QAT's catalogue is broken" instead
-      // of a user meeting a stack trace. `planExecution` never throws for a well-formed argument.
+      // The distinction that matters: an invalid plan is reportable, so the doctor can say "QAT's catalogue is broken"
+      // instead of a user meeting a stack trace. `planExecution` never throws for a well-formed argument.
       expect(() =>
         planExecution({
           checks: [
@@ -444,7 +567,7 @@ describe("planExecution", () => {
   });
 
   /* ------------------------------------------------------------------------ */
-  /* Immutability and determinism                                            */
+  /* Immutability and determinism                                             */
   /* ------------------------------------------------------------------------ */
 
   describe("immutability", () => {
@@ -453,6 +576,31 @@ describe("planExecution", () => {
 
       expect(Object.isFrozen(plan)).toBe(true);
       expect(Object.isFrozen(plan.checks)).toBe(true);
+    });
+
+    it("freezes each entry, and the reason on the ones that carry one", () => {
+      const plan = planned({
+        checks: [
+          check({ id: "runtime.node-version" }),
+          check({ id: "cypress.installed", category: "cypress-installation" }),
+        ],
+        categories: ["runtime"],
+      });
+      const skipped = entryAt(plan, 1);
+
+      // Freezing only the array leaves the obvious mutation available: `plan.checks[1].action = "run"` on a check the user
+      // filtered out — and the plan's validation would then describe a run that never happened.
+      expect(Object.isFrozen(skipped)).toBe(true);
+      expect(Object.isFrozen(skipped.skip)).toBe(true);
+    });
+
+    it("freezes the required-evidence list", () => {
+      const plan = planned({
+        checks: [check({ id: "cypress.installed", requires: ["cypress"] })],
+        facts: RUNNABLE,
+      });
+
+      expect(Object.isFrozen(plan.requiredEvidence)).toBe(true);
     });
 
     it("leaves the caller's array alone", () => {

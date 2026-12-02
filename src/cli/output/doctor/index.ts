@@ -48,7 +48,6 @@ export {
   renderNothingVerifiedNote,
   renderSummary,
   renderTotals,
-  renderOutcome as renderVerdict,
 } from "./summary.js";
 
 export type { SummaryInput } from "./summary.js";

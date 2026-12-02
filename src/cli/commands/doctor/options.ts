@@ -8,19 +8,43 @@
  *
  * Three rules this module follows deliberately:
  *
- *   1. Pure. No filesystem, no process, no console. That is what makes every option rule testable in microseconds and
- *      keeps the handler free of validation branches.
+ *   1. Pure. No filesystem, no process, no console. That is what makes every option rule testable in microseconds and keeps
+ *      the handler free of validation branches.
  *
- *   2. No I/O questions. Whether a directory exists is the project resolver's job, because existence is a filesystem
- *      fact and this module only judges *shape*. Mixing the two would make "is this input legal?" untestable without a
- *      disk.
+ *   2. No I/O questions. Whether a directory exists is the project resolver's job, because existence is a filesystem fact and
+ *      this module only judges *shape*. Mixing the two would make "is this input legal?" untestable without a disk.
  *
- *   3. Closed vocabulary, taken from the contract. An unknown value is an error, never a silently ignored one — running
- *      a different diagnostic set from the one requested is how someone concludes QAT found nothing wrong.
+ *   3. Closed vocabulary, taken from the contract. An unknown value is an error, never a silently ignored one — running a
+ *      different diagnostic set from the one requested is how someone concludes QAT found nothing wrong.
+ *
+ * ## Where the format decision lives
+ *
+ * Here, and the reason it is here is that this function is the only one that receives **both** inputs at once: `--format`
+ * belongs to this command and `--json` belongs to the program, and neither layer above sees the pair together.
+ *
+ * An earlier revision left an absent `--format` absent, on the argument that the handler could resolve it against the
+ * program switch. It could not, in practice: the handler had to reconstruct the combination from a validated value and a
+ * global flag, and the flag was silently lost — `qat doctor --json` printed human output while `--help` went on
+ * advertising the switch, and `--format json` did the same because the fallthrough never reached the renderer as JSON.
+ *
+ * Reading the field and then not consulting it is a defect with no symptom until something else depends on it, which is
+ * exactly what happened: `RawDoctorOptions.json` was declared, documented as consulted, and read by nothing.
+ *
+ * So precedence is resolved once, here, in the three cases it actually has:
+ *
+ *   explicit `--format`   wins over everything, because it is the more specific request
+ *   program `--json`      applies only when no format was named
+ *   neither               `DEFAULT_DOCTOR_FORMAT`, which is also what `--help` prints
+ *
+ * The *effective* default is therefore applied here rather than at render time. That is a reversal of the previous
+ * revision and it costs the distinction between "nothing asked for" and "pretty" — which is information only the
+ * renderer used, and which the renderer was not receiving anyway.
  *
  * Usage errors are aggregated into a single `DoctorOptionError`. The CLI bootstrap maps that error to the usage exit
  * category (exit codes are derived from error category, never written inline), so nothing here needs to know a number.
  */
+import { ErrorCode, InvalidArgumentError } from "../../../core/errors/index.js";
+
 import {
   DEFAULT_DOCTOR_CATEGORIES,
   DEFAULT_DOCTOR_FORMAT,
@@ -41,7 +65,8 @@ import {
  * The shape of parsed `argv` before validation.
  *
  * Every field is optional and loosely typed on purpose: this is the boundary with a parser that knows only about strings
- * and arrays. Everything after this point works with `DoctorOptions`, where the same fields are all resolved.
+ * and arrays. Everything after this point works with `DoctorOptions`, where every field is resolved — including `format`,
+ * because this is the layer that can see it together with the program-wide switch.
  */
 export interface RawDoctorOptions {
   /** Variadic and repeatable, so the parser may hand over a string or an array. */
@@ -51,6 +76,13 @@ export interface RawDoctorOptions {
   /** Boolean for a flag, but strings arrive from programmatic callers and tests. */
   readonly strict?: boolean | string;
   readonly directory?: string;
+  /**
+   * The program-wide `--json` switch.
+   *
+   * Read by `readFormat` when no explicit format was given. It is forwarded by the handler rather than consulted there,
+   * because a handler that resolved it would be re-deciding a precedence this module exists to own.
+   */
+  readonly json?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -60,8 +92,8 @@ export interface RawDoctorOptions {
 /**
  * One rejected option value.
  *
- * Carries the option name and the offending value separately from the sentence so the renderer can align a list of
- * problems without re-parsing our prose. `hint` is present whenever there is a set of valid answers to name.
+ * Carries the option name and the offending value separately from the sentence so a renderer can align a list of problems
+ * without re-parsing our prose. `hint` is present whenever there is a set of valid answers to name.
  */
 export interface DoctorOptionIssue {
   readonly option: string;
@@ -74,22 +106,51 @@ export interface DoctorOptionIssue {
  * Raised when one or more options are unusable.
  *
  * All issues travel together: a user who mistyped two flags should not have to run the command twice to discover the
- * second one. The `code` is the marker the CLI bootstrap uses to select the usage exit category — the message is for
- * humans, the code is for the process.
+ * second one.
+ *
+ * ## Why this extends `InvalidArgumentError` rather than `Error`
+ *
+ * Exit codes are derived from the error's category, not from its class and not from a per-code table. A bare `Error`
+ * carrying `code = "QAT-CLI-USAGE"` was a code the mapping had never seen, so the bootstrap did the only safe thing it
+ * can with an unknown failure and reported an internal defect: `qat doctor ""` exited `4` while `qat --nope` exited `2`,
+ * for the same class of mistake. Two statuses for one kind of failure is the thing a caller cannot branch on.
+ *
+ * Inheriting the established error category means the usage exit status arrives without this module naming a number, and
+ * the rendered message carries the same `QAT` code every other usage error does — so a script matching on `QAT1001`
+ * keeps working whether the flag belongs to the program or to this command.
+ *
+ * `issues` stays, because the aggregate is the reason this class exists and a caller rendering its own list still needs
+ * them. `code` is inherited; nothing here assigns one.
  */
-export class DoctorOptionError extends Error {
-  readonly code = "QAT-CLI-USAGE";
+export class DoctorOptionError extends InvalidArgumentError {
   readonly issues: readonly DoctorOptionIssue[];
 
   constructor(issues: readonly DoctorOptionIssue[]) {
-    super(issues.map((issue) => issue.message).join("; "));
+    super(
+      ErrorCode.invalidArgument,
+      issues.map((issue) => issue.message).join("; "),
+      {
+        // The option names, not the offending values: a context field ends up in a log, and a rejected value can be the
+        // user's whole argument line. The message above already carries what is safe to show.
+        context: { options: issues.map((issue) => issue.option).join(", ") },
+        // The first actionable hint. Aggregating several into one sentence would produce a run-on that names neither
+        // fix; a reader with two bad flags runs the command again anyway, and the message lists both problems.
+        remediation:
+          issues.find((issue) => issue.hint !== undefined)?.hint ??
+          "Correct the option values and try again.",
+      },
+    );
+
     this.name = "DoctorOptionError";
     this.issues = issues;
+
+    // Frozen after every property is assigned: the base class has already built `message` and `stack`, and a consumer
+    // that mutated `issues` would change a diagnostic another consumer is about to render.
     Object.freeze(this);
   }
 }
 
-/** Validation outcome, so tests can assert without `try`/`catch`. */
+/** Validation outcome, so tests can assert without try/catch. */
 export type DoctorOptionsResult =
   | { readonly ok: true; readonly options: DoctorOptions }
   | { readonly ok: false; readonly issues: readonly DoctorOptionIssue[] };
@@ -152,8 +213,8 @@ function readCategories(
   if (raw === undefined) return { ok: true, value: DEFAULT_DOCTOR_CATEGORIES };
 
   const tokens = asTokenList(raw)
-    // Comma-separated lists are a common habit; accepting them costs one split and prevents a whole class of "why
-    // didn't that work?" moments.
+    // Comma-separated lists are a common habit; accepting them costs one split and prevents a whole class of "why didn't
+    // that work?" moments.
     .flatMap((entry) => entry.split(","))
     .map((entry) => entry.trim())
     .filter((entry) => entry !== "");
@@ -164,8 +225,8 @@ function readCategories(
   // Named `unrecognised` rather than `unknown`: `unknown` is a type keyword, and a local of that name reads like a
   // type-level construct at a glance.
   //
-  // Deduplicated before it is reported. The same wrong value typed twice is one problem, and a message that repeats it
-  // — "unknown categories: output-permissions, output-permissions" — reads like a rendering fault rather than a typo.
+  // Deduplicated before it is reported. The same wrong value typed twice is one problem, and a message that repeats it —
+  // "unknown categories: output-permissions, output-permissions" — reads like a rendering fault rather than a typo.
   const unrecognised = [
     ...new Set(tokens.filter((token) => !isDoctorCategory(token))),
   ];
@@ -195,16 +256,35 @@ function readCategories(
 
   // Canonical order, taken from the contract's own array rather than from a separate sort helper. Two reasons: the
   // contract's order *is* the definition of canonical, and a helper that re-derived it would be a second place ordering
-  // is decided — which is the class of duplication this file keeps removing. Filtering also makes a repeated flag and a
-  // reordered flag set produce byte-identical reports.
+  // is decided. Filtering also makes a repeated flag and a reordered flag set produce byte-identical reports.
   return {
     ok: true,
     value: DOCTOR_CATEGORIES.filter((category) => selected.has(category)),
   };
 }
 
-function readFormat(raw: RawDoctorOptions["format"]): Read<DoctorFormat> {
-  if (raw === undefined) return { ok: true, value: DEFAULT_DOCTOR_FORMAT };
+/**
+ * Resolves the output format, applying the precedence in the one function that can see both inputs.
+ *
+ * The three cases, and why each is where it is:
+ *
+ *   supplied and valid    used as given — the more specific request wins over the program-wide switch
+ *   absent, `--json` set  `"json"`, because the program switch is the only other thing that asked for a format
+ *   absent, nothing set   `DEFAULT_DOCTOR_FORMAT`, which is what `--help` prints
+ *
+ * Everything *supplied* is judged strictly: blank is a mistake rather than a request for the default, an unrecognised
+ * value is refused rather than coerced, and the comparison is case-sensitive so the help text and the accepted values
+ * cannot drift.
+ */
+function readFormat(
+  raw: RawDoctorOptions["format"],
+  jsonSwitch: boolean,
+): Read<DoctorFormat> {
+  if (raw === undefined) {
+    // The only place the two inputs meet. See the module docblock: leaving this undecided is what made `--json` a flag
+    // the help text advertised and the command ignored.
+    return { ok: true, value: jsonSwitch ? "json" : DEFAULT_DOCTOR_FORMAT };
+  }
 
   const value = raw.trim();
 
@@ -356,7 +436,7 @@ export function validateDoctorOptions(
   raw: RawDoctorOptions,
 ): DoctorOptionsResult {
   const categories = readCategories(raw.category);
-  const format = readFormat(raw.format);
+  const format = readFormat(raw.format, raw.json === true);
   const environment = readEnvironment(raw.env);
   const strict = readStrict(raw.strict);
   const directory = readDirectory(raw.directory);
@@ -373,8 +453,9 @@ export function validateDoctorOptions(
 
   if (issues.length > 0) return { ok: false, issues };
 
-  // Re-narrow after the guard above; TypeScript cannot see that a filtered union implies `ok: true` for the survivors,
-  // and this is the idiomatic way to say so without a cast.
+  // Re-narrow after the guard above: TypeScript cannot see that a filtered union implies `ok: true` for the survivors,
+  // and this is the idiomatic way to say so without a cast. Unreachable at run time — every branch returns the same
+  // value when there are no issues — so it is a statement to the compiler rather than a decision.
   if (
     !categories.ok ||
     !format.ok ||
@@ -387,10 +468,13 @@ export function validateDoctorOptions(
 
   const options: DoctorOptions = Object.freeze({
     categories: categories.value,
+    // Total now, because the precedence was resolved above. This is the field whose two-layer resolution silently
+    // failed: an absent property here reached the renderer as "no opinion" and the program switch — the only thing that
+    // had an opinion — never arrived.
     format: format.value,
     strict: strict.value,
-    // Optional properties are added conditionally so the object never carries an explicit `undefined`: absent means
-    // absent, which the handler can rely on under `exactOptionalPropertyTypes`.
+    // The two selections are added conditionally so the object never carries an explicit `undefined`. Absent means
+    // absent, which the handler relies on under `exactOptionalPropertyTypes`.
     ...(environment.value === undefined
       ? {}
       : { environment: environment.value }),

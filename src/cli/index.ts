@@ -9,7 +9,10 @@
  * ## Exit codes
  *
  * Set by assignment, never by `process.exit()`. Calling exit truncates piped stdout, which loses the
- * message the user needs, and it is banned outside `src/core/process` for that reason.
+ * message the user needs, and it is banned outside `src/core/process`. The code itself comes from
+ * `exitCodeForError`, which derives it from the error's category — nothing here selects a number, so a
+ * command that throws a different class of error cannot invent a different status for the same kind of
+ * failure.
  *
  * ## Why Commander's errors are handled separately
  *
@@ -22,6 +25,11 @@
  * This file writes nothing directly. Both failure paths go through the output module, so the format a
  * user sees for a damaged installation is the same format they see for a failed command — there is no
  * second, hand-written renderer here to keep in step.
+ *
+ * The format is a `format`, not a `json` boolean. At this layer the program-wide switch is the only input
+ * — no command has run, so no `--format` exists to reconcile against it — and `reportError` branches on
+ * the value once. A boolean would be a polarity for this file and the renderer to agree on, which is the
+ * shape of defect that made `--json` a flag the help text advertised and the output ignored.
  */
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,9 +44,23 @@ import {
 } from "../core/errors/index.js";
 
 import { COMMANDS } from "./commands/index.js";
-import { reportError } from "./output/report.js";
+import { reportError, type OutputFormat } from "./output/report.js";
 import { createProgram, readGlobalOptions } from "./program.js";
 import { resolveVersion } from "./version.js";
+
+/**
+ * The format a failure is rendered in.
+ *
+ * The program-wide switch is the only input available at this layer: the command either has not run yet, or
+ * has failed before it could read a `--format` of its own. So the two cases are `--json` or nothing, and
+ * that is the whole decision.
+ *
+ * Extracted rather than inlined twice, because the two call sites are three lines apart and a divergence
+ * between them would mean a damaged installation reported in a different format from a failed command.
+ */
+function failureFormat(options: { readonly json?: boolean }): OutputFormat {
+  return options.json === true ? "json" : "pretty";
+}
 
 async function main(): Promise<void> {
   // Resolved from this module's own directory rather than a fixed relative depth, so a change to the
@@ -75,7 +97,7 @@ async function main(): Promise<void> {
     const options = readGlobalOptions(program);
 
     reportError(describeError(error, { includeDiagnostics: options.debug }), {
-      json: options.json,
+      format: failureFormat(options),
     });
 
     process.exitCode = exitCodeForError(error);
@@ -87,8 +109,9 @@ try {
 } catch (error) {
   // Reached before the program exists — a damaged installation, most likely, since nothing else can fail
   // this early. No options have been parsed, so `--json` cannot have been requested and the human form is
-  // the only correct one.
-  reportError(describeError(error), { json: false });
+  // the only correct one. Written as a literal rather than through `failureFormat`, so that the absence of
+  // options is visible at the call site rather than implied by a helper receiving `{}`.
+  reportError(describeError(error), { format: "pretty" });
 
   process.exitCode = exitCodeForError(error);
 }

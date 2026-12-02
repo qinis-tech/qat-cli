@@ -10,9 +10,18 @@
  *
  * The list is deliberately pinned in a test rather than left to be read from the source. It is four entries of policy,
  * and policy that changes without a failing test is policy nobody reviewed.
+ *
+ * ## The question this policy answers is narrow
+ *
+ * "Can this directory be *configured*?" — not "is this machine ready?". That is why an uninstalled dependency is
+ * excused, and why the same reasoning now covers a gate blocked by a check that failed: an unsupported interpreter does
+ * not stop a configuration file from being written, and refusing before it exists sends the reader to fix the runtime
+ * before they can even record what the project is. The last describe block pins that distinction, because it is the one
+ * a later reader is most likely to collapse.
  */
 import { describe, expect, it } from "vitest";
 
+import { CheckStatus, type CheckOutcome } from "~/core/application/checks.js";
 import {
   DiagnosticCode,
   DiagnosticSeverity,
@@ -42,6 +51,30 @@ function finding(
     severity: DiagnosticSeverity.Error,
     explanation: "Cypress is declared in devDependencies but is not installed.",
     ...overrides,
+  };
+}
+
+/**
+ * A check that failed, carrying no finding the gate could list.
+ *
+ * The shape that used to be unreachable and is now ordinary: the gate is `blocked`, its `blocking` array is empty, and
+ * the reason lives on the outcome. A policy that decided by reading `readiness` rather than the findings list would
+ * refuse here.
+ */
+function failedOutcome(
+  check: CheckOutcome["check"] = "runtime.node-version",
+): CheckOutcome {
+  return {
+    check,
+    category: "runtime",
+    severity: "error",
+    status: CheckStatus.Failed,
+    finding: {
+      code: "QAT-H001",
+      severity: "error",
+      explanation: "Node 20 is running, and QAT supports >=24.",
+      remediation: "Install a supported release.",
+    },
   };
 }
 
@@ -75,46 +108,63 @@ function diagnosis(): ProjectDiagnosis {
  * An assessment with the findings placed where the caller says.
  *
  * Both gates are always built, because the policy's choice of gate is half of what it decides: a fixture with one gate
- * could not tell a policy that read the wrong one from a policy that read the right one.
+ * could not tell a policy that read the wrong one from a policy that read the right one. Inspection keeps its own
+ * findings list so the two gates can disagree about `blocking`, which is exactly what the "reads the execute gate" case
+ * needs — it is the list, not the readiness, that the policy consults.
+ *
+ * Inspection is never `blocked`, because it never is: reporting the blockers is what an inspection exists for. A fixture
+ * that blocked it would model a gate the service cannot produce, and a policy bug would have somewhere to hide.
  */
 function assessment(
   options: {
     readonly blocking?: readonly AnyDiagnosticFinding[];
     readonly warnings?: readonly AnyDiagnosticFinding[];
     readonly inspectBlocking?: readonly AnyDiagnosticFinding[];
+    readonly outcomes?: readonly CheckOutcome[];
   } = {},
 ): ProjectAssessment {
   const blocking = options.blocking ?? [];
   const warnings = options.warnings ?? [];
+  const inspectBlocking = options.inspectBlocking ?? [];
+  const outcomes = options.outcomes ?? [];
 
-  const gate = (
-    operation: QatOperation,
-    gateBlocking: readonly AnyDiagnosticFinding[],
-    gateWarnings: readonly AnyDiagnosticFinding[],
-  ): OperationGate => ({
-    operation,
+  // A failed outcome blocks the gate without contributing anything to its findings list. The distinction is the whole
+  // reason `ProjectAssessment` carries its outcomes, and the reason this fixture must be able to express it.
+  const blockedByEvidence = outcomes.some(
+    (outcome) => outcome.status === CheckStatus.Failed,
+  );
+
+  const inspect: OperationGate = {
+    operation: QatOperation.Inspect,
     readiness:
-      gateBlocking.length > 0
+      inspectBlocking.length > 0 || warnings.length > 0
+        ? OperationReadiness.ReadyWithWarnings
+        : OperationReadiness.Ready,
+    blocking: inspectBlocking,
+    warnings,
+  };
+
+  const execute: OperationGate = {
+    operation: QatOperation.Execute,
+    readiness:
+      blocking.length > 0 || blockedByEvidence
         ? OperationReadiness.Blocked
-        : gateWarnings.length > 0
+        : warnings.length > 0
           ? OperationReadiness.ReadyWithWarnings
           : OperationReadiness.Ready,
-    blocking: gateBlocking,
-    warnings: gateWarnings,
-  });
+    blocking,
+    warnings,
+  };
 
   return {
     diagnosis: diagnosis(),
     findings: [],
     requirements: [],
     gates: {
-      [QatOperation.Inspect]: gate(
-        QatOperation.Inspect,
-        options.inspectBlocking ?? [],
-        [],
-      ),
-      [QatOperation.Execute]: gate(QatOperation.Execute, blocking, warnings),
+      [QatOperation.Inspect]: inspect,
+      [QatOperation.Execute]: execute,
     },
+    outcomes,
   };
 }
 
@@ -223,8 +273,8 @@ describe("the conditions that stop initialisation", () => {
   });
 
   it("reads the execute gate, not the inspect gate", () => {
-    // The two gates answer different questions, and the fixture can put findings only one of them. A policy that read
-    // the inspect gate would accept every directory, because that gate is never blocked.
+    // The two gates answer different questions, and the fixture can put findings in only one of them. A policy that read
+    // the inspect gate would return the misplaced configuration below, and every directory would look unusable to it.
     expect(
       unusableProjectFindings(
         assessment({
@@ -273,14 +323,10 @@ describe("the conditions that do not stop initialisation", () => {
   });
 
   it("allows a project whose only blocking finding is excused", () => {
-    const mixed = [
-      finding(DiagnosticCode.ManifestMissing, {
-        severity: DiagnosticSeverity.Warning,
-      }),
-    ];
+    const onlyExcused = finding(DiagnosticCode.ManifestMissing);
 
     expect(
-      unusableProjectFindings(assessment({ blocking: mixed })),
+      unusableProjectFindings(assessment({ blocking: [onlyExcused] })),
     ).toStrictEqual([]);
   });
 });
@@ -376,6 +422,39 @@ describe("the findings that are returned", () => {
       expect(one.code.length).toBeGreaterThan(0);
       expect(one.explanation.trim().length).toBeGreaterThan(0);
     }
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* The distinction the outcomes introduced                                    */
+/* -------------------------------------------------------------------------- */
+
+describe("a gate blocked by evidence rather than by a finding", () => {
+  it("is not a reason to refuse initialisation", () => {
+    // An unsupported interpreter blocks a *run*, and the gate says so — with nothing in its findings list, because the
+    // reason lives on the outcome. Initialisation asks a narrower question: can this directory be configured? Writing
+    // the file is what records the project's intent, and refusing before it exists would send the reader to fix the
+    // runtime before they can even say what the project is.
+    const value = assessment({ outcomes: [failedOutcome()] });
+
+    expect(value.gates[QatOperation.Execute].readiness).toBe(
+      OperationReadiness.Blocked,
+    );
+    expect(value.gates[QatOperation.Execute].blocking).toStrictEqual([]);
+    expect(unusableProjectFindings(value)).toStrictEqual([]);
+  });
+
+  it("stays refused when a finding blocks as well", () => {
+    // The control for the case above: the same failed outcome, plus one condition that is genuinely about the project.
+    // Without this, a policy that ignored *every* gate would pass the previous case.
+    const value = assessment({
+      outcomes: [failedOutcome()],
+      blocking: [finding(DiagnosticCode.FrameworkNotDetected)],
+    });
+
+    expect(unusableProjectFindings(value).map((one) => one.code)).toStrictEqual(
+      [DiagnosticCode.FrameworkNotDetected],
+    );
   });
 });
 
