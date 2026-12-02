@@ -31,11 +31,41 @@
  * shapes that module accepts and nothing more — an earlier revision carried its own `selectCategories`, which meant the
  * category rule existed in two places and could be corrected in one of them.
  *
- * ## The status is not decided here either
+ * The format took three attempts, and the third is the one that removed the mechanism rather than fixing it:
  *
- * The final line delegates to `exitCodeForDoctorRun`, which owns the one rule worth testing in isolation: a blocked run
- * exits non-zero, an internal defect is never rebadged, and neither is ever `TestsFailed`. A ternary here would be the
- * same rule, untested and invisible.
+ *   1. read `json` from the raw string while validation ran on a copy          → an accepted spelling could disagree
+ *   2. moved the decision here, with `readFormat` returning an absent format     → the program switch was lost in the move
+ *   3. `--json` became an *input* to the parser, which now returns a total format → this file computes nothing
+ *
+ * The second attempt is the instructive one. A boolean was computed here from two values that the parser had already
+ * reconciled, so when the reconciliation changed, this file's arithmetic silently kept producing `false` — and the
+ * renderer, handed `{ json: false }`, wrote the human report while every consumer downstream tried to parse it. There is
+ * no boolean left to be wrong: `parsed.format` is a value this file passes through untouched, and the renderer branches
+ * on it once, in the one place that owns the choice of stream.
+ *
+ * ## Every validated option is used
+ *
+ * `--env` used to be read, validated and then dropped: it never reached `doctor.run`. An option that is accepted, checked
+ * and discarded is worse than one that is not offered, because the report then describes an environment nobody selected
+ * and the flag appears to have worked. It is forwarded below, and the port member it feeds is `environment`.
+ *
+ * ## The status is decided once, from two facts that answer different questions
+ *
+ * A blocked run exits non-zero, an internal defect is never rebadged, and neither is ever `TestsFailed`. That rule lives
+ * in `exitCodeForDoctorRun`. It takes the verdict — what the report says about the project — together with `blocking` —
+ * whether this process should fail, strict already applied by the layer that owns that opinion. Strictness is
+ * deliberately not passed here: `blocksRun` already applied it, and a second application in the command is how one flag
+ * comes to mean two things.
+ *
+ * The two are cross-checked rather than merged. A `blocked` verdict with `blocking: false` is two layers disagreeing
+ * about whether the project may run, and it becomes an internal fault rather than a silent success.
+ *
+ * ## One error class per command
+ *
+ * Every usage mistake this command can produce is a `DoctorOptionError`, including the one this file raises itself for a
+ * flag given an unrepresentable value. That is not tidiness: the bootstrap selects the exit category from the error's
+ * type or code, so two classes for one category of mistake is two exit statuses for one kind of failure — and a caller
+ * cannot branch on "I typed something wrong" if the command reports it two ways.
  *
  * ## It catches nothing
  *
@@ -43,21 +73,14 @@
  * category to an exit code and renders it. A command that adjudicates its own errors is a command whose exit behaviour
  * drifts from every other command's.
  */
-import {
-  ErrorCode,
-  type ExitCode,
-  InvalidArgumentError,
-} from "../../../core/errors/index.js";
+import { QatOperation } from "../../../core/application/validation.js";
+import type { ExitCode } from "../../../core/errors/index.js";
 import type { CommandContext } from "../../contracts.js";
-import {
-  doctorReportLines,
-  exitCodeFor,
-  reportLines,
-} from "../../output/diagnostics.js";
+import { doctorReportLines, reportLines } from "../../output/diagnostics.js";
 import { reportResult } from "../../output/report.js";
 
 import { exitCodeForDoctorRun } from "./exit-code.js";
-import { parseDoctorOptions } from "./options.js";
+import { DoctorOptionError, parseDoctorOptions } from "./options.js";
 
 // ---------------------------------------------------------------------------
 // The handler
@@ -90,18 +113,17 @@ export async function runDoctorCommand(
   const strict = readFlag(commandOptions["strict"]);
   const category = toStringList(commandOptions["category"]);
 
-  // The explicit format is read before parsing so the precedence against the global `--json` switch is visible in one
-  // expression rather than inferred from a default.
-  const json =
-    explicitFormat === undefined
-      ? options.json === true
-      : explicitFormat === "json";
-
   // 1. Validate before any work. A mistyped flag must fail instantly rather than after a diagnostic run the user then has
   //    to repeat. `category` is always supplied — an empty list means "no filter", which is how the parser reads it — so
   //    the one exhaustive validation path covers the repeatable flag as well.
+  //
+  //    `json` is forwarded rather than resolved here. Format can arrive two ways — `--format` belongs to this command,
+  //    `--json` belongs to the program — and the parser is the only function that receives both, so it is the only one
+  //    that can apply the precedence. `parsed.format` below is therefore total, and this file never asks whether a
+  //    format was given.
   const parsed = parseDoctorOptions({
     category,
+    json: options.json === true,
     ...(explicitFormat === undefined ? {} : { format: explicitFormat }),
     ...(environment === undefined ? {} : { env: environment }),
     ...(strict === undefined ? {} : { strict }),
@@ -120,15 +142,32 @@ export async function runDoctorCommand(
   //    forwarded as given, so an interrupted run still answers with what it established. It is passed unconditionally
   //    because `CommandContext.signal` is always present — the program creates one controller per action — so there is no
   //    absent case to branch on.
+  //
+  //    `environment` is forwarded rather than validated and dropped. A selected profile changes which environment checks
+  //    have anything to say, so a report produced without it would describe a project nobody asked about. Note the name
+  //    asymmetry: `env` is the flag's spelling in `argv`, `environment` is the field `DoctorOptions` exposes. The parser
+  //    is the only place that translation happens, and the handler must use the field name it returns.
   const run = await application.doctor.run({
     root: resolved.directory,
     categories: parsed.categories,
     strict: parsed.strict,
+    ...(parsed.environment === undefined
+      ? {}
+      : { environment: parsed.environment }),
     signal,
   });
 
-  // 4. Render once, through exactly one format. Nothing is written before this point, which is what makes
+  // 4. The verdict, read once from the gate that answers "may this be executed". The execute gate judges the project's
+  //    shape and the run's outcomes together, so this is the same word the report prints and the same word a consumer
+  //    reads out of the document. It is deliberately strict-free: `--strict` must move the status without moving a single
+  //    character of the report.
+  const verdict = run.assessment.gates[QatOperation.Execute].readiness;
+
+  // 5. Render once, through exactly one format. Nothing is written before this point, which is what makes
   //    `qat doctor --format json` safe to pipe: the document is the only thing on that stream.
+  //
+  //    The format is passed through, not interpreted. `reportResult` branches on it once and owns the choice of stream;
+  //    a boolean computed here sat between the resolver and the renderer with nothing to do but be wrong.
   reportResult(
     {
       lines: [
@@ -136,22 +175,28 @@ export async function runDoctorCommand(
         ...doctorReportLines(run.report, run.summary),
       ],
       // Wrapped rather than bare, so a field can be added to the document without changing the shape a consumer parses
-      // today. The assessment and the report travel as themselves — no assertion needed, because the port already
-      // declares exactly these types.
+      // today. `verdict` is first because it is the one field a consumer usually wants: without it, answering "did this
+      // project pass" means knowing that the execute gate is where readiness lives, and every consumer would hard-code
+      // that knowledge. The assessment and the report travel as themselves — no assertion needed, because the port
+      // already declares exactly these types.
       document: {
+        verdict,
         assessment: run.assessment,
         report: run.report,
         summary: run.summary,
       },
     },
-    { json },
+    { format: parsed.format },
   );
 
-  // 5. One status, from the module that owns the rule. A blocked project has been described above, and the exit status
-  //    says the command failed without saying anything twice.
+  // 6. One status, from the module that owns the rule. `run.blocking` is the single strict-aware decision — computed
+  //    where `blocksRun` lives, not re-derived from `parsed.strict` here — and `verdict` is what the report prints. They
+  //    answer different questions, so both are passed and the module refuses to let them contradict each other. Passing
+  //    `summary` and `strict` instead would make this file the second place where strictness is applied, and two places
+  //    that both decide whether warnings block are two places that eventually disagree.
   return exitCodeForDoctorRun({
+    verdict,
     blocking: run.blocking,
-    assessmentCode: exitCodeFor(run.assessment),
   });
 }
 
@@ -160,8 +205,8 @@ export async function runDoctorCommand(
 //
 // These convert `commandOptions` — typed `unknown` by the parser — into the shapes `options.ts` accepts. They do not
 // decide whether a value is *valid*: `--strict` spelled `"maybe"` reaches `readStrict` and is refused there, in the one
-// place that knows the accepted spellings. The only exception is `readFlag`, which cannot pass an unrepresentable value
-// through its own return type, so it refuses with the same message the parser would produce.
+// place that knows the accepted spellings. The one exception is a value that has no representation in the parser's input
+// type at all, which is refused here — as a `DoctorOptionError`, so the command still has exactly one usage error.
 // ---------------------------------------------------------------------------
 
 /**
@@ -176,25 +221,25 @@ function readString(value: unknown): string | undefined {
 }
 
 /**
- * Reads a boolean flag.
+ * Reads a boolean flag, forwarding anything it cannot represent.
  *
- * Absent means "off". Anything else must be one of the spellings a flag can legitimately arrive as — `true` from the
- * parser, or a string from a programmatic caller — because a flag whose value nobody can interpret is a typo, not a
- * preference.
+ * Absent stays absent and a boolean stays boolean; a string is forwarded untouched so `readStrict` — the module that owns
+ * the accepted spellings — is the one that judges it. Only a value with no representation at all in the parser's input
+ * type is refused here, and it is refused as the same error the parser raises, because a second error class for the same
+ * category of mistake is a second exit status for it.
  */
-function readFlag(value: unknown): boolean | undefined {
+function readFlag(value: unknown): boolean | string | undefined {
   if (value === undefined) return undefined;
-  if (value === true || value === "true" || value === "1") return true;
-  if (value === false || value === "false" || value === "0") return false;
+  if (typeof value === "boolean" || typeof value === "string") return value;
 
-  throw new InvalidArgumentError(
-    ErrorCode.invalidArgument,
-    '"--strict" does not take a value.',
+  throw new DoctorOptionError([
     {
-      context: { supplied: describeValue(value) },
-      remediation: "Use --strict to enable it, or omit it.",
+      option: "strict",
+      value: describeValue(value),
+      message: '"--strict" does not take a value.',
+      hint: "Use --strict to enable it, or omit it.",
     },
-  );
+  ]);
 }
 
 /**
@@ -232,7 +277,7 @@ function describeValue(value: unknown): string {
  * Normalises a repeatable option into a list of raw values.
  *
  * `typeof` rather than `Array.isArray` for the leading check: the union here is `string | unknown[] | undefined`, and
- * `Array.isArray` narrows the true branch to `any[]`, erasing the element type — the trap that produced the unsafe-`any`
+ * `Array.isArray` narrows the true branch to `any[]`, erasing the element type — the trap that produced the unsafe `any`
  * errors this file has already been through once.
  *
  * Comma-separated values are split because that is the habit people bring to a repeatable flag, and accepting it costs

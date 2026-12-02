@@ -54,7 +54,6 @@ export {
   renderJson,
   renderOutcome,
   renderSummary,
-  renderVerdict,
 } from "./doctor/index.js";
 
 export type { SummaryInput } from "./doctor/index.js";

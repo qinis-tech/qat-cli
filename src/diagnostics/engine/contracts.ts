@@ -27,8 +27,8 @@
  * their only producer, and a port declared in a shared file that exactly one module writes is a port that will eventually describe
  * something nobody implements. The run's inputs live in `orchestrator.ts` as `RunDiagnosticsOptions`, for the same reason.
  *
- * What stays here is the vocabulary the three modules genuinely share: what a planned check is, what a plan is, and how a plan can
- * fail.
+ * What stays here is the vocabulary the three modules genuinely share: what a planned check is, what a plan is, what a plan
+ * requires, and how a plan can fail.
  *
  * ## Why a timeout is measured rather than enforced
  *
@@ -47,7 +47,7 @@
  */
 
 import type { CheckCategory, CheckId } from "../../core/application/checks.js";
-import type { CheckDefinition } from "../checks/contracts.js";
+import type { CheckDefinition, FactGroup } from "../checks/contracts.js";
 
 /* -------------------------------------------------------------------------- */
 /* The check                                                                  */
@@ -58,6 +58,9 @@ import type { CheckDefinition } from "../checks/contracts.js";
  *
  * Kept as a separate exported name so the engine's vocabulary reads naturally ("a registered diagnostic check") without implying a
  * second type. If the catalogue's contract ever grows a field the engine must honour, it grows in one place and both names follow.
+ *
+ * The field the engine reads most is `requires`: it is what lets a plan state its evidence requirements without running anything,
+ * and what makes coverage a startup assertion rather than a run-time surprise.
  */
 export type DiagnosticCheck = CheckDefinition;
 
@@ -71,13 +74,17 @@ export type DiagnosticCheck = CheckDefinition;
  * `prerequisite-failed` and `unable-to-evaluate` are absent by design: both require an outcome, so the orchestrator and the runner
  * produce them. The plan only knows what it can see from metadata.
  *
+ * The evidence member carries an `EvidenceKey`, not a string, for the same reason the key itself is a closed union: a plan that named
+ * a slice nobody can collect would produce a report line the reader cannot act on, and the compiler is the cheapest place to discover
+ * that. It also means the orchestrator can gather from the plan without re-parsing a label.
+ *
  * A union, so it remains a `type` alias: an interface cannot express "one of three shapes", and splitting it into three single-field
  * interfaces would move the union to every use site without adding a single guarantee.
  */
 export type PlannedSkipReason =
   | { readonly kind: "filtered"; readonly by: "category" }
   | { readonly kind: "disabled"; readonly by: string }
-  | { readonly kind: "evidence-not-gathered"; readonly group: string };
+  | { readonly kind: "evidence-not-gathered"; readonly group: FactGroup };
 
 /**
  * What the planner decided for one check.
@@ -98,6 +105,25 @@ export interface PlannedCheck {
 /** The ordered work list for one diagnostic run. */
 export interface ExecutionPlan {
   readonly checks: readonly PlannedCheck[];
+
+  /**
+   * Every evidence slice the checks marked `run` require, deduplicated and in canonical collection order.
+   *
+   * Stated by the plan rather than derived by the orchestrator, for three reasons:
+   *
+   *   • the planner already walks every check, so a second walk is the same work done twice — and the second one is the copy that
+   *     eventually disagrees with the first;
+   *   • collection order is a plan-level decision, and `EVIDENCE_KEYS` order is meaningless unless somebody preserves it;
+   *   • a test can pin what a plan requires without reimplementing the walk, which is the difference between testing the planner and
+   *     testing a copy of it.
+   *
+   * An array rather than a `Set`: the order is part of the contract, it serialises, and a case can compare it exactly. The
+   * orchestrator turns it into the `ReadonlySet` that `gatherEvidence` takes.
+   *
+   * Checks marked `skip` contribute nothing — gathering evidence for a check the plan has already decided not to run is precisely
+   * the cost the planner exists to avoid.
+   */
+  readonly requiredEvidence: readonly FactGroup[];
 }
 
 /**

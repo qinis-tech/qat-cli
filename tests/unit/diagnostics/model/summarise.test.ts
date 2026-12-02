@@ -1,7 +1,7 @@
 /**
  * Counting, and the two decisions that follow from it.
  *
- * Written against `CheckOutcome`, not against the retired `DoctorResult`. Four consequences shape every case below:
+ * Written against `CheckOutcome`, not against the retired `DoctorResult`. Five consequences shape every case below:
  *
  * - **Four statuses**, not five. There is no `ERROR`: a check that throws is reported by the runner as `skipped` with a
  *   cause, because "the check broke" and "the project is unwell" are different sentences.
@@ -12,6 +12,10 @@
  *   `warned` outcome on a `warning`-severity check, which is the same fact expressed once instead of twice.
  * - **No comparator.** The report is ordered by the catalogue's declaration order, which is the order a reader fixes things
  *   in. Sorting by category would produce an order that is stable and wrong.
+ * - **A gap count, separate from the skip count.** A skip caused by a failed prerequisite is a consequence already
+ *   reported by the outcome that failed; a skip caused by evidence nobody gathered is the one absence a reader cannot
+ *   deduce from anywhere else. The second is counted. Counting the first as well would report one condition twice,
+ *   which is the same collapse `isBlocked` refuses when it declines to count a skipped consequence as a failure.
  *
  * Outcomes are built here as literals rather than through a factory. That is the point of the union: a test can state one
  * case without a constructor, a clock, a catalogue or a filesystem.
@@ -83,6 +87,12 @@ const failed = (
   finding: finding(),
 });
 
+/**
+ * A skip whose cause is already in the report.
+ *
+ * The prerequisite failed, so this check was never asked. This is a consequence, not an absence: the failure that
+ * stopped it is its own outcome, and counting it again here would say one condition is two problems.
+ */
 const skipped = (
   check: CheckOutcome["check"] = "qat.environment-variables-present",
 ): CheckOutcome => ({
@@ -95,6 +105,25 @@ const skipped = (
   status: CheckStatus.Skipped,
   reason: CheckSkipReason.PreconditionFailed,
   explanation: "Not run, because qat.environment-resolvable did not pass.",
+});
+
+/**
+ * A skip whose cause is *not* in the report anywhere else.
+ *
+ * Nobody gathered the evidence this check reads, so the question was never asked — and unlike a failed prerequisite,
+ * there is no other outcome a reader can look at to learn that. This is the gap the count exists for; it is worded after
+ * the real message, because a fixture whose prose drifts from production is a fixture that teaches the wrong thing.
+ */
+const unevaluable = (
+  check: CheckOutcome["check"] = "environment.package-manager",
+): CheckOutcome => ({
+  check,
+  category: "package-manager",
+  severity: "warning",
+  status: CheckStatus.Skipped,
+  reason: CheckSkipReason.InputUnavailable,
+  explanation:
+    "The package-manager evidence this check reads was not gathered.",
 });
 
 const report = (outcomes: readonly CheckOutcome[]): DoctorReport => ({
@@ -111,6 +140,7 @@ describe("emptySummary", () => {
 
     expect(summary.total).toBe(0);
     expect(summary.blocking).toBe(0);
+    expect(summary.incomplete).toBe(0);
 
     // Asserting the *key sets* rather than the values is what catches a bucket silently disappearing when one of the
     // unions grows — a summary that stops counting a new status is the failure this model exists to prevent.
@@ -203,6 +233,7 @@ describe("summarise", () => {
       warned(),
       failed(),
       skipped(),
+      unevaluable(),
     ];
     const summary = summarise(outcomes);
 
@@ -249,6 +280,68 @@ describe("summarise", () => {
 });
 
 /* -------------------------------------------------------------------------- */
+/* The gap count                                                              */
+/* -------------------------------------------------------------------------- */
+
+describe("the gap count", () => {
+  it("counts a skip that nobody else in the report explains", () => {
+    // The distinction the whole number exists for: this skip has no counterpart outcome, so if the summary does not say
+    // it, a reader concludes the check passed or did not apply.
+    expect(summarise([passed(), unevaluable()]).incomplete).toBe(1);
+  });
+
+  it("does not count a skip whose cause is already an outcome", () => {
+    // One failed check and the two checks it prevented. The failure is the fact; the two skips are its consequences.
+    // Counting them would turn one condition into three findings — and would cap the verdict at "not established" for a
+    // project whose actual problem is already stated and already blocks.
+    const summary = summarise([
+      failed(),
+      skipped(),
+      skipped("cypress.installed"),
+    ]);
+
+    expect(summary.byStatus.skipped).toBe(2);
+    expect(summary.incomplete).toBe(0);
+  });
+
+  it("never exceeds the skipped bucket", () => {
+    // A gap is a kind of skip, never a separate outcome. If this invariant breaks, `incomplete` has started counting
+    // something that is not a skip, and every sentence built from it is describing a different number from `skipped`.
+    const summary = summarise([
+      passed(),
+      warned(),
+      failed(),
+      skipped(),
+      unevaluable(),
+      unevaluable("qat.configuration-loadable"),
+    ]);
+
+    expect(summary.incomplete).toBe(2);
+    expect(summary.incomplete).toBeLessThanOrEqual(summary.byStatus.skipped);
+  });
+
+  it("is zero when every check produced a verdict", () => {
+    expect(summarise([passed(), warned(), failed()]).incomplete).toBe(0);
+  });
+
+  it("counts each gap once regardless of order", () => {
+    const forward = summarise([
+      unevaluable(),
+      skipped(),
+      unevaluable("qat.configuration-loadable"),
+    ]);
+    const backward = summarise([
+      unevaluable("qat.configuration-loadable"),
+      skipped(),
+      unevaluable(),
+    ]);
+
+    expect(forward.incomplete).toBe(2);
+    expect(backward.incomplete).toBe(forward.incomplete);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
 /* blocksRun                                                                  */
 /* -------------------------------------------------------------------------- */
 
@@ -283,6 +376,13 @@ describe("blocksRun", () => {
     expect(
       blocksRun(report([skipped(), skipped("cypress.installed")]), strict),
     ).toBe(false);
+  });
+
+  it("does not block on a gap, because strictness covers warnings and a gap is not one", () => {
+    // `--strict` is documented as "treat warnings as blocking". A check that could not run is an absence, not a warning:
+    // failing the build for it would refuse a project over a defect in the caller's assembly, which is the opposite of
+    // useful. A gap caps the verdict at ready-with-warnings and stops there.
+    expect(blocksRun(report([passed(), unevaluable()]), strict)).toBe(false);
   });
 
   it("blocks nothing when the run produced no outcomes", () => {

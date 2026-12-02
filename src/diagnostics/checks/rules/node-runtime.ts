@@ -25,7 +25,9 @@
  *     quoted verbatim by the guidance entry. A second copy anywhere in this file is a copy that drifts.
  *   • It writes no prose. Every reader-facing sentence comes from `healthFinding`, so one condition cannot acquire two
  *     descriptions, and a phrasing change is a change in one file that is meant to hold phrasing.
- *   • It decides no weight. Severity is declared once, on the definition, rather than chosen at the point of failure.
+ *   • It decides no weight at the point of failure. Severity is declared once, as a named constant, and read from there by
+ *     the definition, the translated requirement and the verdict mapping — because three literals are three copies, and
+ *     this file is about not keeping copies.
  *   • It never reports a pass it cannot justify. A version it could not read becomes a `warn`, because "I could not
  *     check" and "I checked and it is fine" are not the same answer.
  *
@@ -80,6 +82,21 @@ import { healthFinding } from "../guidance.js";
 const NODE_RUNTIME = CheckId.NodeVersion;
 const FRAMEWORK_RUNTIME = CheckId.CypressRuntimeSupported;
 
+/**
+ * The weight of each runtime requirement, declared once.
+ *
+ * Named rather than repeated because each is read in three places: the definition's `severity`, the translated
+ * requirement, and the verdict mapping. Three literals are three copies that can disagree — and they disagree silently,
+ * because a check whose definition says `warning` while its requirement says `error` still compiles and still produces a
+ * verdict. It is simply the wrong one.
+ *
+ * Module scope rather than `this.severity` inside `evaluate`, because a rule is a pure function and the runner may hold it
+ * detached from the object it was read off. Reading the weight from `this` would work in a unit test and fail in the
+ * orchestrator, which is the worst possible failure distribution.
+ */
+const NODE_RUNTIME_SEVERITY: CheckSeverity = CheckSeverity.Error;
+const FRAMEWORK_RUNTIME_SEVERITY: CheckSeverity = CheckSeverity.Warning;
+
 /* -------------------------------------------------------------------------- */
 /* Translation                                                                */
 /* -------------------------------------------------------------------------- */
@@ -88,9 +105,9 @@ const FRAMEWORK_RUNTIME = CheckId.CypressRuntimeSupported;
  * Turns a gathered requirement into the shape the comparison expects.
  *
  * The two vocabularies differ in one field, and this is where the difference is settled. Core's requirement carries the
- * approved consequence of failing it; this layer declares that consequence once, on the definition. Translating here —
- * rather than inventing a severity at the call site — keeps the two in step: change a check's declared weight and the
- * requirement it builds changes with it, instead of a detail somewhere disagreeing with the catalogue.
+ * approved consequence of failing it; this layer declares that consequence once per check, as the constant above.
+ * Translating here — rather than inventing a severity at the call site — keeps the two in step: the argument is the same
+ * value the definition declares, so the two cannot disagree.
  *
  * A check declared `error` blocks; anything else is advisory. There is no third option because the comparison has no
  * third answer, and an "informational failure" would be neither reported nor blocking, which is the worst of both.
@@ -172,7 +189,7 @@ export const nodeRuntimeCheck: CheckDefinition = {
   // read the second half of it.
   requires: [FactGroup.Runtime],
 
-  severity: CheckSeverity.Error,
+  severity: NODE_RUNTIME_SEVERITY,
 
   /**
    * Prefixed by the check's own identifier, joined with a **dot**.
@@ -203,13 +220,13 @@ export const nodeRuntimeCheck: CheckDefinition = {
     const required = requireFact(runtime.required, "RuntimeFacts.required");
 
     const verdict = evaluateVersionRequirement(
-      requirementFrom(required, "qat", CheckSeverity.Error),
+      requirementFrom(required, "qat", NODE_RUNTIME_SEVERITY),
       // Passed through as reported. Parsing happens once, inside the comparison, so there is exactly one opinion about
       // what a version is — and `undefined` (the host reported nothing) is a value the comparison already handles.
       runtime.nodeVersion,
     );
 
-    return toVerdict(verdict, facts, CheckSeverity.Error, {
+    return toVerdict(verdict, facts, NODE_RUNTIME_SEVERITY, {
       unsupported: HealthCode.RuntimeUnsupported,
       unknown: HealthCode.RuntimeUnknown,
     });
@@ -245,7 +262,7 @@ export const frameworkRuntimeCheck: CheckDefinition = {
 
   // Advisory: reported clearly, and it does not stop work QAT can still perform. Making it blocking would let a
   // dependency's metadata veto a run over a bound QAT neither controls nor verifies.
-  severity: CheckSeverity.Warning,
+  severity: FRAMEWORK_RUNTIME_SEVERITY,
 
   // Same separator contract as the check above: `<id>.<case>`, never a colon.
   scenarios: [
@@ -269,7 +286,7 @@ export const frameworkRuntimeCheck: CheckDefinition = {
       // package-manager pin. `"framework"` was never a member of that union, so the value would have been accepted by
       // nothing but a wide string in a hand-written type — which is what a literal written at the call site tends to
       // become. `"cypress"` is the member that means "the project's framework release".
-      requirementFrom(declared, "cypress", CheckSeverity.Warning),
+      requirementFrom(declared, "cypress", FRAMEWORK_RUNTIME_SEVERITY),
       runtime.nodeVersion,
     );
 
@@ -277,7 +294,7 @@ export const frameworkRuntimeCheck: CheckDefinition = {
     // because for this requirement they lead the reader to the same place — check what the framework actually requires.
     // Both land as `warn`, since this check is advisory; the finding's wording distinguishes how much is known, not the
     // verdict.
-    return toVerdict(verdict, facts, CheckSeverity.Warning, {
+    return toVerdict(verdict, facts, FRAMEWORK_RUNTIME_SEVERITY, {
       unsupported: HealthCode.FrameworkRuntimeUnsupported,
       unknown: HealthCode.FrameworkRuntimeUnsupported,
     });

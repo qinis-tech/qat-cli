@@ -40,6 +40,11 @@
  *
  * No prerequisite cascade: whether a precondition was *satisfied* depends on
  * results, which do not exist yet. The orchestrator owns that.
+ *
+ * No aggregate list of required fact groups. The facts are gathered before this
+ * runs, so "what this plan needs" is already answered by `check.requires` on
+ * every entry that will run — an aggregate would be a second copy of that list,
+ * derived by walking the same entries, with nothing acting on it.
  */
 
 import type { CheckCategory, CheckId } from "../../core/application/checks.js";
@@ -90,14 +95,78 @@ export function planExecution(input: PlanExecutionInput): PlanResult {
 }
 
 /**
- * Freezes the plan and its entries.
+ * The canonical order of the fact groups.
  *
- * Handed to the orchestrator, logged, and asserted in snapshot tests. A plan that
- * could be mutated after it was validated is a plan whose validation proved
- * nothing.
+ * Read from `FACT_KEYS` rather than restated, so a group added to the evidence model appears here without an edit — and
+ * so the order the gatherer already collects in is the order a plan reports. `Object.keys` erases the value types, and the
+ * cast restores exactly what the record's keys are by construction: one key per member of the union, no more and no fewer.
+ *
+ * Module scope, not per call: this runs once, and two calls cannot disagree about the order because there is only one array.
+ */
+const FACT_GROUP_ORDER: readonly FactGroup[] = Object.keys(
+  FACT_KEYS,
+) as readonly FactGroup[];
+
+/**
+ * The fact groups this plan will actually read.
+ *
+ * Only entries marked `run` contribute, and that exclusion is load-bearing twice over:
+ *
+ *   • a filtered check will not execute, so its evidence need not exist — and coverage asserted over it would refuse a run
+ *     that is perfectly fine;
+ *   • a check skipped *for* missing evidence would otherwise claim to require the very group that is absent, which turns
+ *     the one honest skip in the plan into a startup failure about a collector that is working correctly.
+ *
+ * Order is `FACT_GROUP_ORDER`, not discovery order: a set answers *what*, and the canonical list answers *in what order*.
+ * Sorting would be alphabetical, which is neither.
+ */
+function requiredEvidenceOf(
+  checks: readonly PlannedCheck[],
+): readonly FactGroup[] {
+  const required = new Set<FactGroup>();
+
+  for (const planned of checks) {
+    if (planned.action !== "run") continue;
+
+    for (const group of planned.check.requires) required.add(group);
+  }
+
+  return FACT_GROUP_ORDER.filter((group) => required.has(group));
+}
+
+/**
+ * Freezes the plan, every entry in it, and the requirement list.
+ *
+ * Handed to the orchestrator, logged, and asserted in snapshot tests. A plan that could be mutated after it was validated is
+ * a plan whose validation proved nothing — and freezing only the array leaves the obvious mutation available:
+ * `plan.checks[0].action = "run"` on a check the user filtered out.
+ *
+ * The `skip` object is frozen too. It is the field a report quotes verbatim ("filtered by category"), so a mutated reason
+ * would be a report describing a decision nobody made.
+ *
+ * `requiredEvidence` is computed here rather than by a caller because it is derived from the entries this function is
+ * already walking: a caller that recomputed it would be walking the same list a second time, and the second walk is the copy
+ * that eventually disagrees.
+ *
+ * The conditional spread is required rather than tidy: under `exactOptionalPropertyTypes`, `{ ...planned, skip: undefined }`
+ * produces a present-but-undefined property, which is a different type from an absent one — and `PlannedCheck` says the reason
+ * is present *if and only if* the action is `skip`.
  */
 function freezePlan(checks: readonly PlannedCheck[]): ExecutionPlan {
-  return Object.freeze({ checks: Object.freeze([...checks]) });
+  return Object.freeze({
+    checks: Object.freeze(
+      checks.map((planned) =>
+        Object.freeze({
+          ...planned,
+          ...(planned.skip === undefined
+            ? {}
+            : { skip: Object.freeze({ ...planned.skip }) }),
+        }),
+      ),
+    ),
+    // `requiredEvidenceOf` returns a fresh array from `.filter`, so freezing it cannot affect anything else.
+    requiredEvidence: Object.freeze(requiredEvidenceOf(checks)),
+  });
 }
 
 /* -------------------------------------------------------------------------- */
@@ -187,6 +256,10 @@ function decide(
     // The check's declared evidence was never gathered, so it cannot reach a
     // verdict. Skipping is honest; running it would either throw from `present()`
     // or invent a conclusion, and a report must do neither.
+    //
+    // `missing` is a `FactGroup`, not a string: the reason names a slice of the
+    // evidence model, and a free string here would let a plan cite a group nobody
+    // can supply — a report line the reader could not act on.
     return {
       check,
       action: "skip",
@@ -212,7 +285,13 @@ function isSelected(
  * Reported as the *label* rather than the property name, because the message
  * reads "package-manager evidence was not gathered" and a reader would not
  * recognise `packageManager`. `FACT_KEYS` is the single place the two spellings
- * are related.
+ * are related — and, since `FactGroup` is a closed union, the label in the reason
+ * and the label in the message cannot drift apart.
+ *
+ * Presence is tested with `=== undefined` rather than a truthiness check: a
+ * gathered group is always an object, but `undefined` is specifically what
+ * `CheckFacts` uses for "not supplied", and a falsy-object test would turn a
+ * future empty-value group into a phantom gap.
  */
 function firstMissingGroup(
   check: DiagnosticCheck,

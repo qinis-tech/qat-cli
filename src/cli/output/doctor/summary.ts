@@ -11,20 +11,21 @@
  *      disagree with the JSON. That is also why this function takes the counts as an argument rather than the report: the
  *      report does not carry them, and inventing them would be exactly the second opinion the rule forbids.
  *
- *   2. The verdict is never a bare number. "blocked" without "because three findings block" is a status update, not a
- *      diagnosis. Every outcome states its cause, and the case that most deserves a sentence — a run where nothing was
- *      actually verified — gets one.
+ *   2. The verdict is never a bare number, and it is never inferred. "blocked" without "because three findings block" is
+ *      a status update, not a diagnosis. The verdict word comes in as an argument — the same word the JSON publishes —
+ *      so the terminal and the machine document cannot disagree about the run. The counts then explain it.
  *
- * ## One name, two renderers
+ * ## One name, one renderer
  *
- * `renderOutcome` here renders the *run's* outcome from its counts. `findings.ts` exports a `renderOutcome` too, which
- * renders one catalogue `CheckOutcome`. They are different things with an unfortunate shared word; the folder's barrel
- * re-exports this one as `renderVerdict`, and the name should follow it here the next time this file is opened.
+ * This function used to be called `renderOutcome`, which collided with the function in `findings.ts` that renders one
+ * catalogue `CheckOutcome`. They are different things — one renders a run's verdict, the other one check's result — and a
+ * shared word for two concepts is how a caller ends up at the wrong one. The name now matches the barrel's.
  */
 import {
   CheckStatus,
   type CheckSummary,
 } from "../../../core/application/checks.js";
+import type { OperationReadiness } from "../../../core/application/validation.js";
 
 import { formatDuration } from "./findings.js";
 import type { Layout, Tone } from "./layout.js";
@@ -36,12 +37,19 @@ const SEPARATOR_LENGTH = SEPARATOR.length;
 /**
  * Everything the summary needs, and nothing more.
  *
- * `blocked` is the run's verdict with strict mode already applied — the caller knows whether it asked for warnings to
- * fail the build, and re-deciding it here would put that policy in a renderer. `durationMs` is absent from the model on
- * purpose (an outcome is not timed), so it is supplied by whoever measured the run and merely printed.
+ * `verdict` is what the report says about the project, and it is deliberately strict-free: the terminal must read the
+ * same under `--strict` as without it, because strictness moves the status and not the words.
+ *
+ * `blocked` is whether *this run* stops the caller — the same question `blocksRun` answers, strict already applied by the
+ * caller. Passing it separately rather than deriving it is what keeps a policy flag out of a renderer: the caller knows
+ * whether it asked for warnings to fail the build, and this file must not guess.
+ *
+ * `durationMs` is absent from the model on purpose (an outcome is not timed), so it is supplied by whoever measured the
+ * run and merely printed.
  */
 export interface SummaryInput {
   readonly summary: CheckSummary;
+  readonly verdict: OperationReadiness;
   readonly blocked: boolean;
   readonly durationMs?: number;
 }
@@ -111,7 +119,7 @@ export function renderSummary(
 
   lines.push(...renderTotals(input.summary, layout, input.durationMs));
   lines.push("");
-  lines.push(...renderOutcome(input, layout));
+  lines.push(...renderVerdict(input, layout));
 
   const caveat = renderNothingVerifiedNote(input.summary, layout);
   if (caveat !== undefined) lines.push(...caveat);
@@ -128,6 +136,11 @@ export function renderSummary(
  *
  * Zero buckets are omitted — a healthy project should read as one calm line, not as a table of things that did not
  * happen. Nothing is hidden by this: a bucket with a count is always shown, and the total is always shown.
+ *
+ * The skipped bucket counts every skip, whatever its cause — the verdict and, where it applies, the caveat below
+ * distinguish "does not apply to this project" from "nobody gathered the evidence". Splitting that count here would need a
+ * gap figure the summary does not yet carry; when `CheckSummary` gains one, it belongs on this line, beside the count it
+ * refines rather than instead of it.
  */
 export function renderTotals(
   summary: CheckSummary,
@@ -207,40 +220,56 @@ function packSegments(
 }
 
 // ---------------------------------------------------------------------------
-// Outcome
+// Verdict
 // ---------------------------------------------------------------------------
 
 /**
  * Renders the verdict and its cause.
  *
- * Four cases, and they read differently because they *are* different situations:
+ * Five cases, and they read differently because they *are* different situations:
  *
- *   blocked by failures   something must be fixed before the project can run;
- *   blocked by --strict   nothing failed, but the caller asked for warnings to fail the build — saying so avoids the
- *                         "but it was only a warning" confusion;
- *   warnings, not strict  usable now, and how to make it strict if they want to;
- *   healthy               nothing to do.
+ *   blocked by failures      something must be fixed before the project can run;
+ *   blocked by --strict      nothing failed, but the caller asked for warnings to fail the build — saying so avoids the
+ *                            "but it was only a warning" confusion;
+ *   warnings, not strict     usable now, and how to make it strict if they want to;
+ *   not fully evaluated      nothing is blocking and no warning was raised, yet the verdict is not `ready` — which can
+ *                            only mean some checks could not establish anything;
+ *   ready                    nothing to do.
  *
- * The strict case is derived from `blocked && blocking === 0`, which keeps this renderer free of policy flags: the
- * report already carries the verdict, and the renderer only explains it. A warning that blocks without a blocking
- * finding can only mean strict mode, so the sentence can say so without being told.
+ * That fourth case is why the verdict arrives as an argument. It used to be inferred from the counts alone, and the
+ * inference was wrong: a run with three passes and a dozen checks that could not be evaluated printed `healthy` while the
+ * published verdict said `ready-with-warnings`. The counts cannot tell a check that did not apply from a check nobody
+ * gathered evidence for; the verdict can.
+ *
+ * The strict case stays derived — `blocked` with no blocking finding and warnings present — because that combination has
+ * exactly one explanation, and giving the renderer a policy flag to reach the same conclusion would put the decision in
+ * two places.
  */
-export function renderOutcome(
+export function renderVerdict(
   input: SummaryInput,
   layout: Layout,
 ): readonly string[] {
-  const { summary, blocked } = input;
+  const { summary, verdict, blocked } = input;
+  const warned = summary.byStatus[CheckStatus.Warned];
 
   if (blocked) {
     const reason =
       summary.blocking > 0
         ? `${plural(summary.blocking, "blocking finding")}. Fix the failures above, then re-run \`qat doctor\`.`
-        : "warnings are treated as blocking because --strict is enabled.";
+        : warned > 0
+          ? "warnings are treated as blocking because --strict is enabled."
+          : // Reachable only if the caller blocked a run with nothing to block on. Rather than invent a cause, say
+            // what is true: the outcome and the findings disagree, which is a defect worth reporting.
+            "the run was stopped, but nothing in the findings explains why.";
 
     return wrapWithLabel("✖ Outcome: blocked", "danger", reason, layout);
   }
 
-  if (summary.byStatus[CheckStatus.Warned] > 0) {
+  if (verdict === "ready") {
+    return [layout.paint("✔ Outcome: healthy", "success")];
+  }
+
+  if (warned > 0) {
     return wrapWithLabel(
       "⚠ Outcome: warnings",
       "warning",
@@ -249,7 +278,12 @@ export function renderOutcome(
     );
   }
 
-  return [layout.paint("✔ Outcome: healthy", "success")];
+  return wrapWithLabel(
+    "⚠ Outcome: not fully evaluated",
+    "warning",
+    "nothing is blocking, and no warning was raised, but some checks could not establish anything — so this is not a clean run. See the skipped checks above.",
+    layout,
+  );
 }
 
 /**
@@ -292,8 +326,8 @@ function wrapWithLabel(
  * caveat states the fact and the likely cause in one sentence.
  *
  * Only emitted when *no* check passed — a single genuine pass means something was verified, and then the ordinary skip
- * counts are enough. This is also why the note is rendered from the counts rather than from the verdict: the verdict says
- * whether the run can proceed, and this says whether it established anything.
+ * counts and the verdict's own sentence are enough. This is also why the note is rendered from the counts rather than
+ * from the verdict: the verdict says whether the run can proceed, and this says whether it established anything.
  */
 export function renderNothingVerifiedNote(
   summary: CheckSummary,
@@ -325,7 +359,7 @@ export function renderNothingVerifiedNote(
  * it for the three participles, because `passed` and its siblings never pluralise; routing them through a helper that
  * appends an `s` is what produced `2 passeds`.
  *
- * The trailing-`s` guard is a safety net rather than a rule: without it, a noun already ending in `s` would gain a
+ * The trailing `s` guard is a safety net rather than a rule: without it, a noun already ending in `s` would gain a
  * second one. It cannot tell a pluralisable word from a participle, which is precisely why the participles no longer come
  * through here.
  */

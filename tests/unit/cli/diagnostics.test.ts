@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { exitCodeFor, reportLines } from "~/cli/output/diagnostics.js";
+import { CheckStatus, type CheckOutcome } from "~/core/application/checks.js";
 import type {
   ResolvedConfigurationPath,
   ResolvedProjectConfiguration,
@@ -46,6 +47,13 @@ import { ExitCode } from "~/core/errors/index.js";
  * configuration could not be read has nowhere to write, and a report that invented a location would be worse than one
  * that stayed quiet. That is why the parameter is optional rather than defaulted — absence here means "not known",
  * not "the usual place".
+ *
+ * ## A blocked verdict with nothing to print
+ *
+ * A gate may be blocked by evidence that produces no finding at all — a check that failed, an interpreter outside the
+ * supported range. The report therefore has to be willing to say `result blocked` over an empty findings block, and one
+ * case below exists solely to pin that: a presenter that only printed a verdict when it had something to blame would
+ * report such a run as ready.
  */
 
 /** A finding as a gate carries it: either vocabulary. */
@@ -69,6 +77,32 @@ function detectionFinding(
     severity: DiagnosticSeverity.Error,
     explanation: "Cypress is declared in devDependencies but is not installed.",
     ...overrides,
+  };
+}
+
+/**
+ * An outcome the gate has to account for, carrying no finding.
+ *
+ * Written out rather than built through a helper: a `failed` outcome *is* the blocking condition, and the whole point of
+ * this fixture is that it produces no entry in the gate's `blocking` list — the reason lives on the outcome, not on a
+ * finding the presenter could print.
+ */
+function failedOutcome(
+  check: CheckOutcome["check"] = "runtime.node-version",
+): CheckOutcome {
+  return {
+    check,
+    category: "runtime",
+    severity: "error",
+    status: CheckStatus.Failed,
+    finding: {
+      code: "QAT-H001",
+      severity: "error",
+      explanation:
+        "Node 20.20.2 is running, and QAT supports >=24.0.0 (declared in package.json#engines.node).",
+      remediation:
+        "Install a Node release inside >=24.0.0, then run the command again.",
+    },
   };
 }
 
@@ -134,12 +168,17 @@ function configuration(
 }
 
 /**
- * An assessment whose gates agree with its findings, per operation.
+ * An assessment whose gates agree with its findings and its outcomes, per operation.
  *
  * The readiness derivation is duplicated from the service, and the duplication is the point: the two operations do not
  * share a verdict, so a fixture that gave both gates the same one would let a presenter read the wrong gate and still
- * pass. Inspection is never blocked; execution is blocked by any error. That is the whole design, and a fixture that
- * flattened it would test the presenter against a world the service never produces.
+ * pass. Inspection is never blocked; execution is blocked by any error finding or any failed outcome. That is the whole
+ * design, and a fixture that flattened it would test the presenter against a world the service never produces.
+ *
+ * `outcomes` is stated explicitly rather than left to a default, because it is a required field of the assessment and it
+ * is not decoration: a gate can be blocked by an outcome that produced no finding, and this file has a case that relies
+ * on exactly that. The gaps that only cap the verdict are modelled in `verdict-consistency.test.ts`, where the verdict
+ * itself is under test; this file only needs the dimension that changes the word the presenter prints.
  *
  * The cost is one place that can drift from `buildGates`. The assertion at the end of the exit-status block is what
  * catches it, and it is why that case exists rather than being folded into the one above it.
@@ -149,19 +188,27 @@ function assessment(
     readonly blocking?: readonly AnyDiagnosticFinding[];
     readonly warnings?: readonly AnyDiagnosticFinding[];
     readonly diagnosis?: ProjectDiagnosis;
+    readonly outcomes?: readonly CheckOutcome[];
   } = {},
 ): ProjectAssessment {
   const blocking = options.blocking ?? [];
   const warnings = options.warnings ?? [];
+  const outcomes = options.outcomes ?? [];
+
+  const blockedByEvidence = outcomes.some(
+    (outcome) => outcome.status === CheckStatus.Failed,
+  );
 
   const readinessFor = (operation: QatOperation): OperationReadiness => {
     if (operation === QatOperation.Inspect) {
-      return blocking.length > 0 || warnings.length > 0
+      return blocking.length > 0 || warnings.length > 0 || blockedByEvidence
         ? OperationReadiness.ReadyWithWarnings
         : OperationReadiness.Ready;
     }
 
-    if (blocking.length > 0) return OperationReadiness.Blocked;
+    if (blocking.length > 0 || blockedByEvidence) {
+      return OperationReadiness.Blocked;
+    }
 
     return warnings.length > 0
       ? OperationReadiness.ReadyWithWarnings
@@ -183,6 +230,7 @@ function assessment(
       [QatOperation.Inspect]: gate(QatOperation.Inspect),
       [QatOperation.Execute]: gate(QatOperation.Execute),
     },
+    outcomes,
   };
 }
 
@@ -244,6 +292,17 @@ describe("the summary", () => {
     // The distinction matters: the presenter must not decide anything, so it prints what the gate concluded. A
     // presenter that recomputed this would agree today and diverge the moment a rule changed.
     expect(lines).toContain("result     ready-with-warnings");
+  });
+
+  it("reports a blocked verdict even when there is no finding to explain it", () => {
+    // The reported defect, from the presenter's side. A check failed, the gate is blocked, and the findings block is
+    // empty because the reason lives on the outcome. A report that only printed a verdict alongside a finding would say
+    // `ready` here — which is the failure, not the absence of something to print.
+    const lines = reportLines(assessment({ outcomes: [failedOutcome()] }));
+
+    expect(lines).toContain("result     blocked");
+    expect(lines.filter((line) => line.startsWith("QAT-"))).toStrictEqual([]);
+    expect(lines.at(-1)).toBe("result     blocked");
   });
 
   it("prints the metadata status rather than a version", () => {
@@ -543,6 +602,15 @@ describe("the exit status", () => {
     expect(exitCodeFor(assessment({ blocking: [finding()] }))).toBe(
       ExitCode.InvalidInput,
     );
+  });
+
+  it("is invalid input when the block came from evidence rather than from a finding", () => {
+    // The observed defect's mirror image: the project's shape is fine, a check failed, the gate is blocked. An exit
+    // status derived from the findings list instead of the gate would report this run as successful.
+    const value = assessment({ outcomes: [failedOutcome()] });
+
+    expect(value.gates[QatOperation.Execute].blocking).toStrictEqual([]);
+    expect(exitCodeFor(value)).toBe(ExitCode.InvalidInput);
   });
 
   it("is unaffected by where the run would write", () => {

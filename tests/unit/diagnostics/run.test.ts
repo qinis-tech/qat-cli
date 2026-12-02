@@ -40,7 +40,6 @@
  * runner then reports `Cannot read properties of undefined` from inside itself, which names the runner rather than the
  * fixture. Every fixture below therefore carries `state`, and the fixtures are named for the state they produce.
  */
-
 import { describe, expect, it } from "vitest";
 
 import type { EnvironmentInspection } from "~/config/environment/index.js";
@@ -114,6 +113,7 @@ function problem(
  */
 function fingerprint(outcome: CheckOutcome | undefined): string {
   if (outcome === undefined) return "not reported";
+
   if (
     outcome.status === CheckStatus.Passed ||
     outcome.status === CheckStatus.Skipped
@@ -141,8 +141,14 @@ interface AssessmentSpec {
 /**
  * An assessment built from a value.
  *
- * Deliberately not a mock of the validation layer: the checks read four fields and two gate lists, and a literal that
+ * Deliberately not a mock of the validation layer: the checks read five fields and two gate lists, and a literal that
  * spells those out is a better specification of what a check depends on than a stub that hides them.
+ *
+ * `outcomes` is present and empty on purpose. It is a required member of the assessment, and these fixtures model the
+ * *gates* a check reads rather than the evidence behind them — the dimension that matters here is "does the check read
+ * `gates[operation].blocking` and `gates[operation].warnings`", which an empty outcome list states plainly. A check that
+ * inspected outcomes instead of gates would find none of them and report the wrong status, which the scenario assertions
+ * below catch as a wrong verdict rather than as a missing field.
  */
 function assessment(spec: AssessmentSpec = {}): ProjectAssessment {
   const blocking = spec.blocking ?? [];
@@ -193,6 +199,7 @@ function assessment(spec: AssessmentSpec = {}): ProjectAssessment {
       [QatOperation.Inspect]: gate(QatOperation.Inspect),
       [QatOperation.Execute]: gate(QatOperation.Execute),
     },
+    outcomes: [],
   };
 }
 
@@ -469,6 +476,8 @@ const UNSUPPORTED_NAME: ConfigDiscovery = {
 const MISPLACED: ConfigDiscovery = {
   reason: "CYPRESS_CONFIG_MISPLACED",
   outcome: "warning",
+  // An array, like every other multi-file reason. A project mid-migration can hold more than one stale copy, and the
+  // singular form would have to change the day it does.
   files: [`cypress/${CONFIG_FILE}`],
 };
 
@@ -775,6 +784,7 @@ describe("skipping", () => {
       ...HEALTHY,
       cypressConfiguration: decided(MISSING, VALIDATION_SKIPPED),
     });
+
     const outcome = outcomeOf(report, CheckId.CypressInstalled);
 
     // "Skipped" alone is the least useful word in a report. The sentence names the gate that was not passed.
@@ -1032,6 +1042,7 @@ describe("the environment pair", () => {
         },
       ]),
     });
+
     const unstated = runChecks({
       ...HEALTHY,
       environment: selectedEnvironment([

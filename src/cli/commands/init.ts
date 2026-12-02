@@ -33,6 +33,14 @@
  * In `../output/initialisation.js`, as a pure function over the result. A command that built its own strings would
  * eventually disagree with the report beside it about a label or a blank line, and the disagreement would be invisible
  * until somebody compared two outputs.
+ *
+ * ## Why this command resolves a format and `doctor` does not
+ *
+ * `doctor` has `--format`, so the precedence between it and the program-wide `--json` switch is a three-way decision and
+ * lives in that command's `options.ts`. `init` has no format option: the switch is its only input, so the two cases are
+ * `--json` or nothing and the translation is one expression here. Both commands hand `reportResult` the *format*, never a
+ * boolean — a boolean is a polarity that every layer has to agree on, and this file was the second place that stopped
+ * agreeing.
  */
 import { InitialisationOutcome } from "../../core/application/initialisation.js";
 import { ExitCode } from "../../core/errors/index.js";
@@ -88,20 +96,23 @@ export const initCommand: CommandDefinition = {
     });
 
     // One call. The service judges the project, checks the path, generates, validates and creates; this handler learns
-    // only which of the four outcomes occurred. Passing `options.json` down would hand presentation to a layer that has
-    // no business forming a sentence for a terminal.
+    // only which of the four outcomes occurred. Passing the program switch down would hand presentation to a layer that
+    // has no business forming a sentence for a terminal.
     const result = await application.initialisation.initialise(directory);
 
     reportResult(
       {
-        // The rendered lines are the human answer and are omitted entirely under `--json`, which is what keeps a
-        // redirected stdout parseable.
+        // The rendered lines are the human answer and are omitted entirely under `json`, which is what keeps a redirected
+        // stdout parseable.
         lines: initialisationLines(result),
         // The document is the result itself, wrapped rather than bare, so a later field can be added without changing the
         // shape a consumer parses today — and so an unknown outcome cannot be represented.
         document: { initialisation: result },
       },
-      { json: options.json },
+      // The format, not a boolean. `init` has no `--format`, so the program switch is the only thing that can name one;
+      // the other case is the default the renderer prints as lines. `reportResult` branches on this once and owns the
+      // choice of stream.
+      { format: options.json === true ? "json" : "pretty" },
     );
 
     // The report is the message: a refusal has already printed its codes, its files and its remedies, and the status says

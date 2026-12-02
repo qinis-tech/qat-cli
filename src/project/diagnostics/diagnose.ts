@@ -5,19 +5,22 @@
  * catalogue. No rendering: what a caller does with the findings is the caller's decision, which is
  * what makes the result usable by a report generator as well as by a terminal.
  *
- * ## Two entry points, one builder
+ * ## Three entry points, one read
  *
- * `diagnosisFrom` turns evidence into a diagnosis and touches nothing. `diagnoseProject` reads the
- * tree and then delegates. The split exists because the validation layer assesses the same evidence
- * and must not gather it a second time — two readings of one tree are two readings that can
- * disagree, and the disagreement would surface as a report and a verdict describing different
- * projects.
+ * `diagnosisFrom` turns evidence into a diagnosis and touches nothing. `describeProject` reads the
+ * tree **once** and returns both the evidence and its description. `diagnoseProject` is that
+ * description alone, for a caller that wants nothing else.
+ *
+ * The middle one exists because the validation layer assesses the same evidence and must not gather
+ * it a second time — two readings of one tree are two readings that can disagree, and the
+ * disagreement would surface as a header and a verdict describing different projects. Until this
+ * function existed, the promise was kept only by no caller ever needing both.
  *
  * ## The one condition detection refuses to classify
  *
  * Detection throws when a manifest cannot be read, on the grounds that a broken file is a fault
- * rather than an answer. A diagnosis exists to report faults, so it catches that single case and
- * carries it as a blocking finding. Everything else propagates, because a permission failure or a
+ * rather than an answer. A diagnosis exists to report faults, so this layer catches that single case
+ * and carries it as a blocking finding. Everything else propagates, because a permission failure or a
  * failing disk says nothing about the project.
  */
 import { basename } from "node:path";
@@ -63,6 +66,59 @@ export interface DiagnosticOptions {
 type ProjectManifest = NonNullable<CypressDetection["packages"]["manifest"]>;
 
 /**
+ * What one reading of a directory established.
+ *
+ * A union rather than a diagnosis with a nullable detection, because the two cases are not the same
+ * shape with a gap in it. `described` has evidence worth assessing; `unreadable` has none, and a
+ * caller that tried to assess it would be judging a project nobody described. Making the absence a
+ * distinct member is what forces that decision at the call site instead of leaving it to a `?.`.
+ */
+export type ProjectDescription =
+  | {
+      readonly kind: "described";
+      /** The evidence, for a layer that assesses rather than reports. */
+      readonly detection: CypressDetection;
+      readonly diagnosis: ProjectDiagnosis;
+    }
+  | {
+      readonly kind: "unreadable";
+      /** The whole answer, because there was nothing else to gather. */
+      readonly diagnosis: ProjectDiagnosis;
+    };
+
+/**
+ * Reads the tree once and returns both the evidence and its description.
+ *
+ * The single place that calls the engine for reporting purposes. Everything above this line — the
+ * command, the assessment, the report — takes what this returns rather than reaching for a root and
+ * reading again, which is the only way "one reading of one tree" can be a property of the code rather
+ * than of everybody's discipline.
+ *
+ * Throws only for the failures `unreadableProjectDiagnosis` refuses: a permission error or a failing
+ * disk is not a statement about the project, and neither layer has anything to add about it.
+ */
+export async function describeProject(
+  root: string,
+  options: DiagnosticOptions = {},
+): Promise<ProjectDescription> {
+  const maxDepth = options.maxDepth ?? DEFAULT_MAX_PARENT_DEPTH;
+
+  try {
+    const detection = await detectCypress(root, { maxDepth });
+    return {
+      kind: "described",
+      detection,
+      diagnosis: diagnosisFrom(detection),
+    };
+  } catch (error) {
+    return {
+      kind: "unreadable",
+      diagnosis: unreadableProjectDiagnosis(root, error),
+    };
+  }
+}
+
+/**
  * Builds the diagnosis from a result that already exists.
  *
  * Pure: no I/O, no clock, no cache. Given the same evidence it returns the same diagnosis, which is
@@ -70,8 +126,8 @@ type ProjectManifest = NonNullable<CypressDetection["packages"]["manifest"]>;
  * directory.
  *
  * Exported because a layer above assesses the same evidence and must describe it identically.
- * Re-deriving the diagnosis there would give one project two descriptions, and the second would be
- * the one that lagged.
+ * Re-deriving the diagnosis there would give one project two descriptions, and the second would
+ * be the one that lagged.
  */
 export function diagnosisFrom(detection: CypressDetection): ProjectDiagnosis {
   const facts = factsOf(detection);
@@ -92,18 +148,15 @@ export function diagnosisFrom(detection: CypressDetection): ProjectDiagnosis {
  * an unreadable manifest all come back as findings. It throws only when something outside the
  * project failed — a permission error, a failing disk — because that is not a statement about the
  * project and this layer has nothing to say about it.
+ *
+ * A projection of `describeProject`, deliberately: a caller that also needs the evidence calls that
+ * one instead, so the tree is read once for the command and not once per question.
  */
 export async function diagnoseProject(
   root: string,
   options: DiagnosticOptions = {},
 ): Promise<ProjectDiagnosis> {
-  const maxDepth = options.maxDepth ?? DEFAULT_MAX_PARENT_DEPTH;
-
-  try {
-    return diagnosisFrom(await detectCypress(root, { maxDepth }));
-  } catch (error) {
-    return unreadableProjectDiagnosis(root, error);
-  }
+  return (await describeProject(root, options)).diagnosis;
 }
 
 /**

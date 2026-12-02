@@ -2,28 +2,47 @@
  * Tests for the doctor command's option parsing.
  *
  * The rules under test decide whether a diagnostic run happens at all, so they are asserted here rather than through the
- * handler: a mistyped flag must fail before anything is read, and every rejected value must arrive with the alternatives
- * that would have been accepted.
+ * handler: a mistyped flag must fail before anything is read, and every rejected value must arrive with the alternatives that
+ * would have been accepted.
  *
- * Two invariants run through the file:
+ * Three invariants run through the file:
  *
  *   • the parser *aggregates* — five bad options produce one error carrying five issues, not five runs of the command;
- *   • the category vocabulary is the engine's, read from `CheckCategory` rather than restated, so a test cannot pass
- *     while the command advertises a category the catalogue has never heard of.
+ *   • the category vocabulary is the engine's, read from `CheckCategory` rather than restated, so a test cannot pass while the
+ *     command advertises a category the catalogue has never heard of;
+ *   • an absent option stays absent — for the two selections. `environment` and `directory` are optional by policy: a run may
+ *     legitimately name neither, and the resolver downstream applies its own precedence.
+ *
+ * ## Where the format decision lives, and why this file now asserts it
+ *
+ * Format can arrive two ways: `--format` belongs to this command, `--json` belongs to the program. This function is the only
+ * one that receives **both**, so it is the only one that can apply the precedence — an explicit format wins, and the switch
+ * applies only when nothing was named.
+ *
+ * An earlier revision left an absent format absent, on the argument that the command would resolve it. The command could not:
+ * it had to reconstruct the pair from a validated value and a global flag, and the flag was lost. `qat doctor --json` printed
+ * the human report for an entire revision while `--help` advertised the switch.
+ *
+ * Two consequences for this file:
+ *
+ *   • `format` is total on `DoctorOptions`, and the default case asserts `"pretty"` rather than asserting absence. Absence was
+ *     the design that failed, so it cannot be the expectation that guards it.
+ *   • the precedence cases live here, because this is where the decision is made. `handler.test.ts` asserts that the answer was
+ *     forwarded, not what it is.
  *
  * ## Why every case goes through a helper
  *
- * `no-conditional-expect` forbids an expectation under an `if` or inside a `catch`, and the obvious alternatives are
- * worse: a non-null assertion hides a real `undefined`, and an `as` cast that claims to remove one does not. So the
- * helpers below do the narrowing by *throwing* — a failure in the setup is a failed test with a clear message — and
- * every expectation sits unconditionally at the top level of its case.
+ * `no-conditional-expect` forbids an expectation under an `if` or inside a `catch`, and the obvious alternatives are worse: a
+ * non-null assertion hides a real `undefined`, and an `as` cast that claims to remove one does not. So the helpers below do the
+ * narrowing by *throwing* — a failure in the setup is a failed test with a clear message — and every expectation sits
+ * unconditionally at the top level of its case.
  *
  * ## Why the two types are derived, not imported
  *
- * `options.ts` exports `RawDoctorOptions`, `parseDoctorOptions`, `validateDoctorOptions` and `DoctorOptionError`. It does
- * not export a name for the *parsed* shape, and inventing one here would be a second definition of a type the module
- * already owns. Reading it off the function — and the issue shape off the error that carries them — means this file
- * cannot drift from the module even if the internal names change.
+ * `options.ts` exports `RawDoctorOptions`, `parseDoctorOptions`, `validateDoctorOptions` and `DoctorOptionError`. It does not
+ * export a name for the *parsed* shape, and inventing one here would be a second definition of a type the module already owns.
+ * Reading it off the function — and the issue shape off the error that carries them — means this file cannot drift from the
+ * module even if the internal names change.
  */
 import { describe, expect, it } from "vitest";
 
@@ -34,6 +53,7 @@ import {
   type RawDoctorOptions,
 } from "~/cli/commands/doctor/options.js";
 import { CheckCategory } from "~/core/application/checks.js";
+import { InvalidArgumentError } from "~/core/errors/index.js";
 
 /** The parsed options, taken from the function that produces them. */
 type DoctorOptions = ReturnType<typeof parseDoctorOptions>;
@@ -47,10 +67,10 @@ const CATEGORIES = Object.values(CheckCategory);
 /**
  * The category at `index`, proved present.
  *
- * `CATEGORIES[index]` is `CheckCategory | undefined` under `noUncheckedIndexedAccess`, and the two tempting ways to
- * silence that are both wrong here: `!` would turn a catalogue change into a confusing runtime failure inside an
- * expectation, and `as` does not narrow at all. Throwing names the real problem — "the catalogue has fewer categories
- * than this test assumes" — which is a setup defect, not a product one.
+ * `CATEGORIES[index]` is `CheckCategory | undefined` under `noUncheckedIndexedAccess`, and the two tempting ways to silence
+ * that are both wrong here: `!` would turn a catalogue change into a confusing runtime failure inside an expectation, and `as`
+ * does not narrow at all. Throwing names the real problem — "the catalogue has fewer categories than this test assumes" —
+ * which is a setup defect, not a product one.
  */
 function categoryAt(index: number): (typeof CATEGORIES)[number] {
   const value = CATEGORIES[index];
@@ -124,21 +144,31 @@ function requireIssues(raw: RawDoctorOptions): readonly DoctorOptionIssue[] {
 
 describe("parseDoctorOptions", () => {
   describe("defaults", () => {
-    it("resolves every absent option without inventing one", () => {
+    it("resolves what the user supplied and invents nothing else", () => {
       const options = parseDoctorOptions({});
 
+      // The two options with a documented default *inside the command*: every category runs, and strictness is off.
       expect(options.categories).toStrictEqual(CATEGORIES);
-      expect(options.format).toBe("pretty");
       expect(options.strict).toBe(false);
     });
 
-    it("omits optional properties rather than setting them to undefined", () => {
+    it("omits the two selections rather than setting them to undefined", () => {
       const options = parseDoctorOptions({});
 
-      // Meaningful under `exactOptionalPropertyTypes`: "absent" and "present but undefined" are different facts, and
-      // the handler is entitled to rely on absence.
+      // Meaningful under `exactOptionalPropertyTypes`: "absent" and "present but undefined" are different facts, and the
+      // resolver downstream is entitled to rely on absence to mean "the user named nothing".
       expect(Object.hasOwn(options, "environment")).toBe(false);
       expect(Object.hasOwn(options, "directory")).toBe(false);
+    });
+
+    it("resolves the format to pretty when nothing named one", () => {
+      // The field is total, and this is the case that says so. It used to assert *absence* — the design in which the command
+      // had to resolve the format itself — and that design is what made `--json` unreachable: the state it depended on was
+      // consumed before the command could read it.
+      //
+      // A test asserting absence here would be green while the command printed human output to a pipeline, which is exactly
+      // what it was.
+      expect(parseDoctorOptions({}).format).toBe("pretty");
     });
 
     it("returns a frozen value, so a handler cannot adjust a validated request", () => {
@@ -152,6 +182,66 @@ describe("parseDoctorOptions", () => {
       };
 
       expect(parseDoctorOptions(raw)).toStrictEqual(parseDoctorOptions(raw));
+    });
+  });
+
+  describe("format", () => {
+    it("accepts json", () => {
+      expect(parseDoctorOptions({ format: "json" }).format).toBe("json");
+    });
+
+    it("accepts pretty", () => {
+      expect(parseDoctorOptions({ format: "pretty" }).format).toBe("pretty");
+    });
+
+    it("takes the program-wide switch when no format was named", () => {
+      // The precedence rule, stated where it is decided. `--json` never reaches `commandOptions` — it is a program option —
+      // so it can only arrive here as `raw.json`, and this is the assertion whose absence let the switch do nothing.
+      expect(parseDoctorOptions({ json: true }).format).toBe("json");
+    });
+
+    it("lets an explicit format override the program-wide switch", () => {
+      // The more specific request wins. The reverse would make `--format pretty --json` silently ignore the format.
+      expect(parseDoctorOptions({ format: "pretty", json: true }).format).toBe(
+        "pretty",
+      );
+    });
+
+    it("takes the explicit format even when the switch is off", () => {
+      // The mirror of the case above, and worth its own line: without it, an implementation that returned `"json"` whenever
+      // *either* input asked for it would pass every assertion above.
+      expect(parseDoctorOptions({ format: "json", json: false }).format).toBe(
+        "json",
+      );
+    });
+
+    it("rejects an unknown format and names the alternatives", () => {
+      const issue = firstIssue({ format: "yaml" });
+
+      expect(issue.option).toBe("format");
+      expect(issue.hint).toContain("pretty");
+      expect(issue.hint).toContain("json");
+    });
+
+    it("rejects a blank value rather than silently falling back", () => {
+      // Falling back here would print human-readable output to somebody who asked for JSON.
+      expect(() => parseDoctorOptions({ format: "  " })).toThrow(
+        DoctorOptionError,
+      );
+    });
+
+    it("does not let the program switch rescue a blank format", () => {
+      // A blank `--format` is a mistake even when `--json` was also given: the user typed something, and it is unusable.
+      // Treating it as absent would make a typo behave as a valid request for a different format.
+      expect(() => parseDoctorOptions({ format: "  ", json: true })).toThrow(
+        DoctorOptionError,
+      );
+    });
+
+    it("is case-sensitive, so help text and accepted values cannot diverge", () => {
+      expect(() => parseDoctorOptions({ format: "JSON" })).toThrow(
+        DoctorOptionError,
+      );
     });
   });
 
@@ -179,7 +269,7 @@ describe("parseDoctorOptions", () => {
 
     it("trims surrounding whitespace around each value", () => {
       expect(
-        parseDoctorOptions({ category: [`  ${FIRST_CATEGORY}  `] }).categories,
+        parseDoctorOptions({ category: `  ${FIRST_CATEGORY}  ` }).categories,
       ).toStrictEqual([FIRST_CATEGORY]);
     });
 
@@ -226,37 +316,6 @@ describe("parseDoctorOptions", () => {
     });
   });
 
-  describe("format", () => {
-    it("defaults to pretty", () => {
-      expect(parseDoctorOptions({}).format).toBe("pretty");
-    });
-
-    it("accepts json", () => {
-      expect(parseDoctorOptions({ format: "json" }).format).toBe("json");
-    });
-
-    it("rejects an unknown format and names the alternatives", () => {
-      const issue = firstIssue({ format: "yaml" });
-
-      expect(issue.option).toBe("format");
-      expect(issue.hint).toContain("pretty");
-      expect(issue.hint).toContain("json");
-    });
-
-    it("rejects a blank value rather than silently falling back", () => {
-      // Falling back here would print human-readable output to somebody who asked for JSON.
-      expect(() => parseDoctorOptions({ format: "  " })).toThrow(
-        DoctorOptionError,
-      );
-    });
-
-    it("is case-sensitive, so help text and accepted values cannot diverge", () => {
-      expect(() => parseDoctorOptions({ format: "JSON" })).toThrow(
-        DoctorOptionError,
-      );
-    });
-  });
-
   describe("environment", () => {
     it("is absent when not supplied", () => {
       expect(Object.hasOwn(parseDoctorOptions({}), "environment")).toBe(false);
@@ -269,8 +328,8 @@ describe("parseDoctorOptions", () => {
     });
 
     it("rejects a blank name, because that is not 'unset'", () => {
-      // A present-but-empty selection must not fall through to the configured default: that is how a run ends up
-      // against an environment nobody chose.
+      // A present-but-empty selection must not fall through to the configured default: that is how a run ends up against an
+      // environment nobody chose.
       expect(() => parseDoctorOptions({ env: "   " })).toThrow(
         DoctorOptionError,
       );
@@ -336,8 +395,8 @@ describe("parseDoctorOptions", () => {
     });
 
     it("does not check existence: that is a filesystem question, and this module is pure", () => {
-      // A path that does not exist is legal *input*; the resolver refuses it later, once, with a message that can name
-      // which of the three sources it came from.
+      // A path that does not exist is legal *input*; the resolver refuses it later, once, with a message that can name which
+      // of the three sources it came from.
       expect(
         parseDoctorOptions({ directory: "/definitely/not/here" }).directory,
       ).toBe("/definitely/not/here");
@@ -375,8 +434,21 @@ describe("validateDoctorOptions", () => {
 });
 
 describe("DoctorOptionError", () => {
-  it("carries a code the bootstrap can map to a usage exit", () => {
-    expect(captureError({ format: "yaml" }).code).toBe("QAT-CLI-USAGE");
+  it("belongs to the category the bootstrap maps to a usage exit", () => {
+    // The assertion that matters is the *class*: the exit status is derived from the error's category, so an error outside
+    // the invalid-argument family lands on the internal-defect code. That is precisely what happened when this class carried
+    // a private `QAT-CLI-USAGE` marker instead: `qat doctor ""` exited 4 while `qat --nope` exited 2, for the same kind of
+    // mistake.
+    expect(captureError({ format: "yaml" })).toBeInstanceOf(
+      InvalidArgumentError,
+    );
+  });
+
+  it("carries the code a script matches on", () => {
+    // The literal, not a derived value: this is the identifier a caller greps for in CI logs, and `--log-level verbose` — a
+    // program-level usage error — renders the same one. Two codes for one class of failure would mean a script had to know
+    // which layer refused it.
+    expect(captureError({ format: "yaml" }).code).toBe("QAT1001");
   });
 
   it("joins the issues into a message, so a caught error still reads as one sentence", () => {

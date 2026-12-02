@@ -111,6 +111,10 @@ function diagnosis(): ProjectDiagnosis {
  * Inspection is never blocked — reporting the blockers is what it is for — so a fixture that gave both gates the same
  * readiness would let a service read the inspection gate and still look correct. That is the failure this shape exists
  * to prevent, and it costs one ternary.
+ *
+ * `outcomes` is present and empty: it is a required member of the assessment, and this fixture models the *gates* the
+ * service reads rather than the evidence behind them. A service that inspected outcomes instead of gates would find
+ * none and take the wrong branch, which the ordering assertions below would catch as a wrong call list.
  */
 function assessment(
   blocking: readonly AnyDiagnosticFinding[] = [],
@@ -141,6 +145,7 @@ function assessment(
       [QatOperation.Inspect]: gate(QatOperation.Inspect),
       [QatOperation.Execute]: gate(QatOperation.Execute),
     },
+    outcomes: [],
   };
 }
 

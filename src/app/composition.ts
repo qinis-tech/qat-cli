@@ -648,6 +648,10 @@ export function createApplication(
    * The promise is cached rather than the value, so two callers starting at once share one read instead of racing. A
    * *rejected* read is evicted rather than cached: a filesystem that refused once may answer on a retry, and a memo that
    * remembers a failure turns one bad moment into a permanently broken application.
+   *
+   * What this memo *cannot* serve is an assessment judged against a run's outcomes: the outcome set is not part of the key,
+   * and adding it would make the memo a cache of one entry per check combination. That case is served by
+   * `assessmentAgainst` below.
    */
   const assessments = new Map<string, Promise<ProjectAssessment>>();
 
@@ -665,6 +669,38 @@ export function createApplication(
     assessments.set(root, pending);
 
     return pending;
+  }
+
+  /**
+   * The assessment with a run's outcomes folded into its gates.
+   *
+   * This is the function the verdict depends on, and its absence was visible from the outside: a project whose shape is
+   * perfect but whose interpreter is unsupported reported `ready` — because the gate had only ever seen the shape — while
+   * the exit status, derived from the outcomes, said otherwise. Two layers describing different runs.
+   *
+   * `assessProject` accepts the outcomes and hands them to the gate builder, so the execute gate judges both bodies of
+   * evidence. The configuration is re-attached afterwards, because `assessProject` knows nothing about it and a report that
+   * lost its output block would be a regression in the same edge.
+   *
+   * **Known cost, named rather than hidden.** `assessProject` runs detection a second time, so a doctor run reads the tree
+   * twice. That is one small project, once per invocation, and it is the price of not having a detection-cached assessment
+   * facade yet. The fix is to have `assessmentFor` cache the `CypressDetection` and expose an `assessAgainst(detection,
+   * outcomes)`, at which point this function becomes pure and the second read disappears. Doing it here instead would mean
+   * rebuilding gates in the composition root, which is the one thing this file must never do.
+   */
+  function assessmentAgainst(
+    root: string,
+    outcomes: CheckFacts extends never
+      ? never
+      : Parameters<typeof assessProject>[1] extends infer O
+        ? O extends { readonly outcomes?: infer U }
+          ? U
+          : never
+        : never,
+  ): Promise<ProjectAssessment> {
+    return assessProject(root, { outcomes }).then((assessment) =>
+      withConfiguration(root, assessment),
+    );
   }
 
   const discovery: ProjectDiscovery = {
@@ -742,6 +778,13 @@ export function createApplication(
    * Annotated rather than inlined at the call, so a member missing from this object — or a collector whose type drifted —
    * is reported here, on the line that supplies it, instead of one layer away as "an error typed value" at the call into
    * `runChecks`.
+   *
+   * **The empty `collectors` is the remaining wiring debt, and it is not cosmetic.** Until those entries exist, every check
+   * whose `requires` names a group this gatherer cannot supply is planned as `evidence-not-gathered` — twelve skips on a
+   * clean project, reported honestly and uselessly. The moment the first collector lands, add the coverage assertion beside
+   * this object so an unwired key fails at startup rather than as a skip:
+   *
+   *     assertEvidenceCoverage(CHECKS, new Map(Object.entries(factSources.collectors)));
    */
   const factSources: DoctorFactSources = {
     runtime,
@@ -753,9 +796,9 @@ export function createApplication(
   /**
    * Running the health catalogue against a project.
    *
-   * Five steps in a fixed order, which is why they are one member rather than five:
+   * Six steps in a fixed order, which is why they are one member rather than six:
    *
-   * 1. **Assess** — through the memo, so the evidence the catalogue reads is the same value the report prints.
+   * 1. **Shape** — through the memo, so the evidence the catalogue reads is the same value the report prints.
    * 2. **Gather** — the only asynchronous part, and it happens once: every check then reads one set of values, so two
    *    checks cannot form different opinions about what is installed, what a file contains or whether a directory can be
    *    written.
@@ -763,7 +806,10 @@ export function createApplication(
    *    `runChecks`, and so does the cancellation signal: the engine decides when a check has had enough time and when to
    *    stop, and a caller that passed its own timeouts would be a second policy.
    * 4. **Aggregate** — one producer of the counts, so a summary cannot drift from the outcomes it describes.
-   * 5. **Decide** — `blocksRun` adds this run's strictness to the ordinary "did anything fail" question.
+   * 5. **Assess again, against the outcomes** — the step that was missing. The execute gate is what both the printed
+   *    verdict and the exit status derive from, and a gate built before the checks ran can only judge the project's shape.
+   *    A clean project on an unsupported interpreter therefore said `ready` over a failed check, and the process exited 2.
+   * 6. **Decide** — `blocksRun` adds this run's strictness to the ordinary "did anything fail" question.
    *
    * The gatherer receives the sources it needs rather than the assembled application: the application object does not
    * exist yet at this point in the function, and passing it would make the gatherer depend on a type whose only purpose is
@@ -772,14 +818,14 @@ export function createApplication(
    */
   const doctor: DoctorService = {
     async run(request) {
-      const assessment = await assessmentFor(request.root);
+      const shape = await assessmentFor(request.root);
 
       // Annotated for the same reason `factSources` is: if the gatherer's promise resolves to an unresolved type, the
       // failure is reported here rather than at the call into `runChecks`, which would say only that it received one.
       const facts: CheckFacts = await gatherDoctorFacts(
         factSources,
         request.root,
-        assessment,
+        shape,
       );
 
       const report = runChecks(facts, {
@@ -792,6 +838,10 @@ export function createApplication(
       });
 
       const summary = summarise(report.outcomes);
+
+      // The verdict, from the same tree read *plus* what the checks learned. This is the line whose absence produced a
+      // report claiming `ready` while the exit status said 2.
+      const assessment = await assessmentAgainst(request.root, report.outcomes);
 
       return {
         assessment,

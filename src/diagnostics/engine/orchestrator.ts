@@ -43,7 +43,9 @@ import type { CheckFacts } from "../checks/contracts.js";
 
 import type {
   DiagnosticCheck,
+  PlanDefect,
   PlannedCheck,
+  PlannedSkipReason,
   TimeoutPolicy,
 } from "./contracts.js";
 import { planExecution } from "./plan.js";
@@ -67,6 +69,11 @@ import {
  * stream. `DoctorReport` is `{ outcomes }` and nothing else; session identity
  * belongs to whatever persists a run, and strictness is a command decision applied
  * through `isBlocked()` at the call site.
+ *
+ * The plan's `requiredEvidence` is not read here either. It is there for the
+ * composition step that asserts coverage, because a filtered run must not be
+ * refused for a collector it will never use — and by the time this function is
+ * called, the facts are already gathered.
  */
 export interface RunDiagnosticsOptions {
   /** The registered checks. Category filtering happens in the planner, not here. */
@@ -87,17 +94,13 @@ export interface RunDiagnosticsOptions {
  * Thrown when the catalogue contradicts itself: a precondition that is not
  * registered, or one declared after the check that waits on it.
  *
- * Carries the offending pair rather than only a rendered sentence, so a test can
- * assert on the ids and a developer can fix both halves in one edit.
+ * Carries the planner's own `PlanDefect` rather than a structural duplicate of it,
+ * so a field added to the defect — a third kind, an index — reaches this message
+ * without an edit here. It also means a test can assert on the ids and a developer
+ * can fix both halves in one edit.
  */
 export class DiagnosticCatalogueError extends Error {
-  constructor(
-    readonly defect: {
-      readonly kind: string;
-      readonly checkId: CheckId;
-      readonly precondition: CheckId;
-    },
-  ) {
+  constructor(readonly defect: PlanDefect) {
     super(
       defect.kind === "precondition-unknown"
         ? `${defect.checkId} declares ${defect.precondition} as its precondition, but no such check is registered.`
@@ -131,11 +134,17 @@ export function runDiagnostics(options: RunDiagnosticsOptions): DoctorReport {
   const outcomes: CheckOutcome[] = [];
 
   /**
-   * Whether each already-concluded check produced a verdict.
+   * Whether each already-concluded check produced a verdict, and why not when it
+   * did not.
    *
    * Kept beside the outcomes rather than re-derived from them: the lookup is O(1),
    * and scanning the outcome list once per check would make a ten-check run
    * quadratic for no benefit at all.
+   *
+   * The `notRun` field is what lets a dependent say *why* its precondition produced
+   * nothing. Without it every cascade reads "did not produce a verdict", which is
+   * true and unhelpful: a check filtered out by `--category` did not fail, and a
+   * reader told otherwise goes looking for a problem that does not exist.
    */
   const verdicts = new Map<CheckId, CheckVerdict>();
 
@@ -145,8 +154,17 @@ export function runDiagnostics(options: RunDiagnosticsOptions): DoctorReport {
       // evidence nobody gathered. It still appears in the report: a report that
       // silently omits what it did not do cannot be audited, and "we didn't look"
       // is precisely the fact a reader needs.
+      //
+      // `planned.skip` is typed `PlannedSkipReason | undefined` because `action` is
+      // a union field rather than a discriminant, so the branch does not narrow it
+      // away. The contract says the reason is present when the action is `skip`;
+      // `CheckVerdict` accepts `undefined` for exactly this reason, and reading it
+      // defensively costs nothing and invents no cast.
       outcomes.push(skipFromPlan({ planned }));
-      verdicts.set(planned.check.id, { satisfied: false });
+      verdicts.set(planned.check.id, {
+        satisfied: false,
+        notRun: planned.skip,
+      });
       continue;
     }
 
@@ -156,7 +174,9 @@ export function runDiagnostics(options: RunDiagnosticsOptions): DoctorReport {
       // A precondition that produced no verdict is not a verdict we may give.
       // Reporting a consequence as a second problem hides the cause, and the
       // reader ends up fixing the wrong thing.
-      outcomes.push(preconditionSkip(planned.check, blocker));
+      outcomes.push(
+        preconditionSkip(planned.check, blocker.id, blocker.notRun),
+      );
       verdicts.set(planned.check.id, { satisfied: false });
       continue;
     }
@@ -210,9 +230,21 @@ function isRunnable(planned: PlannedCheck): planned is RunnablePlannedCheck {
  * not locate a configuration must not let a validity check proceed to invent a
  * verdict about a file that was never found. `skipped` is likewise unsatisfied,
  * for the same reason — nothing was observed.
+ *
+ * `notRun` is the plan's own reason for why the check never ran, rather than a
+ * parallel vocabulary: the cascade's sentence is built from it, so a new plan skip
+ * kind produces an accurate dependent message without touching this file.
+ *
+ * `| undefined` is written out deliberately. This type never crosses a boundary —
+ * it is built here, read here, and consulted only through `?.` — so "absent" and
+ * "present but undefined" are the same fact. Saying so explicitly is what
+ * `exactOptionalPropertyTypes` asks an author to do; the alternative is a
+ * conditional spread at every assignment, defending a distinction nothing can
+ * observe.
  */
 interface CheckVerdict {
   readonly satisfied: boolean;
+  readonly notRun?: PlannedSkipReason | undefined;
 }
 
 function verdictOf(outcome: CheckOutcome): CheckVerdict {
@@ -229,18 +261,31 @@ function verdictOf(outcome: CheckOutcome): CheckVerdict {
  * `CheckDefinition` allows one precondition rather than a set, and declaration
  * order guarantees it has already been concluded — so this is a map lookup, not a
  * graph walk.
+ *
+ * Returns the reason as well as the id, because the dependent's explanation needs
+ * to know *why* there was nothing to build on, and looking it up a second time
+ * would be a second chance to miss.
+ *
+ * `notRun` is `| undefined` for the same reason as `CheckVerdict`'s: the value is
+ * consumed by `preconditionSkip`, whose parameter is already explicitly
+ * possibly-undefined, and a check that ran and failed legitimately has no plan
+ * reason to report.
  */
 function unsatisfiedPrecondition(
   check: DiagnosticCheck,
   verdicts: ReadonlyMap<CheckId, CheckVerdict>,
-): CheckId | undefined {
+):
+  | { readonly id: CheckId; readonly notRun?: PlannedSkipReason | undefined }
+  | undefined {
   const { precondition } = check;
 
   if (precondition === undefined) return undefined;
 
-  return verdicts.get(precondition)?.satisfied === true
-    ? undefined
-    : precondition;
+  const verdict = verdicts.get(precondition);
+
+  if (verdict?.satisfied === true) return undefined;
+
+  return { id: precondition, notRun: verdict?.notRun };
 }
 
 /**
@@ -250,13 +295,23 @@ function unsatisfiedPrecondition(
  * which single upstream problem to fix first, and it tells anyone reading a stored
  * report that QAT never observed the thing this check was supposed to judge.
  *
- * `precondition-failed` rather than `input-unavailable`, because this is a fact
- * about the *project* — the question is unanswerable until something else is fixed
- * — which is exactly the distinction the two skip reasons encode.
+ * The sentence continues with *why* the precondition produced nothing, because the
+ * causes send the reader to different places:
+ *
+ *   filtered out by --category   widen the selection
+ *   disabled                     find out who disabled it and why
+ *   no evidence gathered         a defect in the assembly, not in the project
+ *   (concluded, did not pass)    fix the upstream condition the report already names
+ *
+ * `precondition-failed` rather than `input-unavailable` throughout, because every
+ * one of these is a fact about the *project* — the question is unanswerable until
+ * something else is fixed — which is exactly the distinction the two skip reasons
+ * encode. The nuance lives in the sentence, where a reader can use it.
  */
 function preconditionSkip(
   check: DiagnosticCheck,
   precondition: CheckId,
+  notRun: PlannedSkipReason | undefined,
 ): CheckOutcome {
   return {
     check: check.id,
@@ -264,8 +319,26 @@ function preconditionSkip(
     severity: check.severity,
     status: CheckStatus.Skipped,
     reason: CheckSkipReason.PreconditionFailed,
-    explanation: `Skipped because ${precondition} did not produce a verdict.`,
+    explanation: `Skipped because ${precondition} ${whyNoVerdict(notRun)}`,
   };
+}
+
+/** The tail of a dependent's explanation, derived from the plan's own reason. */
+function whyNoVerdict(notRun: PlannedSkipReason | undefined): string {
+  if (notRun === undefined) {
+    // The check ran and did not pass, or skipped for a reason of its own. The
+    // report already names that condition, so this only has to point at it.
+    return "did not produce a verdict.";
+  }
+
+  switch (notRun.kind) {
+    case "filtered":
+      return "was filtered out by --category.";
+    case "disabled":
+      return `is disabled (${notRun.by}).`;
+    case "evidence-not-gathered":
+      return `could not run, because no ${notRun.group} evidence was gathered.`;
+  }
 }
 
 /* -------------------------------------------------------------------------- */

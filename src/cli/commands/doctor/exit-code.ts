@@ -1,45 +1,69 @@
+import { OperationReadiness } from "../../../core/application/validation.js";
 import { ExitCode } from "../../../core/errors/index.js";
 
-/** The two facts a finished run produces that decide its status. */
+/**
+ * The two facts a finished run produces, and they answer different questions.
+ *
+ * `verdict` is how the report describes the project — strict-free, because the terminal output and the
+ * JSON document must read identically with and without `--strict`. Only the status moves.
+ *
+ * `blocking` is whether this process should fail — strict already applied, by the layer that owns that
+ * opinion (`blocksRun`, which adds strictness to `isBlocked` and never re-derives it). Passing
+ * `strict` here instead would give the product a second place where "warnings are unacceptable" is
+ * written down.
+ *
+ * Keeping them apart is what lets this module notice when they contradict each other. Merging them
+ * would have hidden the one defect worth catching.
+ */
 export interface DoctorRunStatusInput {
-  /** Whether the run should stop the caller, strict mode already applied. */
+  /** How the report describes the run. Strict-free, so the document is stable under `--strict`. */
+  readonly verdict: OperationReadiness;
+  /** Whether the run stops the caller, strict mode already applied. */
   readonly blocking: boolean;
-  /** What the assessment gate alone would have produced. */
-  readonly assessmentCode: ExitCode;
 }
 
 /**
- * Codes a diagnostic run can be *handed* but can never legitimately *produce*.
+ * The verdict values this build understands.
  *
- * `Internal`: QAT itself failed. It is the one code that outranks a blocked verdict, because rebadging it as "invalid
- * input" sends the reader to fix a project that was never at fault and hides a bug report.
- *
- * `TestsFailed`: a suite executed and something in it failed. A health check never executes anything, so an assessment
- * that reports it is a defect in this program rather than a fact about a project — and passing it through would tell a CI
- * job that the repository's tests failed when no test ran.
+ * A runtime check against a closed union, because the union is a compile-time promise and this is the
+ * boundary where a promise becomes an exit status. A verdict arriving from persisted data, a future
+ * release, or a mapper that returned `undefined` must land on `Internal` rather than fall through to
+ * `Success` — a status of zero is the one wrong answer a failing program must never give.
  */
-function isUnrepresentable(code: ExitCode): boolean {
-  return code === ExitCode.Internal || code === ExitCode.TestsFailed;
-}
+const KNOWN_VERDICTS: ReadonlySet<string> = new Set([
+  OperationReadiness.Ready,
+  OperationReadiness.ReadyWithWarnings,
+  OperationReadiness.Blocked,
+]);
 
 /**
  * Decides the exit status of a completed diagnostic run.
  *
- * Three rules, and each is a decision that used to live inside the handler as a ternary nobody could test:
+ * Three rules, each a decision that used to live inside the handler as a ternary nobody could test:
  *
- *   1. an unrepresentable assessment code lands on `Internal`. `exitCodeFor` is typed `ExitCode`, so this branch is
- *      reachable in principle even though the current mapper never produces it — and "in principle" is how a code that
- *      must never be emitted gets emitted.
- *   2. a blocked run exits with the invalid-input code. A project that cannot be used as it stands is exactly what
- *      category 2 covers: the inputs — arguments, project, configuration — do not make sense.
- *   3. otherwise the assessment's code stands, unchanged. This layer explains the verdict; it does not reword the reason
- *      for it.
+ *   1. **Inconsistency is an internal defect.** A verdict of `blocked` with `blocking: false` means
+ *      two layers disagree about whether the project may run, and there is no way to pick a winner
+ *      from here. It becomes `Internal` — QAT's fault, reported as QAT's fault, never rebadged as a
+ *      fact about the project. The reverse pairing is legitimate: under `--strict` a
+ *      `ready-with-warnings` run blocks, which is exactly the flag doing its job.
+ *   2. **A blocked run exits with the invalid-input code.** A project that cannot be used as it
+ *      stands is what that category covers: the inputs — arguments, project, configuration — do not
+ *      make sense.
+ *   3. **Otherwise the run succeeded**, including `ready-with-warnings`. Advice is advice until the
+ *      caller asks for strictness, and the caller has already been asked by the time `blocking` is
+ *      computed.
  *
- * Pure, total over `ExitCode`, and deliberately ignorant of *why* anything blocked: the report has already described
- * that, and the status exists only to say whether a caller should stop.
+ * Pure, and total over the values it can receive. It emits only three codes — `Success`,
+ * `InvalidInput`, `Internal` — so `TestsFailed` and a rebadged `Internal` are not expressible from
+ * here rather than merely filtered out. That is the structural version of the guarantee the previous
+ * revision enforced with a helper.
  */
 export function exitCodeForDoctorRun(input: DoctorRunStatusInput): ExitCode {
-  if (isUnrepresentable(input.assessmentCode)) return ExitCode.Internal;
+  if (!KNOWN_VERDICTS.has(input.verdict)) return ExitCode.Internal;
 
-  return input.blocking ? ExitCode.InvalidInput : input.assessmentCode;
+  if (input.verdict === OperationReadiness.Blocked && !input.blocking) {
+    return ExitCode.Internal;
+  }
+
+  return input.blocking ? ExitCode.InvalidInput : ExitCode.Success;
 }
