@@ -49,6 +49,9 @@ export type TestStatus = (typeof TestStatus)[keyof typeof TestStatus];
  * A closed set rather than a boolean: interactive mode is a development affordance that
  * must never be reachable from CI, and naming the states makes that explicit at every
  * call site rather than implicit in a `false`.
+ *
+ * The framework's own spelling for interactive mode (`--headed`, a windowed browser) is an
+ * adapter concern: this vocabulary names the intent, not the flag.
  */
 export const ExecutionMode = {
   Headless: "headless",
@@ -58,18 +61,44 @@ export const ExecutionMode = {
 export type ExecutionMode = (typeof ExecutionMode)[keyof typeof ExecutionMode];
 
 /**
+ * Every mode, in the order help text should present them.
+ *
+ * Derived from the constant rather than from `Object.keys`, so the order is a decision
+ * instead of an accident of declaration order. Validation and help text share this list;
+ * a mode added to `ExecutionMode` without being added here is caught by a test that
+ * compares both lengths.
+ */
+export const EXECUTION_MODES = [
+  ExecutionMode.Headless,
+  ExecutionMode.Interactive,
+] as const satisfies readonly ExecutionMode[];
+
+/**
  * What to run.
  *
  * A discriminated union rather than `{ suite?: string; spec?: string }`, so an exhaustive
  * `switch` catches a new selection kind at compile time instead of silently matching no
  * branch and running nothing.
+ *
+ * `specs` exists because a selection may name several specifications in one run – the
+ * formats a command line can carry are not limited to one. It is a separate member rather
+ * than `specPattern` widened to an array, so a consumer that only handles single
+ * selections fails to compile instead of quietly running the first entry.
  */
 export type SpecSelection =
   | { readonly kind: "all" }
   | { readonly kind: "suite"; readonly suite: string }
-  | { readonly kind: "spec"; readonly specPattern: string };
+  | { readonly kind: "spec"; readonly specPattern: string }
+  | { readonly kind: "specs"; readonly specPatterns: readonly string[] };
 
-/** Knobs that affect how a run executes, independent of what it executes. */
+/**
+ * Knobs that affect how a run executes, independent of what it executes.
+ *
+ * Nothing framework-specific appears here. Where a framework needs a flag, a configuration
+ * file path or an approved argument list, that belongs to the adapter's own validated
+ * input: pushing `--reporter` or a `cypress.config.ts` path into the shared vocabulary
+ * would make every future adapter read a Cypress-shaped type.
+ */
 export interface ExecutionOptions {
   /** Wall-clock limit for the whole run, including adapter startup. */
   readonly timeoutMs: number;
@@ -82,6 +111,21 @@ export interface ExecutionOptions {
    * data. Opting in should be a visible decision rather than an inherited default.
    */
   readonly collectEvidence: boolean;
+  /**
+   * Report every failure rather than stopping at the first.
+   *
+   * Optional so an existing caller keeps compiling; absence means the execution layer
+   * applies its documented default, which is to keep going and report everything found.
+   */
+  readonly failFast?: boolean;
+  /**
+   * How long to wait between asking the framework to stop and forcing it to stop.
+   *
+   * Part of the request rather than of the process adapter's constants, because "nine
+   * hundred seconds, then ten seconds of grace" is one budget with two halves, and a
+   * caller that shortens one usually wants to shorten both.
+   */
+  readonly terminationGraceMs?: number;
 }
 
 /* -------------------------------------------------------------------------- */

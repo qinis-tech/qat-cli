@@ -110,6 +110,29 @@
  * this is the least disruptive place for it to live in the meantime — and it is the only place it appears, which is what
  * makes the substitution below a single decision.
  *
+ * ## Where the execution request contract is composed, and why not yet
+ *
+ * The request builder — the one that resolves user options, project configuration and the selected environment into a
+ * single validated, frozen request — is deliberately absent from the construction sequence below. The absence is
+ * recorded here so that it is not mistaken for an oversight.
+ *
+ * **Nothing consumes it yet.** The `run` command arrives with the execution slice, and until it exists a builder exposed
+ * on the returned application would be a door with no caller: one more member to keep compiling, one more thing a reader
+ * has to work out the purpose of. This file's rule about members is that a member exists because something asks for it.
+ *
+ * **The wiring is one line, and it will still be one line.** When the run path lands it is this:
+ *
+ *     const executionRequests = createExecutionRequestBuilder(clock);
+ *
+ * plus a matching member on the returned object, beside `doctor` — because a command may not import `../execution` for
+ * the same reason it may not import `../diagnostics`. **No seam is added.** `options.clock` is already the substitution
+ * point: the builder reads `now()` once per build for the timestamp an execution records, and a test that supplies a
+ * clock thereby controls both the `requestedAt` an assertion pins and the durations a report prints, from one fake.
+ *
+ * Note where it will *not* go: not among the seven evidence members. A validated request is a decision about a run, not
+ * a fact about the machine, so it belongs with the workflows — `discovery`, `configuration`, `initialisation`, `doctor`
+ * — rather than with the sources they read.
+ *
  * ## Where environment evidence comes from
  *
  * One machine fact — whether a variable the project's selected profile references is usable — and it arrives as an enum,

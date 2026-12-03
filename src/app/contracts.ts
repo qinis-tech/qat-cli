@@ -54,6 +54,36 @@
  *
  * All four are observable in the report. A value that shows up in the answer was an input, not a seam.
  *
+ * ## Why there is no seam for the execution request builder
+ *
+ * The second workflow — the one that resolves user options, project configuration and the selected environment into a
+ * single validated, frozen execution request — has no option here, for exactly the reason the doctor has none.
+ *
+ * It is not a property of the machine. What it consumes is a clock and a set of already-resolved values: the configuration
+ * projection and the environment resolution arrive as arguments, produced by the layers that own them. The builder reads
+ * no filesystem, consults no PATH, opens no repository and inspects no environment — it applies defaults, validates a
+ * shape and freezes the result. A test therefore drives the whole of it by supplying a clock and a few plain values, and
+ * asserts against the real precedence order, the real rules and the real issue codes.
+ *
+ * Adding `executionRequests?: ExecutionRequestBuilder` would let a caller replace that schema, and a test that replaced it
+ * would be asserting against its own fake rather than against the rules that ship — the same failure mode, one module
+ * over. The awkward case a seam would make easy ("the clock returns nonsense", "the input cannot be satisfied") is
+ * covered in the builder's own tests, which supply a broken clock and expect a refusal rather than a provider that
+ * pretends to fail.
+ *
+ * ## The builder needs a clock, and that seam already exists
+ *
+ * Worth saying explicitly, because it is the one place a reviewer will reach for a new option and be wrong. `clock`
+ * below carries **two** members: `now()` and `monotonicMs()`. The builder reads `now()` once per build, for the timestamp
+ * that ends up in stored metadata and in artefact names; the diagnostics engine reads `monotonicMs()` for bounds and
+ * durations. One port, one seam, two questions — and the port's own documentation already explains why they must not be
+ * conflated: a duration derived from wall-clock time can come out negative, and a timestamp derived from a monotonic
+ * origin is years away from the calendar.
+ *
+ * A second `wallClock` option was considered and rejected. Two seams for one machine fact would let a fake be internally
+ * inconsistent — a frozen monotonic reading beside a live calendar — and every test would then have to remember which
+ * one the code under test actually read. Supplying `clock` gives a test both values, deliberately and independently.
+ *
  * ## Why `writeProbe` is the last seam in the file, and why it looks different
  *
  * The other seams replace a source of *facts*: a runtime version, a clock, a PATH, a filesystem, an environment. A caller
@@ -127,7 +157,7 @@ export interface ApplicationOptions {
   readonly runtime?: RuntimeProbe;
 
   /**
-   * Replaces the monotonic clock. Defaults to the high-resolution timer the runtime provides.
+   * Replaces the clock. Defaults to the high-resolution timer the runtime provides.
    *
    * Time is a property of the machine, and it is the one every other seam quietly depends on: durations appear in the
    * report, in every structured log line and in the per-check metadata, and a suite that asserts any of them against a
@@ -141,6 +171,12 @@ export interface ApplicationOptions {
    * Be honest about the limit: a fake clock makes the *arithmetic* deterministic; it does not make timers fire early. The
    * hard bound on a hanging check still comes from the runtime's timer, so the case "the check never finishes" is driven
    * by a check that never resolves, and the fake clock only decides what durations the report then shows.
+   *
+   * Both members are genuinely used, and by different consumers: `monotonicMs()` for bounds and durations, `now()` for
+   * the timestamp an execution request records and a stored record keeps. That is why one seam serves the diagnostics
+   * engine and the execution request builder without either of them reading a clock of its own — and why there is no
+   * second wall-clock option below. A test supplies one fake and controls both questions, which is the only arrangement
+   * that cannot produce a report whose duration and whose timestamp disagree about when it ran.
    */
   readonly clock?: Clock;
 
@@ -207,6 +243,10 @@ export interface ApplicationOptions {
    * same reviewer who could edit the policy directly, which is to say it cannot smuggle in a different support claim.
    *
    * Absent means the policy module's values. A caller outside a test that sets this is a review flag.
+   *
+   * Deliberately not the bound on a test run. This bounds the *diagnostics engine's* checks; a framework run's timeout is
+   * a user-facing option validated against the execution policy, with a different lifetime — per invocation rather than
+   * per build. Folding one into the other would let a single seam move two unrelated budgets at once.
    */
   readonly limits?: ExecutionLimits;
 
