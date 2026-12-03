@@ -17,9 +17,9 @@
  *
  * Nothing here is a feature flag. No option changes behaviour a user can rely on, and none
  * of them may be set by a caller outside a test without raising the question of what the
- * build actually supports. Two options override *policy* rather than infrastructure —
- * `nodeRequirement` and `limits` — and both carry the review flag that makes them the
- * exception rather than the pattern.
+ * build actually supports. Three options override *policy* rather than infrastructure —
+ * `nodeRequirement`, `limits` and `cypressCompatibility` — and each carries the review flag
+ * that makes them the exception rather than the pattern.
  *
  * ## What the rule excludes: workflows
  *
@@ -106,27 +106,6 @@
  * in the record it returns.
  *
  * The rule underneath all of it: a value that shows up in the answer was an input, not a seam.
- *
- * ## Seams reserved for the process layer
- *
- * The third workflow — invoking the framework, capturing its streams, forwarding cancellation
- * and observing its exit — has not landed yet, and when it does it will need seams that are
- * genuinely machine facts: process spawning, stream capture, signal delivery. They are not
- * declared here in advance, because an option written before its caller exists is a guess
- * about a shape, and this file's whole premise is that every member is one somebody has to
- * defend.
- *
- * What is decided now is the standard they will be held to, so the decision is not relitigated
- * later under deadline pressure:
- *
- * - Each replaces a *source*, never a decision. A fake spawner changes which process runs, not
- *   whether a non-zero exit is a failure; a fake capture changes where bytes come from, not how
- *   a truncated stream is recorded.
- * - Each will be added here explicitly, in the same pass as the port it replaces, so "is this
- *   allowed to be substituted?" keeps exactly one place to answer it.
- * - The recorder will still get nothing, even though the process layer sits beside it and does
- *   get seams. Two modules in one pipeline do not have to have the same testability strategy —
- *   only the same rule.
  */
 import type { DestinationStream } from "pino";
 
@@ -144,6 +123,10 @@ import type {
 // for what it overrides rather than for where the override first appeared.
 import type { VersionRequirement } from "../core/compatibility/index.js";
 import type { EnvironmentSource } from "../core/environment/index.js";
+import type {
+  CypressAdapterCompatibility,
+  CypressProcessInvoker,
+} from "../execution/index.js";
 
 export type { Application } from "../core/application/ports.js";
 
@@ -308,4 +291,84 @@ export interface ApplicationOptions {
    * guarantee the probe exists to provide.
    */
   readonly writeProbe?: WriteProbe;
+
+  /**
+   * Replaces process execution: which process runs, and what the operating system reported.
+   *
+   * The seam the process layer was reserved for, in the narrowest shape that layer can take: one function that receives a
+   * prepared launch and returns a measurement. Nothing here spawns anything itself — the real value is a single lambda
+   * over the approved process utility, and it is the only line in the application that names that utility.
+   *
+   * What it replaces is the *source* of process facts: a started flag, an exit code, a signal, two captures, a reduced
+   * errno. What it cannot replace is any decision about them. Whether a non-zero exit is a failure, whether a kill is a
+   * timeout or an interrupt, whether a stream is referenced or discarded, whether the record is self-consistent — all of
+   * that happens after the facts arrive, in the classifier, the failure catalogue and the verifier, and none of those is
+   * reachable through assembly. A fake invoker changes the machine the rules are applied to, exactly as a fake write
+   * probe does.
+   *
+   * It buys the matrix that is otherwise unobtainable without a Cypress installation and a cooperative host: a spawn
+   * refused with `ENOENT`, a process killed by `SIGSEGV`, one killed by `SIGTERM` after the deadline, one that exited `0`
+   * after handling that same signal, one that exited non-zero with no readable report, and one that produced no exit code
+   * at all. Each is one literal object. The alternative is a suite that installs a framework, arranges for it to be killed
+   * at the right moment, and asserts on what `ps` saw — which is to say, no suite.
+   *
+   * Deliberately not the approved process utility itself. The utility's shape is an implementation detail of how a
+   * process is spawned; the adapter asks for a measurement, and adapting the utility to that request is assembly's job.
+   * Naming the utility here would put a library's vocabulary into the application's option set and force every fake to
+   * imitate one.
+   */
+  readonly cypressProcess?: CypressProcessInvoker;
+
+  /**
+   * Replaces the Cypress support policy the adapter declares.
+   *
+   * The third policy seam, held to the same standard as `nodeRequirement` and `limits`: it exists so a test can drive *how
+   * the adapter reacts* to a declared range, never so a build can decide *what* it supports. The shipped declaration is
+   * guarded by the contract test that compares it with the documented table, so an override that contradicted it could
+   * only be written by the reviewer who could edit the declaration directly.
+   *
+   * A policy rather than a predicate, and that distinction is the whole point. The obvious alternative —
+   * `isSupportedVersion?: (version: string) => boolean` — would be smaller and would be wrong: a substituted verdict lets
+   * a build report an untested release as supported, which is the support-promise version of storing `succeeded` for a run
+   * that exited non-zero. Supplying a *range* keeps the shared version engine in the loop, so what a test exercises is the
+   * comparison that ships. Narrowing to `>=99.0.0 <100.0.0` reaches the unsupported branch; leaving it alone reaches the
+   * supported one.
+   *
+   * It is also what makes the three upstream branches reachable, and they are three different findings with three
+   * different pieces of guidance: a supported version with an executable present, a supported version whose executable is
+   * missing, and an unsupported version with an executable present. Each is one literal away, and none of them requires
+   * installing anything.
+   *
+   * Absent means the adapter's own declaration. A caller outside a test that sets this is a review flag.
+   */
+  readonly cypressCompatibility?: CypressAdapterCompatibility;
 }
+
+/**
+ * ## Seams for the process layer
+ *
+ * Two seams replace machine facts the framework run depends on — `cypressProcess` and `cypressCompatibility` — and both
+ * are held to the standard stated above. Each replaces a *source*, never a decision: a fake invoker changes which process
+ * ran and what the operating system reported; a narrower range changes what the build is willing to drive, while the
+ * comparison itself stays the shipped one. Each is declared in the same pass as the port it replaces, so "is this allowed
+ * to be substituted?" keeps exactly one place to answer it.
+ *
+ * The recorder beside them still gets nothing, even though it sits in the same pipeline and would be the easiest thing in
+ * the file to wrap. Two modules in one pipeline do not have to share a testability strategy — only the rule. What the
+ * recorder decides is visible in the record it returns, so a seam there would only make it possible to assert against a
+ * fake instead of against the classification table, the failure catalogue and the status shapes.
+ *
+ * ## What has not landed
+ *
+ * Run history: storing an attempt so a later invocation can read it. When it does, it will need exactly one seam — the
+ * store the recorder's summary is written through — added in the same pass as that port. It will not bring a seam for the
+ * mapping from an attempt to a row: the summary projection already exists, and it is the supported way to hand
+ * attempt-shaped data to a table.
+ *
+ * The run orchestrator will get nothing either, for the reason that keeps the doctor, the request builder and the recorder
+ * out of this file. It will be a workflow composed over three things that are already reachable — a builder with a clock,
+ * an adapter with an invoker and a policy, a recorder with neither — and the questions worth asking about it are
+ * precedence, refusal handling and lineage. All three are answered by driving the real code with values, not by replacing
+ * the workflow that decides them. A substituted orchestrator would let a test assert that refusals are handled by
+ * asserting that its own stub handled them.
+ */

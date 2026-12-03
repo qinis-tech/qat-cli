@@ -110,54 +110,33 @@
  * this is the least disruptive place for it to live in the meantime — and it is the only place it appears, which is what
  * makes the substitution below a single decision.
  *
- * ## Where the execution pipeline is composed, and why not yet
+ * ## Where the framework adapter is composed
  *
- * The request builder and the attempt recorder both exist now, and neither appears in the construction sequence below.
- * The reason is no longer "the code is not written" — it is — but **where the member that would hand them over has to be
- * declared**.
+ * One member, and the reason it is one member rather than four is the reason `doctor` is one: interpret, plan, run and
+ * record are steps of a workflow, and publishing them individually would invite a caller to perform three of them and
+ * print a report about a run that never happened.
  *
- * `Application` lives in `core/application/ports`, deliberately: a command depends on the contract, not on the thing that
- * built it. Core may not import the execution module, so a member typed with `ExecutionRequestInput` or
- * `ExecutionRequestOutcome` cannot be declared there without either moving execution vocabulary into core or duplicating
- * it — and duplication is the one thing most of this file's length argues against.
+ * Two seams feed it and neither can be silently ignored: `options.cypressProcess` replaces the process source,
+ * `options.cypressCompatibility` replaces the support policy. If this file did not construct the thing that reads them,
+ * both would be options that are accepted and ignored — the failure this file calls out everywhere else.
  *
- * An earlier note here said the wiring would be one line. The wiring is one line. The *type* is the work, and the note
- * skipped it.
+ * What it does *not* do is answer the support question. The range is passed through and the comparison stays the shared
+ * engine's, so a test that narrows a range exercises the code that ships rather than a predicate somebody replaced. A
+ * substituted verdict would let a build claim support for a release nobody qualified, which is the support-promise
+ * version of storing `succeeded` for a run that exited non-zero.
  *
- * ## What will cross, and why it needs no new vocabulary
+ * ## Where the wider type comes from, and why not from core
  *
- * The **run workflow**, not the builder. `ExecutionRequest` and `ExecutionResult` are already core types, so this member
- * is expressible in core today, with no import from `../execution` and no second shape:
+ * `Application` lives in `core/application/ports` so a command depends on the contract rather than on the thing that
+ * built it, and core may not import the execution module — so a member typed `CypressAdapter` cannot be declared there.
+ * `AssembledApplication` is the additive answer: a subtype of `Application`, declared beside the only function that
+ * returns it, and therefore invisible to every command that takes the core contract.
  *
- *     readonly execution: {
- *       run(request: ExecutionRequest, signal?: AbortSignal): Promise<ExecutionResult>;
- *     };
- *
- * The builder and the recorder stay inside the orchestrator behind that member: it takes the core request, builds the
- * Cypress-shaped request with the clock below, invokes the framework, observes the process and records the attempt. Four
- * steps, one member, one place to look — the same argument the `doctor` member makes for keeping six steps behind one
- * call.
- *
- * That is also why no seam is added for any of the four. `options.clock` is already the substitution point: the builder
- * reads `now()` once per build for the `requestedAt` an assertion pins. The recorder reads no clock at all — its timing
- * arrives inside the observation — so a test that wants a different record supplies a different observation, which is an
- * argument rather than a seam. The orchestrator itself is a workflow, and a workflow seam would let a test replace the
- * very thing it is meant to exercise.
- *
- * ## The alternative, considered and rejected
- *
- * Widening `Application` in `src/app/contracts.ts` — an intersection with the builder's return type — would let the CLI
- * hold the builder today. It was rejected because it makes every command import the execution module's shapes in order
- * to render a line of output, which is exactly the coupling the doctor's assembly exists to avoid. If it is ever taken,
- * it belongs in one place and with one comment:
- *
- *     // src/app/contracts.ts
- *     export type Application = CoreApplication & {
- *       readonly executionRequests: ReturnType<typeof createExecutionRequestBuilder>;
- *     };
- *
- * The price is visible in that line: the CLI's contract now names the assembly's module, and `Application` is no longer
- * declared where the comment above says it is.
+ * The note that used to sit here rejected widening the CLI's contract so commands could hold the *request builder*. That
+ * rejection stands, and this is not the same thing: the builder is a workflow stage a command has no business calling,
+ * while the adapter is the single seam a run command needs, and it stays behind one member for the reason the doctor's
+ * six steps do. The orchestrator, when it lands, takes this type and publishes the workflow in core's vocabulary —
+ * `ExecutionRequest` in, `ExecutionResult` out — so the CLI ends up naming no adapter at all.
  *
  * ## Where environment evidence comes from
  *
@@ -233,7 +212,7 @@
  *   that proves it was loaded: a source path and a marker. The version gate and the schema judge the **document** and
  *   refuse the bundle — a schema handed `{ source, document }` reports every required field as missing, and a gate handed
  *   one reads `undefined` and skips itself. Both failures are silent, both produce a plausible-looking report, and the
- *   only defence is that the projection is a declared dependency `documentOf`) rather than an assumption about the
+ *   only defence is that the projection is a declared dependency (`documentOf`) rather than an assumption about the
  *   loader's shape. It is supplied here because this is the only layer that knows the loader.
  * - **The locator is one name at one place.** `CONFIG_FILE_NAME`, imported rather than restated.
  * - **The states are re-expressed at the seam.** The facade speaks the configuration module's vocabulary — errno-style
@@ -260,6 +239,11 @@
  * host variables, `writeProbe` the only one for writability and `clock` the only one for time. An option for the
  * implementation as well would let a caller swap the factory *without* swapping the port, which is a configuration with
  * no meaning: the port is what the workflow asks, and the implementation is what it happens to have.
+ *
+ * The same rule reaches the framework adapter: `cypressProcess` is the only seam for process execution and
+ * `cypressCompatibility` the only one for the support policy. There is deliberately no option for the adapter itself,
+ * because an adapter that could be replaced wholesale would let a test replace the very pipeline — interpret, plan, run —
+ * that the run command is supposed to exercise.
  */
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -307,10 +291,17 @@ import {
   QatOperation,
   type ProjectAssessment,
 } from "../core/application/validation.js";
-// The widened name, because there is now only one. The runtime-era alias in `core/compatibility` survives only so that
-// call sites in flight keep compiling; using it here would keep a second vocabulary alive in the one file whose job is to
-// name things once.
+// The widened names, because there is now only one vocabulary. The runtime-era alias in `core/compatibility` survives
+// only so that call sites in flight keep compiling; using it here would keep a second name for the same idea alive in the
+// one file whose job is to name things once.
+//
+// `cypressRuntimeRequirement` and `evaluateVersionRequirement` are the engine's own entry points for exactly this
+// question, so no range arithmetic happens here or in the adapter: a declared range goes in, a verdict comes out, and
+// `isSatisfied` reads it the same way every other consumer does.
 import {
+  cypressRuntimeRequirement,
+  evaluateVersionRequirement,
+  isSatisfied,
   qatRuntimeRequirement,
   type VersionRequirement,
 } from "../core/compatibility/index.js";
@@ -319,6 +310,8 @@ import {
   probeVariablePresence,
   type EnvironmentSource,
 } from "../core/environment/index.js";
+// Narrowing for the one thrown process case that is a measurement rather than a defect.
+import { isApplicationError } from "../core/errors/application-error.js";
 import { ErrorCode, InvalidArgumentError } from "../core/errors/index.js";
 import {
   createFileInspector,
@@ -333,6 +326,8 @@ import {
   resolveLogLevel,
   type LogLevel,
 } from "../core/logging/index.js";
+import type { ProcessResult } from "../core/process/contracts.js";
+import { runProcess } from "../core/process/index.js";
 import type { CheckFacts } from "../diagnostics/checks/contracts.js";
 import { runChecks } from "../diagnostics/checks/run.js";
 import type {
@@ -348,6 +343,15 @@ import {
   assertVerdictConsistent,
   deriveVerdict,
 } from "../diagnostics/models/verdict.js";
+import {
+  createCypressAdapter,
+  CYPRESS_ADAPTER_COMPATIBILITY,
+  type CypressAdapter,
+  type CypressAdapterCompatibility,
+  type CypressProcessInvoker,
+  type CypressProcessResult,
+  type CypressStreamCapture,
+} from "../execution/index.js";
 import { createInitialisationService } from "../init/index.js";
 import { InMemoryExecutionRepository } from "../persistence/index.js";
 import {
@@ -414,6 +418,21 @@ const SYSTEM_CLOCK: Clock = Object.freeze({
 });
 
 /**
+ * What the assembly returns.
+ *
+ * The core contract plus the framework adapter: additive, so every command typed against `Application` is unaffected and
+ * only the run workflow — which arrives with the orchestrator — needs the wider type.
+ *
+ * Declared here rather than in `core/application/ports`, because core may not import the execution module, and declared
+ * next to the only function that returns it, because a type with one producer and one future consumer has no better home.
+ * Putting it in `contracts.ts` would make the CLI's contract name the assembly's module, which the note at the top of this
+ * file argues against.
+ */
+export type AssembledApplication = Application & {
+  readonly cypress: CypressAdapter;
+};
+
+/**
  * Assembles an application.
  *
  * Synchronous on purpose: nothing here is awaited. A repository that opens a database file will make this asynchronous,
@@ -423,7 +442,7 @@ const SYSTEM_CLOCK: Clock = Object.freeze({
  */
 export function createApplication(
   options: ApplicationOptions = {},
-): Application {
+): AssembledApplication {
   /**
    * The host's variables, as a value.
    *
@@ -529,6 +548,56 @@ export function createApplication(
    */
   const writeProbe: WriteProbe =
     options.writeProbe ?? createWriteProbe(probeLedger);
+
+  /**
+   * The Cypress support policy: the shipped declaration, or the caller's override.
+   *
+   * Resolved once and named, so the requirement below and the adapter cannot disagree about which range they are
+   * applying — the one mistake a policy seam makes easy to introduce, and the reason the declaration is frozen where it
+   * is defined.
+   */
+  const cypressCompatibility: CypressAdapterCompatibility =
+    options.cypressCompatibility ?? CYPRESS_ADAPTER_COMPATIBILITY;
+
+  /**
+   * The Cypress support requirement, built once from the effective policy.
+   *
+   * `cypressRuntimeRequirement` is the engine's builder for a declared framework range, so the comparison in the
+   * predicate below flows through the one function every compatibility answer in this program uses — no range arithmetic
+   * happens here, and none happens in the adapter either.
+   *
+   * `undefined` means "no range declared", and a policy that declares nothing supports nothing. That is the safe reading
+   * of "we cannot say", and it is why the predicate answers `false` in that branch rather than `true`.
+   */
+  const cypressRequirement = cypressRuntimeRequirement(
+    cypressCompatibility.supportedRange,
+  );
+
+  /**
+   * The framework adapter.
+   *
+   * Built here because this file is the only layer allowed to name an implementation: the approved process utility is
+   * named once, inside `createProcessInvoker` at the bottom, and handed over as a value the adapter cannot reach past.
+   *
+   * The clock is passed to it, not imported by it, so `options.clock` reaches the timestamps a stored attempt carries as
+   * well as the durations the diagnostics engine measures. That is the whole reason there is one clock in this file
+   * rather than two: a record whose duration came from one reading and whose instants came from another would describe a
+   * run that cannot be reproduced.
+   *
+   * `isSupportedVersion` closes over the requirement the same policy produced, and reads a verdict rather than comparing
+   * anything itself. That is deliberate: a substituted verdict would let a build claim support for a release nobody
+   * qualified, which is why the option above replaces a *range* and never a predicate.
+   *
+   * `interpret` and `plan` are pure and read nothing from this function; only `run` reaches the invoker, and only through
+   * the injected value. Nothing here is awaited, so this stays a synchronous assembly.
+   */
+  const cypress: CypressAdapter = createCypressAdapter({
+    invoke: options.cypressProcess ?? createProcessInvoker(clock),
+    isSupportedVersion: (version) =>
+      cypressRequirement !== undefined &&
+      isSatisfied(evaluateVersionRequirement(cypressRequirement, version)),
+    compatibility: cypressCompatibility,
+  });
 
   /**
    * One inspection per project root, for the lifetime of this application.
@@ -963,9 +1032,13 @@ export function createApplication(
     initialisation,
     doctor,
 
-    // `execution` joins here when the run orchestration lands: one member in core's vocabulary, with the builder, the
-    // framework invocation and the recorder behind it. Until then there is nothing to expose, and a member with no
-    // caller is one more thing to keep compiling.
+    // The framework adapter, additive to the core contract. Nothing consumes it yet — the run command and the
+    // orchestrator arrive together — but it is exposed now because the two seams that configure it are options on this
+    // function, and an option nothing reads is a setting that looks wired and is not.
+    //
+    // `execution` joins here when orchestration lands: one member in core's vocabulary, with the builder, the framework
+    // invocation and the recorder behind it, so the CLI never names an adapter at all.
+    cypress,
 
     // Compatibility and inspection evidence, exposed rather than combined: the probe answers "what is running", the
     // requirement answers "what is required", the reader answers "is this variable usable", the locator answers "where is
@@ -1010,6 +1083,117 @@ export function createApplication(
         }
       }
     },
+  };
+}
+
+/* ------------------------------------------------------------------------- *
+ * The approved process utility, named once
+ * ------------------------------------------------------------------------- */
+
+/** A stream the utility reported nothing on. */
+const EMPTY_CAPTURE: CypressStreamCapture = Object.freeze({
+  bytes: 0,
+  text: null,
+  location: null,
+  truncated: false,
+  digest: null,
+});
+
+/**
+ * One captured stream, as the adapter's seam describes it.
+ *
+ * `digest` is left `null` on purpose: `toOutputReference` computes it from the text in exactly one place, and hashing here
+ * as well would be a second implementation of the same fact.
+ */
+function toCapture(text: string): CypressStreamCapture {
+  return {
+    bytes: new TextEncoder().encode(text).length,
+    text,
+    location: null,
+    truncated: false,
+    digest: null,
+  };
+}
+
+/**
+ * One measurement, from the utility's result.
+ *
+ * `signal` is `null` because a signal death never reaches this function: the utility throws
+ * instead, and the adapter records the refusal.
+ *
+ * The two instants are supplied by the caller rather than taken here, because they bound the call
+ * itself. The utility reports a monotonic duration and no wall-clock labels, and a finished attempt
+ * cannot be recorded without a completion instant — so the stamps come from the assembly's clock,
+ * which is the one place in the program that is allowed to read one.
+ */
+function toMeasurement(
+  result: ProcessResult,
+  startedAt: Date,
+  completedAt: Date,
+): CypressProcessResult {
+  return {
+    started: true,
+    exitCode: result.exitCode,
+    signal: null,
+    timedOut: false,
+    interrupted: false,
+    startedAt: startedAt.toISOString(),
+    completedAt: completedAt.toISOString(),
+    durationMs: result.durationMs,
+    standardOutput: toCapture(result.stdout),
+    standardError: toCapture(result.stderr),
+    error: null,
+  };
+}
+
+/**
+ * Adapts the approved process utility to the adapter's invoker shape.
+ *
+ * The only place in the program where process execution is named — and the only place that can
+ * honestly say *when* it ran. The clock is a parameter rather than an import for the same reason
+ * everything else here is: a test that supplies a clock then controls what the record says about
+ * time, instead of asserting around whatever the runner's clock happened to do.
+ */
+function createProcessInvoker(clock: Clock): CypressProcessInvoker {
+  return async (request) => {
+    const startedAt = clock.now();
+
+    try {
+      return toMeasurement(
+        await runProcess({
+          executable: request.command,
+          args: [...request.arguments],
+          cwd: request.workingDirectory,
+          env: request.environment,
+          timeoutMs: request.timeoutMs,
+          signal: request.cancellation,
+        }),
+        startedAt,
+        clock.now(),
+      );
+    } catch (error) {
+      if (
+        isApplicationError(error) &&
+        error.code === ErrorCode.processExecutableNotFound
+      ) {
+        return {
+          started: false,
+          exitCode: null,
+          signal: null,
+          timedOut: false,
+          interrupted: false,
+          // Nothing ran, so there is no instant to report — absence here is the fact.
+          startedAt: null,
+          completedAt: null,
+          durationMs: null,
+          standardOutput: EMPTY_CAPTURE,
+          standardError: EMPTY_CAPTURE,
+          error: { name: "ProcessExecutionError", code: "ENOENT" },
+        };
+      }
+
+      throw error;
+    }
   };
 }
 
