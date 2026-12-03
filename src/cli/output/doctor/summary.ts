@@ -20,12 +20,19 @@
  * This function used to be called `renderOutcome`, which collided with the function in `findings.ts` that renders one
  * catalogue `CheckOutcome`. They are different things — one renders a run's verdict, the other one check's result — and a
  * shared word for two concepts is how a caller ends up at the wrong one. The name now matches the barrel's.
+ *
+ * ## Every sentence here is checked against the counts that trigger it
+ *
+ * The caveat at the bottom of this file is the one that matters: it tells a reader their project was not examined. A
+ * sentence that says "every check was skipped" must only ever print when every check was skipped, and the same standard
+ * applies to "nothing is blocking" and to "healthy". Each is therefore derived from a condition that is exactly as strong
+ * as the claim, not from a condition that merely correlates with it.
  */
 import {
   CheckStatus,
   type CheckSummary,
 } from "../../../core/application/checks.js";
-import type { OperationReadiness } from "../../../core/application/validation.js";
+import { OperationReadiness } from "../../../core/application/validation.js";
 
 import { formatDuration } from "./findings.js";
 import type { Layout, Tone } from "./layout.js";
@@ -33,6 +40,15 @@ import type { Layout, Tone } from "./layout.js";
 /** Separator between summary segments; a middle dot reads better than a comma. */
 const SEPARATOR = " · ";
 const SEPARATOR_LENGTH = SEPARATOR.length;
+
+/**
+ * The command name, as a code span.
+ *
+ * A constant rather than an inline literal because it is printed inside a template literal, and the previous version
+ * escaped the nested backticks by hand — `re-run \`qat doctor\`.` — which is one character away from an unbalanced
+ * template and reads as punctuation soup in review. A value cannot be half-escaped.
+ */
+const DOCTOR_COMMAND = "`qat doctor`";
 
 /**
  * Everything the summary needs, and nothing more.
@@ -139,7 +155,7 @@ export function renderSummary(
  *
  * The skipped bucket counts every skip, whatever its cause — the verdict and, where it applies, the caveat below
  * distinguish "does not apply to this project" from "nobody gathered the evidence". Splitting that count here would need a
- * gap figure the summary does not yet carry; when `CheckSummary` gains one, it belongs on this line, beside the count it
+ * gap figure the summary does not yet carry; if `CheckSummary` gains one, it belongs on this line, beside the count it
  * refines rather than instead of it.
  */
 export function renderTotals(
@@ -244,6 +260,9 @@ function packSegments(
  * The strict case stays derived — `blocked` with no blocking finding and warnings present — because that combination has
  * exactly one explanation, and giving the renderer a policy flag to reach the same conclusion would put the decision in
  * two places.
+ *
+ * `verdict` is compared against `OperationReadiness.Ready` rather than the string `"ready"`: the enum is the vocabulary,
+ * and a literal keeps compiling after a member is renamed while quietly taking the wrong branch.
  */
 export function renderVerdict(
   input: SummaryInput,
@@ -255,7 +274,7 @@ export function renderVerdict(
   if (blocked) {
     const reason =
       summary.blocking > 0
-        ? `${plural(summary.blocking, "blocking finding")}. Fix the failures above, then re-run \`qat doctor\`.`
+        ? `${plural(summary.blocking, "blocking finding")}. Fix the failures above, then re-run ${DOCTOR_COMMAND}.`
         : warned > 0
           ? "warnings are treated as blocking because --strict is enabled."
           : // Reachable only if the caller blocked a run with nothing to block on. Rather than invent a cause, say
@@ -265,7 +284,7 @@ export function renderVerdict(
     return wrapWithLabel("✖ Outcome: blocked", "danger", reason, layout);
   }
 
-  if (verdict === "ready") {
+  if (verdict === OperationReadiness.Ready) {
     return [layout.paint("✔ Outcome: healthy", "success")];
   }
 
@@ -325,18 +344,21 @@ function wrapWithLabel(
  * damaging thing this command could do: it would tell someone their project is fine when in fact nobody looked. The
  * caveat states the fact and the likely cause in one sentence.
  *
- * Only emitted when *no* check passed — a single genuine pass means something was verified, and then the ordinary skip
- * counts and the verdict's own sentence are enough. This is also why the note is rendered from the counts rather than
- * from the verdict: the verdict says whether the run can proceed, and this says whether it established anything.
+ * Emitted only when the sentence it prints is literally true: **every** check in the run was skipped, i.e.
+ * `skipped === total`. An earlier version tested `passed === 0 && skipped > 0`, which fired on a run that had warned — a
+ * warning is a check that ran and found something, so that run verified quite a lot and the note called it nothing. Since
+ * `total` is the sum of the four buckets, `skipped === total` is equivalent to all three other buckets being zero, and it
+ * cannot be true of an empty run without the explicit guard below.
+ *
+ * This is also why the note is rendered from the counts rather than from the verdict: the verdict says whether the run can
+ * proceed, and this says whether it established anything.
  */
 export function renderNothingVerifiedNote(
   summary: CheckSummary,
   layout: Layout,
 ): readonly string[] | undefined {
-  const passed = summary.byStatus[CheckStatus.Passed];
-  const skipped = summary.byStatus[CheckStatus.Skipped];
-
-  if (passed > 0 || skipped === 0) return undefined;
+  if (summary.total === 0) return undefined;
+  if (summary.byStatus[CheckStatus.Skipped] < summary.total) return undefined;
 
   return [
     "",
@@ -355,9 +377,9 @@ export function renderNothingVerifiedNote(
 /**
  * Pluralises a count and a noun that pluralises.
  *
- * Only called with nouns that take a plural — `check` and `blocking finding`. The buckets above deliberately do not use
- * it for the three participles, because `passed` and its siblings never pluralise; routing them through a helper that
- * appends an `s` is what produced `2 passeds`.
+ * Only called with nouns that take a plural — `check`, `blocking finding` and `warning`. The buckets above deliberately
+ * do not use it for the three participles, because `passed` and its siblings never pluralise; routing them through a
+ * helper that appends an `s` is what produced `2 passeds`.
  *
  * The trailing `s` guard is a safety net rather than a rule: without it, a noun already ending in `s` would gain a
  * second one. It cannot tell a pluralisable word from a participle, which is precisely why the participles no longer come

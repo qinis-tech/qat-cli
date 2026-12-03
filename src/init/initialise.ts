@@ -47,6 +47,10 @@ export interface InitialisationDependencies {
    * expects to replace. Nothing constructs one on this path, and no command exposes one — so initialisation is unable to
    * replace a file by construction rather than by convention. If replacement is ever approved for this command, it
    * arrives as a second dependency with its own name, visible in a diff, rather than as a flag on this one.
+   *
+   * The return type is read *positively* at the call site below, not by elimination: a workflow that assumed "not
+   * `exists`" means "created" would report a replacement as a creation the day this union grows a third member, which is
+   * precisely the outcome the paragraph above exists to prevent.
    */
   readonly createFile: (
     path: string,
@@ -131,6 +135,16 @@ export function createInitialisationService(
         return report(root, path, await dependencies.readConfiguration(path));
       }
 
+      // Read positively, with the unexpected case refused rather than absorbed. A negative test — "anything that is not
+      // `exists` means we created it" — would report a replacement as a creation the moment the writer's vocabulary grew
+      // a third member, and the reader would have no way to tell it had happened.
+      if (written !== "created") {
+        throw new TypeError(
+          `The configuration writer reported an outcome this workflow does not understand (${String(written)}). ` +
+            "Nothing is being reported as created.",
+        );
+      }
+
       // 8 and 9 belong to the command: this service reports what happened, and the command decides what to print and
       // what to exit with.
       return { outcome: InitialisationOutcome.Created, root, path };
@@ -178,22 +192,32 @@ function describedBy(
   existing: ExistingConfiguration,
 ): readonly InitialisationFinding[] {
   if (existing.kind === ConfigurationLoad.Invalid) {
-    return existing.diagnostics.map((diagnostic) => ({
-      code: diagnostic.code,
-      severity: "error" as const,
-      explanation:
-        diagnostic.path === ""
-          ? diagnostic.message
-          : `${diagnostic.path}: ${diagnostic.message}`,
-      ...(diagnostic.path === "" ? {} : { path: diagnostic.path }),
-      ...(diagnostic.remediation === undefined
-        ? {}
-        : { remediation: diagnostic.remediation }),
-    }));
+    return existing.diagnostics.map((diagnostic) => {
+      // The loader reports a diagnostic about the document itself with an empty path. Treated as absent here as well,
+      // so a future change of convention cannot produce "undefined: expected object".
+      const path = diagnostic.path ?? "";
+
+      return {
+        code: diagnostic.code,
+        // Every one of these is a refusal, so every one is an error. A warning-severity diagnostic of an *invalid* file
+        // is still an invalid file.
+        severity: "error",
+        explanation:
+          path === "" ? diagnostic.message : `${path}: ${diagnostic.message}`,
+        ...(path === "" ? {} : { path }),
+        ...(diagnostic.remediation === undefined
+          ? {}
+          : { remediation: diagnostic.remediation }),
+      };
+    });
   }
 
   const remedy = `Fix or delete ${CONFIG_FILE_NAME}, then run the command again. QAT does not replace a file it did not write.`;
 
+  // The codes below are inline strings, and that is the one thing in this file that is not defensible. Every other
+  // finding in the product draws its code from a catalogue, which is what lets `qat explain` resolve one and what stops
+  // two producers spelling the same condition differently. This command's refusals predate that convention; when an
+  // initialisation catalogue exists these move into it unchanged.
   switch (existing.kind) {
     case ConfigurationLoad.Empty:
       return [

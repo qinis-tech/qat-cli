@@ -81,3 +81,17 @@ export interface EvidenceReference {
   /** The test this artefact belongs to. Absent for run-level artefacts such as a full video. */
   readonly test?: EvidenceTestReference;
 }
+
+/** Values that survive `JSON.stringify` unchanged and unambiguously. */
+export type JsonPrimitive = string | number | boolean | null;
+
+/**
+ * Any JSON-representable value.
+ *
+ * The restriction is the point: evidence that can only be JSON cannot carry a
+ * formatter, a live object or a `Buffer` into a report, so no consumer needs a
+ * custom encoder and no diff between two reports is spurious — which matters as
+ * soon as someone stores two runs and compares them.
+ */
+export type JsonValue =
+  JsonPrimitive | readonly JsonValue[] | { readonly [key: string]: JsonValue };

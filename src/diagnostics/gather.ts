@@ -15,12 +15,24 @@
  *
  * The collector shape also makes the extension point honest: adding a group is one line in composition and nothing here.
  *
- * ## Isolation, per collector
+ * ## The labels are the checks' own identifiers, not display strings
+ *
+ * Every label below is the group identifier a check names when it reports itself skipped, so the log line and the
+ * sentence the reader saw can be matched by eye. An earlier version used `qat configuration` and `cypress configuration`
+ * here while the skip messages said `configuration` and `cypress-configuration` — one group, two spellings, and no way to
+ * find the log entry from the message. A display string belongs in the message; this field is an identifier.
+ *
+ * ## Isolation, per collector — with one asymmetry
  *
  * A collector that throws does not lose the other five. Its group is simply absent, the checks that needed it skip with
  * the group named, and the failure is logged. That mirrors the engine's own rule at check level — a broken part must never
  * take an unrelated part with it — and it is the difference between "we could not inspect your output directories" and
  * "the doctor crashed".
+ *
+ * `runtime` is the exception, and it is deliberate rather than an oversight: `CheckFacts.runtime` is **required**, because
+ * a report that cannot say what interpreter it is running on has nothing to anchor its runtime findings to. There is no
+ * honest empty value for "what Node does QAT require", so a failure to construct it must fail the gather rather than
+ * silently produce a hole the checks cannot see. Everything that can be read defensively inside it is.
  *
  * ## Facts in, report out
  *
@@ -81,6 +93,12 @@ export interface DoctorFactSources {
   readonly collectors: DoctorFactCollectors;
 }
 
+/** Keys `CheckFacts` carries that no collector produces. Used only to keep the trace line honest. */
+const NON_COLLECTOR_KEYS: ReadonlySet<string> = new Set([
+  "runtime",
+  "assessment",
+]);
+
 /**
  * Gathers what the catalogue can read from this project and this machine.
  *
@@ -114,7 +132,7 @@ export async function gatherDoctorFacts(
     sources.collectors.packageManager,
   );
   const configuration = await collect<ConfigurationFacts>(
-    "qat configuration",
+    "configuration",
     root,
     sources,
     sources.collectors.configuration,
@@ -138,7 +156,7 @@ export async function gatherDoctorFacts(
     sources.collectors.cypress,
   );
   const cypressConfiguration = await collect<CypressConfigurationFacts>(
-    "cypress configuration",
+    "cypress-configuration",
     root,
     sources,
     sources.collectors.cypressConfiguration,
@@ -161,9 +179,14 @@ export async function gatherDoctorFacts(
   // Traceability, not decoration: when a check reports itself skipped for missing evidence, this line is how a maintainer
   // finds out whether the group was meant to be absent. It names the groups, never their contents — a fact can hold a path
   // or a version string, and a log is not the place for either.
+  //
+  // `runtime` and `assessment` are excluded because no collector produces them: including them would make the list
+  // "everything the object has", which is a different question from "what did we gather".
   sources.logger.debug("doctor facts gathered", {
     root,
-    groups: Object.keys(facts).sort(),
+    groups: Object.keys(facts)
+      .filter((key) => !NON_COLLECTOR_KEYS.has(key))
+      .sort(),
   });
 
   return facts;
@@ -174,7 +197,9 @@ export async function gatherDoctorFacts(
  *
  * The three outcomes collapse to one value and are distinguished only in the log:
  *
- * - **no collector** — this build does not gather the group yet. Silent: nobody asked it to.
+ * - **no collector** — this build does not gather the group yet. Silent: nobody asked it to, and the trace line above
+ *   already shows the group is absent. A build that is *missing* a collector it needs is caught at composition, where the
+ *   requirement is known, not here where only the wiring is.
  * - **collector resolves `undefined`** — it looked and the group does not apply, or it could not establish it. Silent: the
  *   skip message the check produces already says which group was missing.
  * - **collector throws** — the group was attempted and failed. Logged at `warn`, because a maintainer needs to know the
@@ -197,12 +222,17 @@ async function collect<T>(
   try {
     return await gather(root);
   } catch (error) {
-    sources.logger.warn("A fact group could not be gathered.", {
+    sources.logger.warn("fact group could not be gathered", {
+      // The identifier the checks name, not a display string — see the module docblock.
       group: label,
       root,
       // The message only. A stack from a collector would carry absolute paths into a diagnostic log, and the collector
-      // itself is where that detail belongs.
-      reason: error instanceof Error ? error.message : String(error),
+      // itself is where that detail belongs. A non-`Error` throw is described by its type rather than stringified:
+      // `String({})` yields "[object Object]", which names neither the fault nor the shape.
+      reason:
+        error instanceof Error
+          ? error.message
+          : `threw a non-error value (${typeof error})`,
     });
 
     return undefined;
@@ -219,11 +249,15 @@ async function collect<T>(
  * A probe that throws becomes `undefined` rather than propagating: absence is already modelled as "the host reported no
  * version", the check turns that into a warning, and a diagnostic that crashes on the question it exists to ask is worse
  * than one that says it could not ask.
+ *
+ * What is deliberately *not* guarded is reading the requirement. `CheckFacts.runtime` is required, there is no honest
+ * empty value for "what Node does QAT require", and substituting one would replace a visible warning with a silent
+ * assumption. If the requirement cannot be read at all, this gather fails and the command reports a defect — which is
+ * the correct outcome for a question that has no safe fallback.
  */
 function runtimeFacts(sources: DoctorFactSources): RuntimeFacts {
   const required: VersionRequirementFact = {
-    // Verbatim, including when empty. An installation that declares nothing must be reported as declaring nothing;
-    // substituting a default here would replace a visible warning with a silent assumption.
+    // Verbatim, including when empty. An installation that declares nothing must be reported as declaring nothing.
     range: sources.nodeRequirement.range,
     origin: sources.nodeRequirement.origin,
   };

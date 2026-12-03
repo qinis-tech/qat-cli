@@ -133,13 +133,15 @@ interface CheckOutcome {
  * The value begins one column past the wider of the label and the column width. Kept in step with the presenter by the unit
  * suite, which pins the format with literal strings — this file reads values rather than re-asserting spacing.
  *
- * `find` returns the *first* matching line, which matters because `config` appears twice: once in the summary for the
- * framework's configuration file, and once in the output block for its anchored path. The summary always comes first.
+ * The trailing space is part of the match, not decoration. `find` returns the *first* matching line, and `config` appears
+ * twice: once in the summary for the framework's configuration file, and once in the output block for its anchored path.
+ * Matching on the bare label would also make any label that is a prefix of another silently return the wrong line, which is
+ * the kind of failure that reads as a presenter bug.
  */
 function valueOfLabel(stdout: string, label: string): string | undefined {
   const line = stdout
     .split("\n")
-    .find((candidate) => candidate.startsWith(label));
+    .find((candidate) => candidate.startsWith(`${label} `));
 
   return line === undefined
     ? undefined
@@ -170,13 +172,17 @@ function outcomesOf(document: DoctorDocument): readonly CheckOutcome[] {
 /**
  * The exit status the two layers imply.
  *
- * Read from the gate's `readiness`, which is the one field that already reconciles the project's shape with the checks'
- * outcomes — a gate blocked by a failed check has an empty `blocking` list, so a function that counted findings would
- * miss it. Strictness is added here because it is a property of the *run*, not of the project, and the gate cannot know
- * which flags were used.
+ * `blocked` is read from the gate's `readiness`, which is the one field that already reconciles the project's shape with
+ * the checks' outcomes — a gate blocked by a failed check can have an empty `blocking` list, so a function that counted
+ * findings would miss it.
  *
- * Stating the contract as a function is what keeps this file about the command rather than about the interpreter: every
- * case compares the process against this, so none of them encodes a runtime verdict.
+ * `warned` is read from the **outcomes only**, and that asymmetry is deliberate: the command applies strictness through
+ * `blocksRun`, which reads the run's report and therefore the catalogue's outcomes. An assessment warning (`QAT-D010`, say)
+ * is advice about the project and never fails a strict run, so counting the gate's `warnings` here would make this function
+ * disagree with the command on exactly the fixtures strict mode exists for.
+ *
+ * Stating the contract as a function is what keeps this file about the command rather than about the interpreter: every case
+ * compares the process against this, so none of them encodes a runtime verdict.
  */
 function impliedExitCode(
   document: DoctorDocument,
@@ -192,6 +198,9 @@ function impliedExitCode(
 
   return refused ? ExitCode.InvalidInput : ExitCode.Success;
 }
+
+/** The file a spec would create if anything imported it. Checked in two places — see the case that uses it. */
+const EXECUTION_MARKER = "qat-executed-a-test.txt";
 
 describe("doctor", () => {
   describe("the report", () => {
@@ -260,7 +269,10 @@ describe("doctor", () => {
       // could be produced by the other.
       expect(
         document.assessment?.diagnosis?.framework?.installation,
-      ).toMatchObject({ version: "13.15.0", source: "workspace" });
+      ).toMatchObject({
+        version: "13.15.0",
+        source: "workspace",
+      });
       expect(
         document.assessment?.diagnosis?.framework?.declaration,
       ).toBeUndefined();
@@ -317,9 +329,9 @@ describe("doctor", () => {
       /**
        * The same codes, as printed.
        *
-       * Matched against `failed`/`warned` specifically, which is what separates a check block from an assessment
-       * finding: the latter is headed `QAT-D002 error`, with a severity rather than a status. Those two words are the
-       * whole distinction, and they are also why this assertion cannot be satisfied by the other section's output.
+       * Matched against `failed|warned` specifically, which is what separates a check block from an assessment finding:
+       * the latter is headed `QAT-D002 error`, with a severity rather than a status. Those two words are the whole
+       * distinction, and they are also why this assertion cannot be satisfied by the other section's output.
        */
       const printed = human.stdout
         .split("\n")
@@ -436,12 +448,27 @@ describe("doctor", () => {
       expect(result.exitCode).toBe(ExitCode.InvalidInput);
       expect(valueOfLabel(result.stdout, "result")).toBe("blocked");
 
-      // `QAT-D002`, from the assessment. The remedy offers both common extensions rather than naming only `.ts`, which
-      // would send a JavaScript project looking for a toolchain it does not need.
+      /**
+       * `QAT-D002`, from the assessment.
+       *
+       * Two facts in the remedy matter, and both are asserted against the remedy *line* rather than against the whole
+       * output — a `toContain` on all of stdout would pass even if "Create cypress.config.ts" appeared in an unrelated
+       * finding's sentence.
+       *
+       * It names both common extensions, because naming only `.ts` sends a JavaScript project looking for a toolchain it
+       * does not need. And it names the directory, because the evidence that chose this branch is "Cypress is installed
+       * *here*" — a remedy that said "for Cypress" without saying where was correct and unhelpful, and this pins the
+       * improvement so a future reordering of `configurationRemedy` shows up as a failure rather than as a quieter
+       * message nobody notices.
+       */
+      const remedy =
+        result.stdout
+          .split("\n")
+          .find((line) => line.includes("Create cypress.config.ts")) ?? "";
+
       expect(result.stdout).toContain("QAT-D002 error");
-      expect(result.stdout).toContain(
-        "Create cypress.config.ts (or cypress.config.js) for Cypress",
-      );
+      expect(remedy).toContain("cypress.config.js");
+      expect(remedy).toContain(root);
       expect(result.stderr).toBe("");
     });
   });
@@ -656,10 +683,16 @@ describe("doctor", () => {
       expect(document.assessment?.diagnosis?.compatibility).toBe("consistent");
       expect(
         document.assessment?.diagnosis?.framework?.declaration,
-      ).toStrictEqual({ section: "devDependencies", range: "^13.15.0" });
+      ).toStrictEqual({
+        section: "devDependencies",
+        range: "^13.15.0",
+      });
       expect(
         document.assessment?.diagnosis?.framework?.installation,
-      ).toMatchObject({ version: "13.15.0", source: "project" });
+      ).toMatchObject({
+        version: "13.15.0",
+        source: "project",
+      });
 
       // The assessment found nothing to block or advise. `readiness` is deliberately not asserted against a literal: it
       // also reflects the checks, and the checks read this machine.
@@ -974,10 +1007,11 @@ describe("doctor", () => {
     it("does not execute the project's tests", async () => {
       const root = await temporaryProject({
         extra: {
-          // A spec whose only effect would be felt if anything ever imported it.
+          // A spec whose only effect would be felt if anything ever imported it. The path is relative to whatever process
+          // imported it, which is why the marker is looked for in two places below.
           "cypress/e2e/harmless.cy.ts": [
             'import { writeFileSync } from "node:fs";',
-            'writeFileSync("qat-executed-a-test.txt", "the doctor ran a spec");',
+            `writeFileSync("${EXECUTION_MARKER}", "the doctor ran a spec");`,
             'describe("nothing", () => { it("is never executed by the doctor", () => {}); });',
             "",
           ].join("\n"),
@@ -986,10 +1020,13 @@ describe("doctor", () => {
 
       await qat(["doctor", root]);
 
-      // Asked of the filesystem directly: the marker is either there or it is not, and "it is not" is the whole promise.
-      // The case above infers this from the absence of an executable; this one observes it.
+      // Two locations, because a relative write lands wherever the process was started. The harness runs the binary from
+      // the repository root, so checking only inside the project would pass even if a spec had run — the marker would be
+      // sitting beside the test runner instead. This is the case that has to be right: "the doctor ran a spec" is the one
+      // promise nothing else in the suite can observe.
+      await expect(stat(join(root, EXECUTION_MARKER))).rejects.toThrow();
       await expect(
-        stat(join(root, "qat-executed-a-test.txt")),
+        stat(join(process.cwd(), EXECUTION_MARKER)),
       ).rejects.toThrow();
     });
 

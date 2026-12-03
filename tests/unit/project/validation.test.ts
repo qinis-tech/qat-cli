@@ -4,7 +4,11 @@ import { dirname, join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { DiagnosticSeverity } from "~/core/application/diagnostics.js";
+import {
+  DiagnosticCode,
+  DiagnosticSeverity,
+} from "~/core/application/diagnostics.js";
+import type { ProjectAssessment } from "~/core/application/validation.js";
 import {
   isExecutable,
   OperationReadiness,
@@ -48,8 +52,15 @@ import type { ValidationFacts, ValidationInput } from "~/project/index.js";
  *
  * An assessment has two places a finding can appear. `assessment.findings` holds **only what validation added**;
  * `assessment.gates[operation].blocking` and `.warnings` hold everything that applies, detection's findings included,
- * because the forwarding requirement puts them there. A `QAT-D` code can only ever be in a gate — asserting one against
+ * because the forwarding requirement puts them there. A `DiagnosticCode` can only ever be in a gate — asserting one against
  * `assessment.findings` is asserting against a list that cannot contain it.
+ *
+ * ## Codes are referenced by member, never by literal
+ *
+ * `DiagnosticCode` and `ValidationCode` are closed unions, so every assertion below names a member. A literal would keep
+ * compiling after a renumber and start asserting about a code nothing emits — a green test describing a report that no
+ * longer exists. The one deliberate exception is `QAT2005` in the gate block: that is a *published* identifier a caller
+ * greps for, and pinning it is the point.
  */
 const CYPRESS_MANIFEST = JSON.stringify({
   name: "cypress",
@@ -102,10 +113,7 @@ function codesOf(entries: readonly { readonly code: string }[]): string[] {
 }
 
 /** The gate for one operation, so a test does not repeat the same path expression four times. */
-function gate(
-  assessment: Parameters<typeof isExecutable>[0],
-  operation: QatOperation,
-) {
+function gate(assessment: ProjectAssessment, operation: QatOperation) {
   return assessment.gates[operation];
 }
 
@@ -113,7 +121,9 @@ function gate(
  * Runs something that should fail, and returns the error it produced.
  *
  * The type guard rather than a cast: if the call starts succeeding, this reads "expected an application error,
- * received undefined" rather than a `TypeError` about reading `code` of undefined three lines later.
+ * received undefined" rather than a `TypeError` about reading `code` of undefined three lines later. The description of
+ * an unexpected value names its type rather than stringifying it, because `String({})` prints `[object Object]` and a
+ * failure message that says nothing is worse than no message.
  */
 function failure(run: () => void): ApplicationError {
   let caught: unknown;
@@ -125,9 +135,14 @@ function failure(run: () => void): ApplicationError {
   }
 
   if (!isApplicationError(caught)) {
-    throw new Error(
-      `Expected an application error, received ${String(caught)}.`,
-    );
+    const described =
+      caught === undefined
+        ? "nothing"
+        : caught instanceof Error
+          ? caught.message
+          : `a non-error value (${typeof caught})`;
+
+    throw new Error(`Expected an application error, received ${described}.`);
   }
 
   return caught;
@@ -245,7 +260,7 @@ describe("a recognised project that cannot run", () => {
     // Forwarded from detection unchanged, remedy included. Re-wording it here would put one condition's prose in two
     // catalogues, and the two would drift the first time either was edited.
     const { blocking } = gate(assessment, QatOperation.Execute);
-    expect(codesOf(blocking)).toContain("QAT-D005");
+    expect(codesOf(blocking)).toContain(DiagnosticCode.DependencyNotInstalled);
     expect(blocking[0]?.remediation).toBeDefined();
   });
 
@@ -264,26 +279,30 @@ describe("a recognised project that cannot run", () => {
     expect(assessment.requirements).toStrictEqual([]);
     expect(assessment.findings).toStrictEqual([]);
     expect(codesOf(gate(assessment, QatOperation.Execute).blocking)).toContain(
-      "QAT-D007",
+      DiagnosticCode.ManifestUnreadable,
     );
   });
 });
 
 describe("conditions detection reports", () => {
   it.each([
-    ["nothing identifying Cypress", { "readme.md": "" }, "QAT-D001"],
+    [
+      "nothing identifying Cypress",
+      { "readme.md": "" },
+      DiagnosticCode.FrameworkNotDetected,
+    ],
     [
       "a missing configuration",
       {
         "package.json": manifest({ devDependencies: { cypress: "^13.15.0" } }),
         "node_modules/cypress/package.json": CYPRESS_MANIFEST,
       },
-      "QAT-D002",
+      DiagnosticCode.ConfigurationMissing,
     ],
     [
       "an ambiguous configuration",
       healthy({ "cypress.config.js": "export default {};" }),
-      "QAT-D003",
+      DiagnosticCode.ConfigurationAmbiguous,
     ],
     [
       "an unreadable configuration format",
@@ -292,7 +311,7 @@ describe("conditions detection reports", () => {
         "cypress.json": "{}",
         "node_modules/cypress/package.json": CYPRESS_MANIFEST,
       },
-      "QAT-D004",
+      DiagnosticCode.ConfigurationUnsupported,
     ],
   ])("blocks execution for %s", async (_scenario, files, code) => {
     const { assessment } = await assessFiles(files);
@@ -394,7 +413,7 @@ describe("unsupported layouts", () => {
     // patterns would be advice for a project this directory is not.
     expect(
       codesOf(gate(assessment, QatOperation.Execute).blocking),
-    ).toStrictEqual(["QAT-D001"]);
+    ).toStrictEqual([DiagnosticCode.FrameworkNotDetected]);
   });
 });
 
@@ -458,15 +477,18 @@ describe("version policy", () => {
 
     // Detection reports a version that cannot read `cypress.config.*`, which is the same fact the policy would report.
     // One condition, one code: the policy requirement defers rather than repeating a sentence with a different number
-    // in it.
+    // in it. Both members are named, so a renumber cannot make this filter match nothing and the assertion below pass
+    // vacuously — the length check is what actually proves the filter is live.
     const versionCodes = codesOf(
       gate(assessment, QatOperation.Execute).blocking,
     ).filter(
       (code) =>
-        code === "QAT-D006" || code === ValidationCode.VersionBelowSupported,
+        code === DiagnosticCode.VersionIncompatible ||
+        code === ValidationCode.VersionBelowSupported,
     );
 
-    expect(versionCodes).toStrictEqual(["QAT-D006"]);
+    expect(versionCodes).toHaveLength(1);
+    expect(versionCodes).toStrictEqual([DiagnosticCode.VersionIncompatible]);
     expect(isExecutable(assessment)).toBe(false);
   });
 
@@ -515,12 +537,12 @@ describe("warnings that do not block", () => {
       "node_modules/cypress/package.json": CYPRESS_MANIFEST,
     });
 
-    // A D-code is the diagnosis's, and it reaches the gate through the forwarding requirement.
+    // A detection code reaches the gate through the forwarding requirement.
     // `assessment.findings` deliberately does not repeat it — asserting one there is asserting against a list that
     // cannot contain it.
     expect(codesOf(assessment.findings)).toStrictEqual([]);
     expect(codesOf(gate(assessment, QatOperation.Execute).warnings)).toContain(
-      "QAT-D010",
+      DiagnosticCode.ManifestMissing,
     );
     expect(readinessFor(assessment, QatOperation.Execute)).toBe(
       OperationReadiness.ReadyWithWarnings,
@@ -576,7 +598,7 @@ describe("warnings that do not block", () => {
 
     expect(codesOf(assessment.findings)).toStrictEqual([]);
     expect(codesOf(gate(assessment, QatOperation.Execute).warnings)).toContain(
-      "QAT-D012",
+      DiagnosticCode.DependencyUndeclared,
     );
     expect(isExecutable(assessment)).toBe(true);
   });
@@ -594,7 +616,7 @@ describe("what each part of an assessment holds", () => {
     expect(codesOf(assessment.findings)).toStrictEqual([]);
     expect(
       codesOf(gate(assessment, QatOperation.Execute).warnings),
-    ).toStrictEqual(["QAT-D012"]);
+    ).toStrictEqual([DiagnosticCode.DependencyUndeclared]);
     expect(
       codesOf(gate(assessment, QatOperation.Execute).blocking),
     ).toStrictEqual([]);
@@ -686,9 +708,13 @@ describe("the gate", () => {
       assertReadyFor(assessment, QatOperation.Execute);
     });
 
+    // The literal rather than `ErrorCode.projectInvalid`: this is the identifier a caller greps for in a CI log, and the
+    // point of asserting it is that it does not move silently.
     expect(error.code).toBe("QAT2005");
     expect(error.message).toContain("cannot be used for execute");
-    expect(error.context["blocking"]).toContain("QAT-D005");
+    expect(error.context["blocking"]).toContain(
+      DiagnosticCode.DependencyNotInstalled,
+    );
     expect(error.remediation).toBeDefined();
   });
 
@@ -706,8 +732,10 @@ describe("the gate", () => {
     const { blocking, warnings } = gate(assessment, QatOperation.Execute);
 
     // Concrete rather than a sorted-copy comparison, which would pass for two empty arrays.
-    expect(codesOf(blocking)).toStrictEqual(["QAT-D001"]);
-    expect(codesOf(warnings)).toStrictEqual(["QAT-D010"]);
+    expect(codesOf(blocking)).toStrictEqual([
+      DiagnosticCode.FrameworkNotDetected,
+    ]);
+    expect(codesOf(warnings)).toStrictEqual([DiagnosticCode.ManifestMissing]);
     expect(blocking.map((entry) => entry.severity)).toStrictEqual([
       DiagnosticSeverity.Error,
     ]);

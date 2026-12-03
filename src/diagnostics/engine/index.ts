@@ -44,7 +44,7 @@ export { planExecution } from "./plan.js";
 export type { PlanExecutionInput } from "./plan.js";
 
 /* Execution — one check, its outcome, and the conversion of a planned skip. */
-export { resolveTimeout, runCheck, skipFromPlan } from "./runner.js";
+export { runCheck, skipFromPlan } from "./runner.js";
 export type {
   CheckClockPort,
   CheckLoggerPort,

@@ -16,6 +16,9 @@
  * disagreement would surface as a header and a verdict describing different projects. Until this
  * function existed, the promise was kept only by no caller ever needing both.
  *
+ * It is now kept by `eslint.config.js` as well: `detectCypress` may only be imported from this module
+ * and from the detection package itself, so a fourth caller cannot quietly reintroduce a second read.
+ *
  * ## The one condition detection refuses to classify
  *
  * Detection throws when a manifest cannot be read, on the grounds that a broken file is a fault
@@ -53,14 +56,27 @@ import {
 
 import {
   GUIDANCE,
-  MINIMUM_CYPRESS_MAJOR,
+  // Aliased deliberately. This is the Cypress **format floor** — the first major that reads
+  // `cypress.config.*` — not the support policy, which is a release decision that lives in
+  // `validation/policy.ts` and happens to coincide today. The catalogue's name for it invites the two to
+  // be confused, so the confusion is stopped here, where the comparison is made.
+  MINIMUM_CYPRESS_MAJOR as CONFIG_FORMAT_FLOOR_MAJOR,
   type DiagnosticFacts,
 } from "./catalogue.js";
 
-export interface DiagnosticOptions {
-  /** How far to climb for a hoisted install. Carried through to the engine unchanged. */
-  readonly maxDepth?: number;
-}
+/**
+ * The options every entry point in this module accepts.
+ *
+ * Derived from the engine's own parameter rather than declared again. Three modules had each grown a
+ * `{ maxDepth?: number }`, and they agreed by accident — the kind of agreement that stops being true the
+ * first time the engine gains an option one of them forgets to copy. An alias cannot drift: if the
+ * engine's shape changes, this changes with it, or it stops compiling here.
+ *
+ * `NonNullable` because the engine declares the parameter optional.
+ */
+export type DiagnosticOptions = NonNullable<
+  Parameters<typeof detectCypress>[1]
+>;
 
 /** The manifest shape detection hands over, named once so the helpers below can refer to it. */
 type ProjectManifest = NonNullable<CypressDetection["packages"]["manifest"]>;
@@ -94,6 +110,10 @@ export type ProjectDescription =
  * reading again, which is the only way "one reading of one tree" can be a property of the code rather
  * than of everybody's discipline.
  *
+ * Only the engine call is guarded. Wrapping the diagnosis construction too would mean a defect in this
+ * module's own code was funnelled through the unreadable-manifest path, where it would be rethrown as an
+ * application error with a misleading origin.
+ *
  * Throws only for the failures `unreadableProjectDiagnosis` refuses: a permission error or a failing
  * disk is not a statement about the project, and neither layer has anything to add about it.
  */
@@ -103,19 +123,22 @@ export async function describeProject(
 ): Promise<ProjectDescription> {
   const maxDepth = options.maxDepth ?? DEFAULT_MAX_PARENT_DEPTH;
 
+  let detection: CypressDetection;
+
   try {
-    const detection = await detectCypress(root, { maxDepth });
-    return {
-      kind: "described",
-      detection,
-      diagnosis: diagnosisFrom(detection),
-    };
+    detection = await detectCypress(root, { maxDepth });
   } catch (error) {
     return {
       kind: "unreadable",
       diagnosis: unreadableProjectDiagnosis(root, error),
     };
   }
+
+  return {
+    kind: "described",
+    detection,
+    diagnosis: diagnosisFrom(detection),
+  };
 }
 
 /**
@@ -301,6 +324,10 @@ function factsOf(detection: CypressDetection): DiagnosticFacts {
  * What this function deliberately does not do is sort by severity. Severity is the catalogue's
  * decision, grouping by it belongs to whatever renders the report, and imposing a second order here
  * would give one finding two positions to be in.
+ *
+ * It does not deduplicate either. The two stages return disjoint sets by construction, so a repeated
+ * code would mean the catalogue has two entries for one condition — and collapsing it here would hide
+ * that behind output that merely looks tidy.
  */
 function findingsFor(
   detection: CypressDetection,
@@ -395,9 +422,9 @@ function finding(
 /**
  * Whether an installed version cannot read the configuration that is present.
  *
- * Only that comparison. Whether a version at or above the minimum is *supported* needs a policy, and
- * the policy lives in the validation layer — restating it here would give one question two answers
- * that eventually differ.
+ * Only that comparison, and only against the **format floor**. Whether a version at or above it is
+ * *supported* needs a policy, and the policy lives in the validation layer — restating it here would
+ * give one question two answers that eventually differ.
  */
 function isIncompatible(detection: CypressDetection): boolean {
   const version = detection.packages.installation?.version;
@@ -407,7 +434,7 @@ function isIncompatible(detection: CypressDetection): boolean {
 
   const major = majorOf(version);
 
-  return major !== undefined && major < MINIMUM_CYPRESS_MAJOR;
+  return major !== undefined && major < CONFIG_FORMAT_FLOOR_MAJOR;
 }
 
 /**
@@ -540,6 +567,12 @@ function identityFrom(
  */
 function frameworkOf(detection: CypressDetection): FrameworkEvidence {
   const { declaration, installation } = detection.packages;
+
+  // The engine's first-listed configuration, named as the project's configuration. When there is more
+  // than one, `ConfigurationAmbiguous` is the finding that explains it and `configurationsFound`
+  // carries the full set — picking one here is a reading of the engine's ordering, not a choice this
+  // module makes. Narrowing it to `undefined` when ambiguous would be worse: the layout classifier
+  // would then be handed "no configuration" for a project that has two.
   const [configuration] = detection.configurations;
 
   return {

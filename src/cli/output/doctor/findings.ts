@@ -18,7 +18,8 @@
  *      truncates.
  *
  *   4. Nothing is invented. Every line printed comes from the outcome; the renderer adds labels and indentation,
- *      never claims.
+ *      never claims. The one sentence this file owns — the fallback when an outcome has nothing to say — is chosen
+ *      by the outcome's status, so it can never say "no problem" above a failure.
  *
  *   5. Nothing is stringified blindly. `String(value)` on an `unknown` yields "[object Object]", so every branch
  *      below narrows to a primitive first.
@@ -26,9 +27,9 @@
  * ## The model this renders, and the two translations it needs
  *
  * The catalogue speaks in lowercase outcomes (`passed`, `warned`, `failed`, `skipped`) over a three-level
- * severity, while the presentation layer has its own closed vocabularies. Both mappings are written out
- * explicitly below rather than cast away, because a cast here would silently render an outcome the table has no
- * row for.
+ * severity, while the presentation layer has its own closed vocabularies. Both mappings are exhaustive `Record`s
+ * over the model's unions rather than loose string maps, because a cast or a fallback would silently render an
+ * outcome the table has no row for — and "renders something plausible" is the failure mode a report cannot afford.
  *
  * Note what does not exist in the model: there is no `error` status. A check that crashed is a defect in this
  * program, not a condition of a project, and it is handled where it happens — so the layout keeps its `ERROR` row
@@ -40,9 +41,10 @@
  * here comes from `core/application/checks`, which is where the catalogue declares the shape a report is.
  */
 import {
+  CheckSeverity,
+  CheckSkipReason,
   CheckStatus,
   type CheckOutcome,
-  type CheckSeverity,
 } from "../../../core/application/checks.js";
 
 import {
@@ -60,6 +62,18 @@ const MAX_DETAIL_LINES = 24;
 const MAX_EVIDENCE_ENTRIES = 6;
 const MAX_EVIDENCE_VALUE_LENGTH = 80;
 const MAX_EVIDENCE_ARRAY_ITEMS = 5;
+
+/** The sentence this file owns, for an outcome that passed with nothing to report. */
+const NOTHING_TO_REPORT = "No problem found.";
+
+/**
+ * The sentence for an outcome that did not pass but carried no message of its own.
+ *
+ * Deliberately not the same sentence as `NOTHING_TO_REPORT`: an outcome with a status of `failed` or `warned` must
+ * never open with a reassurance, and the model's findings carry `explanation` rather than `message`, so this path is
+ * the ordinary one rather than a corner.
+ */
+const NOTHING_QUOTABLE = "The check did not pass — see the detail below.";
 
 // ---------------------------------------------------------------------------
 // Model → presentation
@@ -83,16 +97,15 @@ const PRESENTATION_STATUS: Readonly<Record<CheckStatus, PresentationStatus>> =
 /**
  * Tone per severity.
  *
- * Keyed by the lowercased value rather than by the union, because the catalogue's severity is a three-level
- * *impact* scale while the layout's palette is a five-level one — they are different vocabularies that happen to
- * share some words. An unmapped value renders plain rather than raising: a report must never fail to print
- * because one of its findings used a weight we had not met.
+ * Keyed by `CheckSeverity`, so adding a fourth weight is a compile error here rather than a finding that renders
+ * silently unstyled. An earlier version keyed this by `string` with a `?? "plain"` fallback, which defeated the
+ * guarantee the table above relies on: the layout's *palette* has five tones, but the *severity* it is chosen from
+ * has three values, and only the latter decides what the key is.
  */
-const TONE_BY_SEVERITY: Readonly<Record<string, Tone>> = Object.freeze({
-  error: "danger",
-  warning: "warning",
-  information: "muted",
-  info: "muted",
+const TONE_BY_SEVERITY: Readonly<Record<CheckSeverity, Tone>> = Object.freeze({
+  [CheckSeverity.Error]: "danger",
+  [CheckSeverity.Warning]: "warning",
+  [CheckSeverity.Information]: "muted",
 });
 
 /** The severity as its own word, uppercased for the column. Truthful: no mapping is invented. */
@@ -141,10 +154,8 @@ export function renderOutcome(
         COLUMNS.severity,
       )
     : " ".repeat(COLUMNS.severity);
-  const severityPaint =
-    TONE_BY_SEVERITY[outcome.severity.toLowerCase()] ?? "plain";
   const severityCellLabel = showSeverity
-    ? layout.paint(severityCell, severityPaint)
+    ? layout.paint(severityCell, TONE_BY_SEVERITY[outcome.severity])
     : severityCell;
 
   // `fit` truncates: a dotted check identifier is up to twice the column's width, and `padEnd` alone would push
@@ -192,8 +203,9 @@ export function renderOutcome(
   if (finding !== undefined) {
     const detail = detailOf(finding);
 
-    if (typeof detail.code === "string" && detail.code !== "") {
-      details.push(...layout.wrap(`Code: ${detail.code}`));
+    const code = asString(detail.code);
+    if (code !== undefined) {
+      details.push(...layout.wrap(`Code: ${code}`));
     }
 
     const explanation = asString(detail.explanation);
@@ -226,28 +238,40 @@ export function renderOutcome(
 /**
  * The line a reader sees first.
  *
- * A finding's message when there is one — including on a pass, where it is an observation worth printing — and a
- * plain statement otherwise. "No problem found" rather than an empty line, because a row with no text reads as a
- * rendering failure.
+ * The order is message, then explanation, because the catalogue's findings carry `explanation` rather than
+ * `message` — so the second is the ordinary case, not a fallback.
  *
- * The absent case is real and is not narrowed away: `CheckPassed.finding` is optional, so a passing outcome with
- * nothing to report has no finding at all. `detailOf` returns an empty detail for it, and the fallback below is the
- * sentence that renders.
+ * The last sentence is chosen by the outcome's status and never by its shape. An earlier version returned
+ * "No problem found." whenever no message was present, which meant a `failed` outcome with no `message` field
+ * opened with a reassurance directly above its own explanation. A report may be terse; it may not contradict itself.
+ *
+ * "No problem found" rather than an empty line for a pass, because a row with no text reads as a rendering failure.
  */
 function messageOf(outcome: CheckOutcome): string {
   if (outcome.status === CheckStatus.Skipped) return "Not run.";
 
-  return asString(detailOf(outcome.finding).message) ?? "No problem found.";
+  const detail = detailOf(outcome.finding);
+  const quotable = asString(detail.message) ?? asString(detail.explanation);
+  if (quotable !== undefined) return quotable;
+
+  return outcome.status === CheckStatus.Passed
+    ? NOTHING_TO_REPORT
+    : NOTHING_QUOTABLE;
 }
+
 /**
  * The sentence for a skipped outcome.
  *
  * The model carries the reason as a value and the explanation as prose, so this joins them rather than writing a
  * second set of sentences: the catalogue's wording is the wording, and a renderer that rephrased it would give one
  * condition two descriptions.
+ *
+ * Compared against the enum member, not against a string literal. A literal here would keep compiling after the
+ * member were renamed and would silently take the wrong branch — the same "restated fact" defect this codebase keeps
+ * deleting.
  */
-function skipSentence(reason: string, explanation: string): string {
-  return reason === "precondition-failed"
+function skipSentence(reason: CheckSkipReason, explanation: string): string {
+  return reason === CheckSkipReason.PreconditionFailed
     ? `Skipped — ${explanation}`
     : `Not run (${reason}) — ${explanation}`;
 }
@@ -281,11 +305,10 @@ interface FindingDetail {
  *     whole type is opaque and every member read on it is unsafe. Accepting `unknown` here means that costs a
  *     missing line rather than a broken report.
  *
- * No assertion appears below, deliberately. Once `unknown` is narrowed to a non-null `object`, an interface whose
- * members are all optional accepts it as written — so `as FindingDetail` would be an annotation pretending to be a
- * conversion, and the compiler is right to reject it. The annotated local says what is meant: this value is being
- * *read as* a detail, not converted into one. If the assignment ever fails, the shape really has changed and the
- * error should say so rather than being silenced.
+ * No assertion appears in this file. Where a shape has only optional named members, a non-null `object` already
+ * satisfies it and an annotated local says what is meant; where a shape needs an index signature, an `is` predicate
+ * does the narrowing. `as` would be an annotation pretending to be a conversion, and it would hide the day the real
+ * shape changed.
  */
 function detailOf(finding: unknown): FindingDetail {
   if (typeof finding !== "object" || finding === null) return {};
@@ -307,32 +330,51 @@ function asString(value: unknown): string | undefined {
 }
 
 /**
+ * Whether a value is a non-array object, and can therefore be read by key.
+ *
+ * A type predicate rather than a cast, because `Record<string, unknown>` needs an index signature and `object` does
+ * not supply one — this is the case `FindingDetail` above cannot cover, and a predicate covers it without an
+ * assertion.
+ */
+function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
  * Narrows an unknown value to a remediation.
  *
- * Written as a predicate rather than a cast so a finding carrying some other shape is simply not printed, instead
- * of producing "undefined" lines in the middle of a report. The `summary` check is the whole test: a remediation
- * without one has nothing to say first, and every other member is optional by definition.
+ * Each member is checked rather than cast wholesale: a remediation with some other shape is simply not printed,
+ * and one that is half-valid prints the half that is real. The `summary` check is the gate — a remediation without
+ * one has nothing to say first, and every other member is optional by definition.
  */
 function asRemediation(value: unknown): Remediation | undefined {
-  if (typeof value !== "object" || value === null) return undefined;
-  if (
-    !("summary" in value) ||
-    typeof value.summary !== "string" ||
-    value.summary.trim() === ""
-  ) {
-    return undefined;
-  }
+  if (!isRecord(value)) return undefined;
 
-  return value as Remediation;
+  const summary = asString(value["summary"]);
+  if (summary === undefined) return undefined;
+
+  const steps = value["steps"];
+  const command = asString(value["command"]);
+  const documentation = asString(value["documentation"]);
+
+  return {
+    summary,
+    ...(Array.isArray(steps)
+      ? {
+          steps: steps
+            .map((step: unknown) => asString(step))
+            .filter((step): step is string => step !== undefined),
+        }
+      : {}),
+    ...(command === undefined ? {} : { command }),
+    ...(documentation === undefined ? {} : { documentation }),
+  };
 }
 
 function asEvidence(
   value: unknown,
 ): Readonly<Record<string, unknown>> | undefined {
-  if (typeof value !== "object" || value === null || Array.isArray(value))
-    return undefined;
-
-  return value as Readonly<Record<string, unknown>>;
+  return isRecord(value) ? value : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -406,7 +448,7 @@ export function renderEvidence(
 
   const suffix =
     entries.length > MAX_EVIDENCE_ENTRIES
-      ? ` (+${entries.length - MAX_EVIDENCE_ENTRIES} more)`
+      ? `(+${entries.length - MAX_EVIDENCE_ENTRIES} more)`
       : "";
 
   return layout.wrap(`Evidence: ${rendered.join(", ")}${suffix}`);

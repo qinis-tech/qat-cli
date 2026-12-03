@@ -4,9 +4,10 @@
  *
  * 1. **Mapping** — a verdict becomes an outcome, and a finding is carried through untouched.
  * 2. **Isolation** — a check that throws becomes a reported outcome, never an exception and never a clean result.
- * 3. **Observation** — the clock and the logger see the run, in the right order, with the bound applied to the duration rather
- *    than to the check.
- * 4. **Bounds** — the resolution order is category, then default, clamped by the ceiling and by what remains of the run.
+ * 3. **Observation** — the clock and the logger see the run, in the right order, with the bound applied to the *duration
+ *    comparison* rather than to the check.
+ * 4. **Bounds** — two numbers, resolved once: the category bound (a statement about the check) and the effective bound (a
+ *    statement about the schedule), clamped by the ceiling and by what remains of the run.
  *
  * Everything is injected: a clock whose readings the test advances, a logger that records, and a check that is a two-line
  * function. No timers, no sleeping, and no real catalogue — which is what makes a suite about *timeouts* run in microseconds.
@@ -31,7 +32,7 @@ import type {
   RunnablePlannedCheck,
 } from "~/diagnostics/engine/runner.js";
 import {
-  resolveTimeout,
+  resolveBounds,
   runCheck,
   skipFromPlan,
 } from "~/diagnostics/engine/runner.js";
@@ -230,9 +231,9 @@ describe("runCheck", () => {
     /**
      * A check whose `evaluate` throws the given value.
      *
-     * Built from the fixture and then overridden, rather than by passing a throwing function as `verdict`: the fixture's parameter
-     * is `CheckVerdict | (() => CheckVerdict)`, and routing a throw through that union made the test's intent — "the check throws"
-     * — depend on which branch of a fixture's conditional ran.
+     * Built from the fixture and then overridden, rather than by passing a throwing function as `verdict`: the fixture's
+     * parameter is `CheckVerdict | (() => CheckVerdict)`, and routing a throw through that union made the test's intent —
+     * "the check throws" — depend on which branch of a fixture's conditional ran.
      */
     function throwing(thrown: unknown): CheckDefinition {
       return {
@@ -246,8 +247,8 @@ describe("runCheck", () => {
     it("reports a throwing check as skipped rather than propagating", () => {
       const { logger } = recordingLogger();
 
-      // Deliberately not wrapped in an `expect(...).toThrow` assertion: if `runCheck` propagated, this line fails the test with the
-      // throw itself, which says more than an assertion about a wrapper would.
+      // Deliberately not wrapped in an `expect(...).toThrow` assertion: if `runCheck` propagated, this line fails the test
+      // with the throw itself, which says more than an assertion about a wrapper would.
       const outcome = runCheck({
         planned: runnable(throwing(new Error("boom"))),
         facts,
@@ -256,8 +257,8 @@ describe("runCheck", () => {
         policy,
       });
 
-      // Not `failed`: the project has done nothing wrong. Not `passed`: the question was never answered. `skipped` with a cause is
-      // the only honest status, and it keeps the rest of the run alive.
+      // Not `failed`: the project has done nothing wrong. Not `passed`: the question was never answered. `skipped` with a
+      // cause is the only honest status, and it keeps the rest of the run alive.
       expect(outcome).toMatchObject({
         status: CheckStatus.Skipped,
         reason: CheckSkipReason.InputUnavailable,
@@ -283,6 +284,44 @@ describe("runCheck", () => {
       expect(outcome.explanation).toMatch(/not in your project/);
     });
 
+    it("names a stable error code in the explanation, so a crash is searchable", () => {
+      const { logger } = recordingLogger();
+
+      const outcome = runCheck({
+        planned: runnable(throwing(new Error("boom"))),
+        facts,
+        clock: movableClock(),
+        logger,
+        policy,
+      });
+
+      if (outcome.status !== CheckStatus.Skipped)
+        throw new Error("Expected a skipped outcome.");
+
+      // The code is the handle a bug report quotes; the message and stack stay out of it, because the first may carry a
+      // project value and the second carries absolute paths.
+      expect(outcome.explanation).toMatch(/QAT-DIAG-CHECK-CRASHED/);
+    });
+
+    it("carries a thrown ApplicationError's own code rather than the generic one", () => {
+      const { logger } = recordingLogger();
+      const coded = Object.assign(new Error("configuration refused"), {
+        code: "QAT-CONFIG-001",
+      });
+
+      const outcome = runCheck({
+        planned: runnable(throwing(coded)),
+        facts,
+        clock: movableClock(),
+        logger,
+        policy,
+      });
+
+      if (outcome.status !== CheckStatus.Skipped)
+        throw new Error("Expected a skipped outcome.");
+      expect(outcome.explanation).toMatch(/QAT-CONFIG-001/);
+    });
+
     it("contains a thrown value that is not an Error, because a check can throw anything", () => {
       const { logger } = recordingLogger();
 
@@ -294,9 +333,25 @@ describe("runCheck", () => {
         policy,
       });
 
-      // An object rather than a string: it is what a hostile or third-party throw actually looks like, and it exercises the same
-      // path — the runner must not depend on `instanceof Error` to decide whether it may continue.
+      // An object rather than a string: it is what a hostile or third-party throw actually looks like, and it exercises
+      // the same path — the runner must not depend on `instanceof Error` to decide whether it may continue.
       expect(outcome.status).toBe(CheckStatus.Skipped);
+    });
+
+    it("recovers the code from a non-Error throw that carries one", () => {
+      const { logger } = recordingLogger();
+
+      const outcome = runCheck({
+        planned: runnable(throwing({ code: "EBOOM" })),
+        facts,
+        clock: movableClock(),
+        logger,
+        policy,
+      });
+
+      if (outcome.status !== CheckStatus.Skipped)
+        throw new Error("Expected a skipped outcome.");
+      expect(outcome.explanation).toMatch(/EBOOM/);
     });
   });
 
@@ -389,8 +444,8 @@ describe("runCheck", () => {
         policy,
       });
 
-      // One start event already recorded when `evaluate` runs. Reversed, the trail would name the check only after it returned —
-      // which is precisely the case a hang never reaches.
+      // One start event already recorded when `evaluate` runs. Reversed, the trail would name the check only after it
+      // returned — which is precisely the case a hang never reaches.
       expect(order).toStrictEqual(["evaluate:1"]);
     });
 
@@ -431,8 +486,8 @@ describe("runCheck", () => {
         policy,
       });
 
-      // `runtime` is bounded at 1 000 in the policy above, so a millisecond past it is slow — and still a pass, because the
-      // bound is measured, not enforced.
+      // `runtime` is bounded at 1 000 in the policy above, so a millisecond past it is slow — and still a pass, because
+      // the bound is measured, not enforced.
       expect(only(finished, "finished event").slow).toBe(true);
     });
 
@@ -454,6 +509,33 @@ describe("runCheck", () => {
       });
 
       expect(only(finished, "finished event").slow).toBe(false);
+    });
+
+    it("does not call a check slow merely because the run was nearly out of budget", () => {
+      // The regression this suite exists to keep closed. `slow` is measured against the check's *category* bound, never
+      // against the clamped remainder: a 300 ms check with 50 ms of run budget left is a late check, not a slow one, and
+      // the earlier implementation published the scheduling fact as a performance claim.
+      const clock = movableClock();
+      const { logger, finished } = recordingLogger();
+
+      const outcome = runCheck({
+        planned: runnable(
+          check(() => {
+            clock.advance(300);
+            return { verdict: "pass" };
+          }),
+        ),
+        facts,
+        clock,
+        logger,
+        policy,
+        remainingMs: 50,
+      });
+
+      const finish = only(finished, "finished event");
+      expect(finish.durationMs).toBe(300);
+      expect(finish.slow).toBe(false);
+      expect(outcome.status).toBe(CheckStatus.Passed);
     });
 
     it("records the outcome's status on the finish event, so a log can be grouped without the report", () => {
@@ -494,7 +576,25 @@ describe("runCheck", () => {
         policy,
       });
 
-      expect(only(finished, "finished event").status).toBe(CheckStatus.Skipped);
+      const finish = only(finished, "finished event");
+      expect(finish.status).toBe(CheckStatus.Skipped);
+      // The one field that makes a crash traceable: a status alone says a question went unanswered, not that QAT's own code
+      // failed to answer it.
+      expect(finish.errorCode).toBe("QAT-DIAG-CHECK-CRASHED");
+    });
+
+    it("records no error code for a check that answered", () => {
+      const { logger, finished } = recordingLogger();
+
+      runCheck({
+        planned: runnable(check({ verdict: "pass" })),
+        facts,
+        clock: movableClock(),
+        logger,
+        policy,
+      });
+
+      expect(only(finished, "finished event")).not.toHaveProperty("errorCode");
     });
   });
 });
@@ -569,8 +669,8 @@ describe("skipFromPlan", () => {
   });
 
   it("carries no duration, because the outcome union has no field for one", () => {
-    // Recorded here rather than in the type's documentation: timings belong to the structured log, where the runner puts them,
-    // and a duration smuggled into an explanation would be a second, untypechecked channel.
+    // Recorded here rather than in the type's documentation: timings belong to the structured log, where the runner puts
+    // them, and a duration smuggled into an explanation would be a second, untypechecked channel.
     const outcome = skipFromPlan({
       planned: plannedSkip(definition, { kind: "filtered", by: "category" }),
     });
@@ -580,73 +680,94 @@ describe("skipFromPlan", () => {
 });
 
 /* -------------------------------------------------------------------------- */
-/* resolveTimeout                                                            */
+/* resolveBounds                                                             */
 /* -------------------------------------------------------------------------- */
 
-describe("resolveTimeout", () => {
-  it("uses the category's own bound", () => {
+describe("resolveBounds", () => {
+  it("uses the category's own bound for both numbers when the run is unconstrained", () => {
     expect(
-      resolveTimeout(
+      resolveBounds(
         check(
           { verdict: "pass" },
           { id: "cypress.installed", category: "cypress-installation" },
         ),
         policy,
       ),
-    ).toBe(2_000);
+    ).toStrictEqual({ categoryMs: 2_000, effectiveMs: 2_000 });
   });
 
   it("falls back to the default for a category the policy does not name", () => {
-    // A partial record is legal in the policy, so this path is reachable: an override may set one category and leave the rest.
+    // A partial record is legal in the policy, so this path is reachable: an override may set one category and leave the
+    // rest.
     expect(
-      resolveTimeout(
+      resolveBounds(
         check(
           { verdict: "pass" },
           { id: "project.recognised", category: "project-structure" },
         ),
         policy,
       ),
-    ).toBe(5_000);
+    ).toStrictEqual({ categoryMs: 5_000, effectiveMs: 5_000 });
   });
 
-  it("clamps to the policy ceiling, even if a hand-built policy names more", () => {
+  it("clamps the category bound to the policy ceiling, even if a hand-built policy names more", () => {
     const generous: TimeoutPolicy = {
       ...policy,
       categoryTimeoutMs: { runtime: MAX_CHECK_TIMEOUT_MS * 2 },
     };
 
-    expect(resolveTimeout(check({ verdict: "pass" }), generous)).toBe(
-      MAX_CHECK_TIMEOUT_MS,
-    );
+    expect(resolveBounds(check({ verdict: "pass" }), generous)).toStrictEqual({
+      categoryMs: MAX_CHECK_TIMEOUT_MS,
+      effectiveMs: MAX_CHECK_TIMEOUT_MS,
+    });
   });
 
   it("is bounded by the run's remaining time when that is smaller", () => {
-    expect(resolveTimeout(check({ verdict: "pass" }), policy, 250)).toBe(250);
+    expect(
+      resolveBounds(check({ verdict: "pass" }), policy, 250),
+    ).toStrictEqual({
+      categoryMs: 1_000,
+      effectiveMs: 250,
+    });
+  });
+
+  it("keeps the category bound intact when the remainder clamps it", () => {
+    // The two numbers answer different questions, and this is the case that proves they are not the same number: the
+    // check still has a 1 000 ms category bound, and only 50 ms of run left to use it.
+    expect(resolveBounds(check({ verdict: "pass" }), policy, 50)).toStrictEqual(
+      {
+        categoryMs: 1_000,
+        effectiveMs: 50,
+      },
+    );
   });
 
   it("is not raised by a remainder larger than the check's own bound", () => {
-    expect(resolveTimeout(check({ verdict: "pass" }), policy, 9_000)).toBe(
-      1_000,
-    );
+    expect(
+      resolveBounds(check({ verdict: "pass" }), policy, 9_000),
+    ).toStrictEqual({
+      categoryMs: 1_000,
+      effectiveMs: 1_000,
+    });
   });
 
-  it("returns a non-positive value when nothing remains, which the caller reads as 'do not start'", () => {
-    expect(resolveTimeout(check({ verdict: "pass" }), policy, 0)).toBe(0);
-    expect(resolveTimeout(check({ verdict: "pass" }), policy, -5)).toBe(-5);
+  it("reports a non-positive effective bound when nothing remains, which the caller reads as 'do not start'", () => {
+    expect(
+      resolveBounds(check({ verdict: "pass" }), policy, 0).effectiveMs,
+    ).toBe(0);
+    expect(
+      resolveBounds(check({ verdict: "pass" }), policy, -5).effectiveMs,
+    ).toBe(-5);
   });
 
-  it("is pure: the same inputs give the same bound, so a printed policy explains a run", () => {
+  it("is pure: the same inputs give the same bounds, so a printed policy explains a run", () => {
     const definition = check({ verdict: "pass" });
 
-    expect(resolveTimeout(definition, policy, 500)).toBe(
-      resolveTimeout(definition, policy, 500),
+    expect(resolveBounds(definition, policy, 500)).toStrictEqual(
+      resolveBounds(definition, policy, 500),
     );
   });
 });
-
-/* -------------------------------------------------------------------------- */
-/* One check, one category                                                   */
-/* -------------------------------------------------------------------------- */
 
 /* -------------------------------------------------------------------------- */
 /* Identity and evidence                                                     */
@@ -654,8 +775,8 @@ describe("resolveTimeout", () => {
 
 describe("identity", () => {
   it("carries the category the check declared, not one derived from its identifier", () => {
-    // The two are separate axes: `cypress.installed` is grouped under `cypress-installation` for a reader, and the runner must
-    // not try to infer that from the string.
+    // The two are separate axes: `cypress.installed` is grouped under `cypress-installation` for a reader, and the runner
+    // must not try to infer that from the string.
     const { logger } = recordingLogger();
 
     const outcome = runCheck({
@@ -680,9 +801,9 @@ describe("identity", () => {
 
     let received: CheckFacts | undefined;
 
-    // Built inline rather than through the fixture, because this test is about the argument the runner hands over — the fixture
-    // exists to vary *verdicts*, and bending it to capture arguments needed a cast that then silently changed what `evaluate`
-    // returned.
+    // Built inline rather than through the fixture, because this test is about the argument the runner hands over — the
+    // fixture exists to vary *verdicts*, and bending it to capture arguments needed a cast that then silently changed what
+    // `evaluate` returned.
     const spying: CheckDefinition = {
       ...check({ verdict: "pass" }),
       evaluate: (given) => {

@@ -13,7 +13,8 @@
  * which is the least useful sentence a tool can produce at the moment somebody is trying to run their tests.
  *
  * So this module names the first blocking condition from whichever source produced it, and falls back to a
- * sentence that says which source to go and read. It never invents a cause.
+ * sentence that says which source to go and read. It never invents a cause — and it never assembles one from
+ * two, which is why the second source is consulted only when the first said nothing.
  */
 import {
   CheckStatus,
@@ -28,6 +29,13 @@ import {
 } from "../../core/application/validation.js";
 import { ErrorCode, InvalidProjectError } from "../../core/errors/index.js";
 
+/** Said when the gate is blocked but the caller carried nothing quotable. */
+const NO_DETAIL =
+  "a health check failed and no detail was carried into this command. Run `qat doctor` to see it.";
+
+/** Said when the condition is known but its remedy was not carried into this command. */
+const NO_REMEDY = "Run `qat doctor` to see everything that was found.";
+
 /**
  * What a caller may bring along to make a refusal specific.
  *
@@ -41,6 +49,24 @@ import { ErrorCode, InvalidProjectError } from "../../core/errors/index.js";
 export interface GateEvidence {
   /** The outcomes the doctor produced for this project, when it has been run. */
   readonly outcomes?: readonly CheckOutcome[];
+}
+
+/**
+ * The gate's word, derived from the gate's own lists.
+ *
+ * Counts rather than items, so a caller cannot pass one array and a readiness computed from a different one.
+ *
+ * Exported because the gate module owns the gate's word, and because a `readiness` that is *assigned* rather
+ * than *computed* is how a gate came to report `ready-with-warnings` while its own `blocking` array held two
+ * error-severity entries. One function reading the numbers it describes makes that state unrepresentable.
+ */
+export function readinessOf(input: {
+  readonly blocking: number;
+  readonly warnings: number;
+}): OperationReadiness {
+  if (input.blocking > 0) return OperationReadiness.Blocked;
+  if (input.warnings > 0) return OperationReadiness.ReadyWithWarnings;
+  return OperationReadiness.Ready;
 }
 
 /**
@@ -67,25 +93,31 @@ export function assertReadyFor(
 
   const root = assessment.diagnosis.identity.root;
 
-  // Two sources, in the order a reader fixes them: a project that cannot be parsed is a more fundamental
-  // problem than a runtime that needs upgrading, and the assessment already ordered validation's findings by
-  // severity for the same reason.
+  // Validation's findings are read first because the assessment orders them that way: a project that cannot be
+  // parsed is a more fundamental problem than a runtime that needs upgrading.
   const finding = firstBlockingFinding(gate.blocking);
-  const outcome = firstFailedOutcome(evidence.outcomes);
+
+  // The checks are consulted ONLY when validation said nothing. This one condition is what stops the message
+  // below from being a blend: with `outcome` forced to `undefined` whenever a finding exists, both fallbacks
+  // draw from the same source, so the reader is never shown one problem's explanation beside another's remedy.
+  const outcome =
+    finding === undefined ? firstFailedOutcome(evidence.outcomes) : undefined;
 
   const explanation =
-    finding?.explanation ??
-    outcome?.finding.explanation ??
-    "a health check failed and no detail was carried into this command. Run `qat doctor` to see it.";
-
+    finding?.explanation ?? outcome?.finding.explanation ?? NO_DETAIL;
   const remediation =
-    finding?.remediation ??
-    outcome?.finding.remediation ??
-    "Run `qat doctor` to see everything that was found.";
+    finding?.remediation ?? outcome?.finding.remediation ?? NO_REMEDY;
 
+  // Deduplicated because a validation finding promoted into an outcome names the same condition twice, and
+  // "QAT-V001, QAT-V001" in a context field is the duplicate the report was fixed to stop emitting, one layer
+  // down.
   const codes = [
-    ...gate.blocking.map((blocking) => blocking.code),
-    ...(evidence.outcomes === undefined ? [] : failedCodes(evidence.outcomes)),
+    ...new Set([
+      ...gate.blocking.map((blocking) => blocking.code),
+      ...(evidence.outcomes === undefined
+        ? []
+        : failedCodes(evidence.outcomes)),
+    ]),
   ];
 
   throw new InvalidProjectError(

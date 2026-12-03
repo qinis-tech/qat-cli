@@ -168,6 +168,7 @@ import {
   DiagnosticSeverity,
 } from "../../core/application/diagnostics.js";
 import type { FrameworkDeclaration } from "../../core/domain/index.js";
+import { NODE_MODULES_DIRECTORY, PACKAGE_MANIFEST_FILE } from "../contracts.js";
 
 /**
  * The first Cypress major that can read a `cypress.config.*` file.
@@ -192,6 +193,16 @@ import type { FrameworkDeclaration } from "../../core/domain/index.js";
  * Cypress major rather than immediately — which is the worst time to discover it.
  */
 export const MINIMUM_CYPRESS_MAJOR = 10;
+
+/**
+ * How the create-a-file advice names the file.
+ *
+ * One constant because the same phrase is offered by three remedies and a reader comparing two of them
+ * should not find two different spellings. Deliberately not the full supported set: that registry lives
+ * in the detection module, and importing it here would create a second copy this layer could disagree
+ * with. These are the two extensions every project actually uses.
+ */
+const CONFIG_FILE_EXAMPLE = "cypress.config.ts (or cypress.config.js)";
 
 /**
  * Everything a catalogue entry may need in order to describe itself.
@@ -293,39 +304,42 @@ function hasCypressEvidence(facts: DiagnosticFacts): boolean {
 /**
  * What to suggest when there is no *usable* configuration.
  *
- * Ordered by specificity, because the general advice is wrong more often than it is right:
+ * Ordered by specificity, and in the **same order as the explanations that call it** — because a remedy
+ * and its explanation are one message, and a reader told "Cypress 13.6.0 is installed but there is no
+ * configuration file" and then advised "you are probably one directory too high" has been handed two
+ * incompatible diagnoses of the same project.
  *
  * 1. A directory on the path — creating a file cannot succeed, so say what is actually in the way.
  * 2. A configuration one directory away — the file exists, so sending the reader to write another one
  *    creates a second project instead of finding the first.
- * 3. A declared workspace — the reader is almost certainly one level too high, which is why the patterns
- *    are named rather than expanded.
- * 4. Nothing known — the honest general instruction, with both common extensions, because naming only
- *    `.ts` sends a JavaScript project looking for a toolchain it does not need.
+ * 3. Cypress evidence in *this* directory — the fix is a file here, not a different working directory.
+ * 4. A declared workspace — the reader is almost certainly one level too high.
+ * 5. Nothing known — the honest general instruction.
  *
  * The file is named in every branch because the alternative reading is now live: "create a configuration
  * file" in a project that already has `qat.config.json` sounds like advice to create a second one of
  * those, which would satisfy the instruction and change nothing about the condition being reported.
- *
- * Two extensions are named, not the full supported set. The authority for that set is the filename
- * registry in the Cypress detection module, which is a list this layer would have to import and could
- * then disagree with; naming the two every project actually uses keeps the sentence short and stays true
- * however the registry grows.
  */
 function configurationRemedy(facts: DiagnosticFacts): string {
   if (facts.occupiedConfigurationPaths.length > 0) {
-    return `Rename or remove the directory at ${listOf(facts.occupiedConfigurationPaths)}, then create cypress.config.ts (or cypress.config.js).`;
+    return `Rename or remove the directory at ${listOf(facts.occupiedConfigurationPaths)}, then create ${CONFIG_FILE_EXAMPLE}.`;
   }
 
   if (facts.misplacedConfigurations.length > 0) {
     return `Move ${listOf(facts.misplacedConfigurations)} to the project root and rename it to cypress.config.ts.`;
   }
 
-  if (facts.workspaces.length === 0) {
-    return "Create cypress.config.ts (or cypress.config.js) for Cypress, or run this in the right directory.";
+  // Cypress is evidenced *here*. The next step is a file in this directory, and telling the reader to
+  // run somewhere else would contradict the explanation they were just given.
+  if (hasCypressEvidence(facts)) {
+    return `Create ${CONFIG_FILE_EXAMPLE} in ${facts.root}.`;
   }
 
-  return `This looks like a workspace root (${listOf(facts.workspaces)}). Run the command from the package directory.`;
+  if (facts.workspaces.length > 0) {
+    return `This looks like a workspace root (${listOf(facts.workspaces)}). Run the command from the package directory that contains the Cypress project.`;
+  }
+
+  return `Create ${CONFIG_FILE_EXAMPLE} for Cypress, or run this in the right directory.`;
 }
 
 export const GUIDANCE: Readonly<Record<DiagnosticCode, Guidance>> = {
@@ -346,13 +360,11 @@ export const GUIDANCE: Readonly<Record<DiagnosticCode, Guidance>> = {
       facts.workspaces.length === 0
         ? {
             explanation: `No Cypress project was found in ${facts.root}: no Cypress configuration, dependency, installation or cypress directory.`,
-            remediation:
-              "Run this command in the directory that contains your Cypress tests, or add Cypress and a Cypress configuration to this project.",
+            remediation: `Run this command in the directory that contains your Cypress tests, or add Cypress and a Cypress configuration to this project.`,
           }
         : {
             explanation: `No Cypress project was found in ${facts.root}, which declares workspaces (${listOf(facts.workspaces)}).`,
-            remediation:
-              "Run the command from the package directory that contains the Cypress project, rather than from the workspace root.",
+            remediation: `Run the command from the package directory that contains the Cypress project, rather than from the workspace root.`,
           },
   },
 
@@ -418,8 +430,7 @@ export const GUIDANCE: Readonly<Record<DiagnosticCode, Guidance>> = {
     severity: DiagnosticSeverity.Error,
     describe: (facts) => ({
       explanation: `More than one Cypress configuration was found in ${facts.root}.`,
-      remediation:
-        "Keep one Cypress configuration file and delete the others; qat.config.json is a separate file and is not the ambiguity.",
+      remediation: `Keep one Cypress configuration file and delete the others; qat.config.json is a separate file and is not the ambiguity.`,
     }),
   },
 
@@ -445,16 +456,22 @@ export const GUIDANCE: Readonly<Record<DiagnosticCode, Guidance>> = {
           ? `${facts.root} uses a Cypress configuration format this build cannot use.`
           : `${facts.root} uses ${listOf(facts.unsupportedConfigurations)}, which this build cannot use as a Cypress configuration.`;
 
-      // The leading space belongs inside the value: this clause is spliced directly after "…and later
-      // load.", and without it the reader sees "load.This project has Cypress 13.6.0 installed."
-      const installed =
+      // Joined from parts rather than concatenated with hand-placed spaces. The previous version spliced
+      // this clause directly after "…and later load." and produced "load.This project has…" because the
+      // leading space the comment promised was never in the value.
+      const remediation = [
+        `Move the settings into cypress.config.ts, which Cypress ${MINIMUM_CYPRESS_MAJOR} and later load.`,
         facts.installationVersion === undefined
           ? ""
-          : ` This project has Cypress ${facts.installationVersion} installed.`;
+          : `This project has Cypress ${facts.installationVersion} installed.`,
+        "If the project must stay on an older Cypress, keep the configuration format that release reads instead.",
+      ]
+        .filter((part) => part !== "")
+        .join(" ");
 
       return {
         explanation,
-        remediation: `Move the settings into cypress.config.ts, which Cypress ${String(MINIMUM_CYPRESS_MAJOR)} and later load.${installed} If the project must stay on an older Cypress, keep the configuration format that release reads instead.`,
+        remediation,
         // The first one, because a project with two unusable configurations has bigger problems than this
         // message.
         ...(facts.unsupportedConfigurations[0] === undefined
@@ -489,7 +506,7 @@ export const GUIDANCE: Readonly<Record<DiagnosticCode, Guidance>> = {
           ? `No Cypress dependency is declared in ${facts.root}, and Cypress is not installed.`
           : `Cypress is declared in ${facts.declaration.section} but is not installed.`,
       remediation: "Install it with the package manager this project uses.",
-      path: "node_modules/cypress",
+      path: `${NODE_MODULES_DIRECTORY}/cypress`,
     }),
   },
 
@@ -499,8 +516,8 @@ export const GUIDANCE: Readonly<Record<DiagnosticCode, Guidance>> = {
       // The installed version is the fact that makes this condition true, so it is named even when it is
       // unknown — a message that omitted it would read as though the configuration were the problem on its
       // own.
-      explanation: `Cypress ${facts.installationVersion ?? "unknown"} is installed, but ${facts.configurations[0] ?? "the configuration"} uses the format introduced in Cypress ${String(MINIMUM_CYPRESS_MAJOR)}.`,
-      remediation: `Upgrade Cypress to ${String(MINIMUM_CYPRESS_MAJOR)} or later, or restore a cypress.json configuration.`,
+      explanation: `Cypress ${facts.installationVersion ?? "unknown"} is installed, but ${facts.configurations[0] ?? "the configuration"} uses the format introduced in Cypress ${MINIMUM_CYPRESS_MAJOR}.`,
+      remediation: `Upgrade Cypress to ${MINIMUM_CYPRESS_MAJOR} or later, or restore a cypress.json configuration.`,
       ...(facts.configurations[0] === undefined
         ? {}
         : { path: facts.configurations[0] }),
@@ -513,14 +530,16 @@ export const GUIDANCE: Readonly<Record<DiagnosticCode, Guidance>> = {
       explanation: "A package manifest could not be read as JSON.",
       remediation:
         "Correct the syntax of the file, or restore it from version control.",
-      path: "package.json",
+      // A fallback only: the caller that caught the read failure replaces this with the path the error
+      // recorded, which may be an installed package's manifest rather than the project's own.
+      path: PACKAGE_MANIFEST_FILE,
     }),
   },
 
   [DiagnosticCode.ManifestMissing]: {
     severity: DiagnosticSeverity.Warning,
     describe: (facts) => ({
-      explanation: `No package.json was found in ${facts.root}; the directory name is used as the project name.`,
+      explanation: `No ${PACKAGE_MANIFEST_FILE} was found in ${facts.root}; the directory name is used as the project name.`,
       remediation:
         "Add one if this project should be installable or shareable.",
     }),
@@ -529,20 +548,20 @@ export const GUIDANCE: Readonly<Record<DiagnosticCode, Guidance>> = {
   [DiagnosticCode.ManifestIncomplete]: {
     severity: DiagnosticSeverity.Warning,
     describe: () => ({
-      explanation: "package.json declares no name, no version, or neither.",
+      explanation: `${PACKAGE_MANIFEST_FILE} declares no name, no version, or neither.`,
       remediation:
         "Declare both, so the project can be identified and published.",
-      path: "package.json",
+      path: PACKAGE_MANIFEST_FILE,
     }),
   },
 
   [DiagnosticCode.DependencyUndeclared]: {
     severity: DiagnosticSeverity.Warning,
     describe: (facts) => ({
-      explanation: `Cypress ${facts.installationVersion ?? "unknown"} is installed in this project, but package.json does not declare it.`,
+      explanation: `Cypress ${facts.installationVersion ?? "unknown"} is installed in this project, but ${PACKAGE_MANIFEST_FILE} does not declare it.`,
       remediation:
         "Declare it in devDependencies, or confirm it is installed deliberately.",
-      path: "package.json",
+      path: PACKAGE_MANIFEST_FILE,
     }),
   },
 };

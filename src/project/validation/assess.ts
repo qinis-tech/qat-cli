@@ -28,8 +28,8 @@
  * to read when the question is "what stops what".
  */
 import {
-  CheckSkipReason,
   CheckStatus,
+  didNotEstablish,
   type CheckOutcome,
 } from "../../core/application/checks.js";
 import {
@@ -57,6 +57,7 @@ import {
 
 import { VALIDATION_GUIDANCE, type ValidationFacts } from "./catalogue.js";
 import type {
+  AssessmentOptions,
   RequirementVerdict,
   ValidationInput,
   ValidationRequirement,
@@ -64,24 +65,16 @@ import type {
 import { classifyLayout } from "./layout-policy.js";
 import { REQUIREMENTS } from "./rules.js";
 
-export interface AssessmentOptions {
-  /** How far to climb for a hoisted install. Carried through to the engine unchanged. */
-  readonly maxDepth?: number;
-  /**
-   * What the diagnostic checks learned, when a caller has already run them.
-   *
-   * Optional because validation is asked two different questions. "Is this a well-formed Cypress project?" is
-   * answerable from detection alone. "May I run it?" is not, and a caller that omits outcomes is asking only
-   * the first question. A caller that supplies them is asking both, and the gates answer the harder one.
-   */
-  readonly outcomes?: readonly CheckOutcome[];
-}
-
 /**
  * Assesses a detection result.
  *
  * Pure and synchronous. Given the same result it returns the same assessment, which is what lets a rule be
  * tested by constructing evidence rather than by constructing a directory.
+ *
+ * `options` is the shared `AssessmentOptions` rather than a local shape: the seam callers pass outcomes through
+ * is exactly the seam that must have one definition. A caller that will derive a verdict passes the wider
+ * `VerdictAssessmentOptions`, which is assignable to this and makes the required field impossible to forget at
+ * the call site that needs it.
  */
 export function assessDetection(
   detection: CypressDetection,
@@ -112,8 +105,9 @@ export function assessDetection(
     findings: raised,
     requirements: evaluations.map((evaluation) => evaluation.result),
     gates: buildGates(all, outcomes),
-    // The evidence the gates were judged against. Without it a blocked gate cannot say what blocked it, and a caller
-    // reading `readiness` alone learns nothing actionable.
+    // The evidence the gates were judged against. Without it a blocked gate cannot say what blocked it, and a
+    // caller reading `readiness` alone learns nothing actionable. It is also what lets `assertReadyFor` drop its
+    // optional `evidence` parameter — the gate already holds the outcomes it was judged on.
     outcomes,
   };
 }
@@ -242,33 +236,11 @@ function factsOf({ diagnosis, detection }: ValidationInput): ValidationFacts {
 }
 
 /**
- * Whether a skip means "nobody gathered what this check needed".
- *
- * Only one of the two skip reasons qualifies. `input-unavailable` is a fact about the **caller**: no evidence was
- * collected, so the question was never asked. The cause is not in the report anywhere else, which makes it the
- * one gap a reader cannot deduce from the rest of the list.
- *
- * `precondition-failed` is a fact about the **project**, and its cause is already in the report as the outcome
- * that failed. Counting it here as well would report one condition twice — the same collapse `isBlocked()`
- * refuses when it declines to count a skipped consequence as a second failure.
- *
- * Local rather than shared because it is two lines over public vocabulary and exactly one caller needs it
- * today. If `summarise()` starts reporting a gap count, this moves to `core/application/checks.ts` beside
- * `isBlocked()` and the three consumers call it from there.
- */
-function didNotEstablish(outcome: CheckOutcome): boolean {
-  return (
-    outcome.status === CheckStatus.Skipped &&
-    outcome.reason === CheckSkipReason.InputUnavailable
-  );
-}
-
-/**
  * One gate per operation.
  *
- * The only function that knows what an operation means. `inspect` reports, so it is never blocked;
- * `execute` acts, so any error stops it. A caller reading a gate never needs to know which of those rules
- * produced the answer.
+ * The only function that knows what an operation means. `inspect` reports, so it is never blocked; `execute`
+ * acts, so any error stops it. A caller reading a gate never needs to know which of those rules produced the
+ * answer.
  *
  * Two sources feed each gate and neither can be skipped:
  *
@@ -279,8 +251,7 @@ function didNotEstablish(outcome: CheckOutcome): boolean {
  *
  * Blocking is read from `failed` rather than from a per-outcome flag because `CheckOutcome` has none, and only
  * an `error`-severity check can produce `failed` — the invariant `isBlocked()` already relies on, asserted by
- * the catalogue test. If `isBlocked()` ever accepts a set of outcomes rather than a report, this is the one
- * place that should call it instead of reading the status.
+ * the catalogue test.
  *
  * The gate's `blocking` and `warnings` lists remain project findings only. Outcome evidence is not duplicated
  * here: the command already holds the `DoctorReport` it just ran, and copying outcomes into two structures is
@@ -300,20 +271,45 @@ function buildGates(
     (finding) => finding.severity === DiagnosticSeverity.Warning,
   );
 
+  /**
+   * A failure blocks when its severity says so — `error`, and nothing else.
+   *
+   * `failed` alone was the earlier test, and it was wrong in both directions: it promoted a `warning`-severity failure to
+   * a blocker, and it disagreed with the verdict derivation that had been written to be careful about exactly this. The
+   * gate is now the single place that classifies, so it has to be the careful one.
+   */
   const blocks =
     blocking.length > 0 ||
-    outcomes.some((outcome) => outcome.status === CheckStatus.Failed);
+    outcomes.some(
+      (outcome) =>
+        outcome.status === CheckStatus.Failed && outcome.severity === "error",
+    );
 
   const advises =
     warnings.length > 0 ||
-    outcomes.some((outcome) => outcome.status === CheckStatus.Warned) ||
+    outcomes.some(
+      (outcome) =>
+        outcome.status === CheckStatus.Warned ||
+        (outcome.status === CheckStatus.Failed && outcome.severity !== "error"),
+    ) ||
     outcomes.some(didNotEstablish);
 
+  /**
+   * Readiness, derived from the same material the gate carries.
+   *
+   * That is the invariant: a gate may not say `ready-with-warnings` while both of its lists are empty. The
+   * inspect branch used to be derived from `findings.length`, which counts informational findings as well as
+   * warnings — so a project with one observation produced a gate with no blockers, no warnings, and a readiness
+   * of `ready-with-warnings`. Observations are not warnings; they are printed, and they are quiet here.
+   */
   function readiness(operation: QatOperation): OperationReadiness {
     if (operation === QatOperation.Inspect) {
       // Never blocked: surfacing the blockers is the operation. The findings are still listed, because an
-      // inspection that hid them would have nothing to report.
-      return findings.length === 0 && outcomes.every(isQuiet)
+      // inspection that hid them would have nothing to report — but `inspect` readiness is about what the
+      // *inspection* would tell you, so an error finding is advisory here and a blocker in `execute`.
+      return blocking.length === 0 &&
+        warnings.length === 0 &&
+        outcomes.every(isQuiet)
         ? OperationReadiness.Ready
         : OperationReadiness.ReadyWithWarnings;
     }
@@ -354,10 +350,10 @@ function isQuiet(outcome: CheckOutcome): boolean {
  * `Array.prototype.sort` is stable, so within a severity the requirement order survives — which is what makes
  * the first blocking finding the most fundamental problem rather than an arbitrary one.
  *
- * The third entry is not decoration. A two-entry table compares an informational finding against `undefined`, and
- * `NaN` in a comparator is unspecified behaviour — in practice it moves the element to the front, which is the
- * one position a reader looks for something that stops a run. `Record<DiagnosticSeverity, number>` is what makes
- * the omission a compile error instead of a sort that is quietly wrong.
+ * The third entry is not decoration. A two-entry table compares an informational finding against `undefined`,
+ * and `NaN` in a comparator is unspecified behaviour — in practice it moves the element to the front, which is
+ * the one position a reader looks for something that stops a run. `Record<DiagnosticSeverity, number>` is what
+ * makes the omission a compile error instead of a sort that is quietly wrong.
  */
 const SEVERITY_RANK: Readonly<Record<DiagnosticSeverity, number>> = {
   [DiagnosticSeverity.Error]: 0,
@@ -390,8 +386,8 @@ function assessmentWithoutEvidence(
     findings: [],
     requirements: [],
     gates: buildGates(sortBySeverity(diagnosis.findings), outcomes),
-    // The unreadable-project path keeps its outcomes for the same reason: a manifest nobody could parse must not be
-    // able to hide an unsupported interpreter behind it.
+    // The unreadable-project path keeps its outcomes for the same reason: a manifest nobody could parse must not
+    // be able to hide an unsupported interpreter behind it.
     outcomes,
   };
 }

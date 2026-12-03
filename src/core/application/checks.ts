@@ -824,3 +824,20 @@ export function failedChecks(report: DoctorReport): readonly CheckConcluded[] {
       outcome.status === CheckStatus.Failed,
   );
 }
+
+/**
+ * Whether a skip means "nobody gathered what this check needed".
+ *
+ * `input-unavailable` is a fact about the **caller**: no evidence was collected, so the question was never asked, and the
+ * cause appears nowhere else in the report — which makes it the one gap a reader cannot deduce from the rest of the list.
+ * `precondition-failed` is a fact about the **project**, and its cause is already an outcome.
+ *
+ * Here rather than in any one consumer because three now ask: the gate caps readiness on it, the summary counts it, and
+ * the verdict inherits the gate's answer.
+ */
+export function didNotEstablish(outcome: CheckOutcome): boolean {
+  return (
+    outcome.status === CheckStatus.Skipped &&
+    outcome.reason === CheckSkipReason.InputUnavailable
+  );
+}

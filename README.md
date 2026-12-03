@@ -33,19 +33,24 @@ nothing else.
 
 ```console
 $ qat doctor
-project      demo
-root         /repo/packages/api
-package      present
-framework    cypress 13.15.0 (project install)
-declared     devDependencies (^13.15.0)
-config       cypress.config.ts
-detection    detected
+project    demo
+root       /repo/packages/api
+package    present
+framework  cypress 13.15.0 (project install)
+declared   devDependencies (^13.15.0)
+config     cypress.config.ts
+detection  detected
 compatibility consistent
-result       ready
-
+result     ready-with-warnings
+…                                   ← one block per check that found something, then a count
 $ echo $?
 0
 ```
+
+`ready-with-warnings` is the honest answer today, and it is worth reading as the premise in miniature: the project is
+sound, but most of the health checks are not wired yet, so the tool verified four of sixteen things and refuses to call
+that "ready". The verdict distinguishes a project with no findings from a run that never established anything — see
+[Status](#status) for what is still missing.
 
 Once a project has a `qat.config.json`, the report gains a block saying where a run would write and which environment it
 would use — the decisions that are otherwise invisible in a file the reader deliberately left empty.
@@ -53,11 +58,10 @@ would use — the decisions that are otherwise invisible in a file the reader de
 ```console
 $ qat doctor
 …
-result       ready
-
-reports      /repo/packages/api/results/reports
-evidence     /repo/packages/api/results/evidence
-env          staging (from defaultEnvironment)
+reports    /repo/packages/api/results/reports
+evidence   /repo/packages/api/results/evidence
+env        staging (from defaultEnvironment)
+result     ready-with-warnings
 ```
 
 Those three lines are the whole of the configuration's visible effect, and each one can be absent: a project with no
@@ -69,7 +73,7 @@ exit status carries the failure.
 ```console
 $ qat doctor ./legacy
 …
-result       blocked
+result     blocked
 
 QAT-V001 error
   A Cypress configuration was found at cypress/cypress.config.ts, where Cypress does not load it.
@@ -138,17 +142,28 @@ finished, and the package is not published.
 | Environment profiles, including secret references                    | Built                                           |
 | Environment selection, approved overrides, secret resolution         | Built — no command yet                          |
 | CLI entry point, `qat doctor`, `qat init`, exit-status contract      | Built                                           |
-| `qat doctor` option surface: categories, strict mode, JSON document  | Built                                           |
+| `qat doctor` option surface: categories, strict mode, JSON document  | Built — strict unexercised (see below)          |
 | Safe configuration writing — create-only, backed up if ever replaced | Built                                           |
 | Lint, format, type, test and decision-record gates                   | Built                                           |
 | Continuous integration, git hooks, publication safeguards            | Built                                           |
 | Architecture decision records                                        | Built — indexed and checked by `npm run verify` |
+| **Evidence collection for eleven of the sixteen checks**             | **Not built**                                   |
 | Cypress adapter and `qat run`                                        | Not started                                     |
 | Reports, history, diff and `qat diagnose`                            | Not started                                     |
 
-This table is updated as work lands. If it says "Built", there is code and a test behind it. One row says "no command
-yet", and means exactly that: the service is specified by its tests, and the command that will call it is the next piece
-of work.
+This table is updated as work lands. If it says "Built", there is code and a test behind it.
+
+**The one row that changes what the tool is worth today.** Eleven of the sixteen checks read evidence that composition
+does not yet collect, so they plan as `skipped` and the verdict rests on four checks. Three consequences, all visible in
+the output above and all the tool being honest rather than broken:
+
+- a clean project reports `ready-with-warnings` rather than `ready`, because "ready" requires that nothing was left
+  unestablished;
+- the report can derive `reports` and `evidence` paths from a configuration while the configuration checks report that
+  no configuration evidence was gathered — the same gap seen from the other side;
+- `--strict` cannot be exercised, because the advisory it exists to promote comes from one of the skipped checks.
+
+Closing that gap is the next piece of work; until then the verdict is small, and it says so.
 
 ---
 
@@ -158,7 +173,7 @@ This is the smallest part of QAT and the one that matters most, because it is th
 
 | Code  | Meaning                                                                  |
 | ----- | ------------------------------------------------------------------------ |
-| `0`   | The command completed and everything passed                              |
+| `0`   | The command completed and nothing blocked it                             |
 | `1`   | The tests ran and some failed                                            |
 | `2`   | The command or its inputs were wrong — arguments, project, configuration |
 | `3`   | The environment or infrastructure prevented the run                      |
@@ -166,6 +181,10 @@ This is the smallest part of QAT and the one that matters most, because it is th
 | `130` | Interrupted                                                              |
 
 **`1` means your code is broken.** Nothing else may mean that.
+
+`0` says "nothing blocked this", not "everything passed": a run that reports warnings, or that could not establish
+something, still exits `0` — advice is not a failure, and a tool that exits non-zero on advice is a tool people pipe
+through `|| true`, after which it exits zero on blockers too. `--strict` is how a CI job says it wants advice to block.
 
 Most CLIs spend `1` on every failure, which makes a configuration typo indistinguishable from a failing test. A pipeline
 cannot tell "your change is bad" from "our tool is bad", so a human has to read the log — which is where the time goes.
@@ -285,6 +304,10 @@ one.
 
 Windows and Linux are supported and both are exercised in CI. macOS is expected to work and is not currently tested.
 
+`engines` is a **warning**, not a gate: `npm ci` succeeds and prints a warning nobody reads, and the tool then behaves
+subtly differently on a runtime it does not support. `qat doctor` reports that as a blocking finding rather than a
+stack trace — and if it does, believe it before you believe any other output on this page.
+
 ---
 
 ## Development
@@ -324,9 +347,13 @@ something the reader can do about it.
 **Report, then refuse.** A command that can describe a condition does so, and lets the exit status carry the failure.
 Throwing for something the user can see and fix loses the description, and a report cannot be built out of an exception.
 
-**Never write what you were not asked to write.** `qat init` creates one file and only when that path is free, never
-replaces a configuration it did not generate, and never creates an output directory for a run that has not happened. The
-check before the write is advice; the write itself is the guarantee.
+**Never write what you were not asked to write** — with one bounded exception. Proving that an output directory can be
+written to means writing to it, because every cheap alternative (mode bits, `access(…, W_OK)`) is confidently wrong under
+ACLs, on read-only mounts and when a quota is already exhausted. The probe is one file, `O_CREAT | O_EXCL`, owner-only,
+sixty-four bytes, bounded at two seconds, and its removal is verified rather than assumed; a file that survives cleanup is
+reported with the path to delete. `qat init` creates one file and only when that path is free, never replaces a
+configuration it did not generate, and never creates an output directory for a run that has not happened. The check
+before the write is advice; the write itself is the guarantee. See [safe writes](docs/architecture/safe-writes.md).
 
 **Defaults fill blanks, and never close a gap somebody filled.** `false`, `0` and `""` are values a person typed. Every
 default has one authority and one published reason, and a field with no default says so out loud.
@@ -347,7 +374,8 @@ accepted; a reversal supersedes rather than edits, so the reasoning survives.
 typed boundary. `any` is a lint error for a reason.
 
 **Nothing fails silently.** A log write that breaks cannot take down a command; a test that asserts nothing fails lint;
-a rule that only exists in a document is labelled as such.
+a rule that only exists in a document is labelled as such — including, above, the rule that most of the checks are not
+wired yet.
 
 **A command translates; it does not decide.** The CLI validates its own arguments, calls one application service, renders
 the result and returns one exit code. It holds no diagnostic logic, no presentation policy and no error handling — which

@@ -20,6 +20,17 @@
  * - **"Replacement is impossible"** is asserted by asking for one and being told the option does not exist. A guarantee
  *   that is only stated in documentation is a guarantee that a future flag can quietly contradict.
  *
+ * ## Why the second-run block varies the spelling
+ *
+ * The defect this file was extended for was not in what the command wrote but in how it found the directory: the same
+ * project reported `exists`/`0` through one spelling and `2` through another. A suite that initialises once and re-runs
+ * once, always the same way, cannot see that — so the block below runs the second attempt through each entry point the
+ * command offers.
+ *
+ * The bare form (`init` with no argument, from inside the project) is not exercised here: the harness runs every command
+ * from the repository root by design, which is the subject of the last test in the file. That spelling is covered by
+ * `tests/unit/cli/commands/init/resolution.test.ts` and by the manual pass.
+ *
  * The fixtures are assumed to be a Cypress project with **no** QAT configuration — the state this command exists for. If
  * `temporaryProject` ever starts writing one, the first case below fails loudly (it would report `exists`), which is the
  * right place for that discovery.
@@ -71,8 +82,9 @@ interface InitDocument {
  * The value printed beside a label.
  *
  * Same column rule as the report presenter: labels are padded to ten characters, then one space, so a value begins at
- * eleven for any label that fits. The trailing space in the match matters — without it, a label that is a prefix of
- * another would match whichever came first.
+ * eleven for any label that fits. The trailing space is part of the match and not decoration — without it, `root` would
+ * also match a line beginning `rooted`, and the first line in the output would win regardless of which label was asked
+ * for.
  */
 function valueOf(stdout: string, label: string): string | undefined {
   const line = stdout
@@ -91,7 +103,13 @@ async function exists(path: string): Promise<boolean> {
   );
 }
 
-/** Every name in the directory that is not a file this command is expected to write. */
+/**
+ * The two kinds of leftover a write path could produce.
+ *
+ * A `.tmp` is a crash's residue — the writer links a temporary into place and removes it, so a failure between those two
+ * steps leaves one behind. A `.backup` is something else entirely: it only exists if a command took a copy before writing,
+ * which is a replacement, and this command does not perform one.
+ */
 async function strays(root: string): Promise<readonly string[]> {
   return (await readdir(root)).filter(
     (entry) => entry.endsWith(".tmp") || entry.endsWith(".backup"),
@@ -219,6 +237,27 @@ describe("initialising an already initialised project", () => {
     expect(result.stdout).toContain("Nothing was changed");
   });
 
+  it.each([
+    ["the positional argument", (root: string) => ["init", root]],
+    ["--cwd", (root: string) => ["init", "--cwd", root]],
+  ])(
+    "reports the same result through %s as through the other spelling",
+    async (_spelling, argv) => {
+      // The regression this case exists for: the same directory was resolved differently depending on how it was named,
+      // so one spelling reported `exists` and exited `0` while the other exited `2`. Asserting the *second* run through
+      // each entry point is what makes that visible — a suite that always names the directory the same way cannot see it.
+      const root = await temporaryProject();
+
+      const first = await qat(["init", root]);
+      const second = await qat(argv(root));
+
+      expect(first.exitCode).toBe(ExitCode.Success);
+      expect(second.exitCode).toBe(first.exitCode);
+      expect(valueOf(second.stdout, "exists")).toBe(join(root, CONFIG_NAME));
+      expect(await strays(root)).toStrictEqual([]);
+    },
+  );
+
   it("leaves the file byte-identical, and takes no backup of it", async () => {
     const root = await temporaryProject();
     const path = join(root, CONFIG_NAME);
@@ -297,21 +336,21 @@ describe("a project that is not ready to be configured", () => {
     expect(result.exitCode).toBe(ExitCode.InvalidInput);
     expect(result.stdout).toContain("QAT-D001 error");
 
-    // What this case exists to prove is that the refusal **names the framework** — the old assertion was a
-    // substring of the remedy (`Create cypress.config.ts`), which was a proxy for that and broke the moment the
-    // `FrameworkNotDetected` remedy stopped telling a non-Cypress directory to create a configuration in it.
-    // Naming the concept directly survives any future wording of the remedy.
+    // What this case exists to prove is that the refusal **names the framework**. The earlier assertion was a substring of
+    // the remedy (`Create cypress.config.ts`), which was a proxy for that and broke the moment the `FrameworkNotDetected`
+    // remedy stopped telling a non-Cypress directory to create a configuration in it. Naming the concept directly
+    // survives any future wording of the remedy.
     expect(result.stdout).toContain("not a Cypress project");
 
-    // The init-specific preamble is why this is an `init` test rather than a `doctor` test: the refusal is phrased
-    // for the operation — "not a Cypress project QAT can initialise" — while the finding underneath is the same
-    // `QAT-D001` the doctor emits.
+    // The init-specific preamble is why this is an `init` test rather than a `doctor` test: the refusal is phrased for the
+    // operation — "not a Cypress project QAT can initialise" — while the finding underneath is the same `QAT-D001` the
+    // doctor emits.
     expect(result.stdout).toContain(
       "This directory is not a Cypress project QAT can initialise",
     );
 
-    // The command did not create anything — the whole point of a refusal that names the reason rather than
-    // guessing at one.
+    // The command did not create anything — the whole point of a refusal that names the reason rather than guessing at
+    // one.
     expect(await exists(join(root, CONFIG_NAME))).toBe(false);
     expect(result.stderr).toBe("");
   });
@@ -362,7 +401,7 @@ describe("something already at the configuration path", () => {
     ],
   ])(
     "refuses to replace %s, and leaves it byte-identical",
-    async (__case__, contents) => {
+    async (_case, contents) => {
       const root = await temporaryProject({
         extra: { [CONFIG_NAME]: contents },
       });
@@ -372,8 +411,8 @@ describe("something already at the configuration path", () => {
 
       expect(result.exitCode).toBe(ExitCode.InvalidInput);
       expect(valueOf(result.stdout, "unusable")).toBe(path);
-      // Nothing was written and nothing was removed: the reader decides what happens to their file. The bytes are read
-      // back rather than compared with a snapshot, because "identical" is the claim.
+      // Nothing was written and nothing was removed: the reader decides what happens to their file. The bytes are read back
+      // rather than compared with a snapshot, because "identical" is the claim.
       expect(await readFile(path, "utf8")).toBe(contents);
     },
   );
@@ -446,8 +485,8 @@ describe("replacement", () => {
       const result = await qat(["init", root, flag]);
 
       // The guarantee is the absence, so the absence is what is asserted. A flag that silently did nothing would pass a
-      // test that only checked the file; an unknown option is rejected by the parser before the command runs, so the file
-      // is not created and the message names what was refused.
+      // test that only checked the file; an unknown option is rejected by the parser before the command runs, so the file is
+      // not created and the message names what was refused.
       expect(result.exitCode).not.toBe(ExitCode.Success);
       expect(result.stderr).toContain(flag.replace(/^--/u, ""));
       expect(await exists(join(root, CONFIG_NAME))).toBe(false);

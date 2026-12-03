@@ -17,6 +17,16 @@
  *   3. Closed vocabulary, taken from the contract. An unknown value is an error, never a silently ignored one — running a
  *      different diagnostic set from the one requested is how someone concludes QAT found nothing wrong.
  *
+ * ## Tokens are trimmed, paths are not
+ *
+ * The four enumeration-valued options are trimmed, because a stray space around `--format json` is a typing artefact and
+ * nothing else. The project directory is **not** trimmed, because a leading or trailing space is part of a POSIX filename
+ * and silently removing it resolves a different directory from the one the user named. `working-directory.ts` takes the
+ * same position, and the two modules disagreeing about it would mean `qat doctor " ./x"` and `qat init " ./x"` describing
+ * different directories — the exact class of defect the shared resolver exists to prevent.
+ *
+ * Blankness is still judged on the trimmed form, so a value of three spaces is refused here rather than at the filesystem.
+ *
  * ## Where the format decision lives
  *
  * Here, and the reason it is here is that this function is the only one that receives **both** inputs at once: `--format`
@@ -94,6 +104,9 @@ export interface RawDoctorOptions {
  *
  * Carries the option name and the offending value separately from the sentence so a renderer can align a list of problems
  * without re-parsing our prose. `hint` is present whenever there is a set of valid answers to name.
+ *
+ * `value` is bounded by every reader that produces it. A context field ends up in a log, and a rejected value can be a
+ * whole argument line.
  */
 export interface DoctorOptionIssue {
   readonly option: string;
@@ -126,6 +139,14 @@ export class DoctorOptionError extends InvalidArgumentError {
   readonly issues: readonly DoctorOptionIssue[];
 
   constructor(issues: readonly DoctorOptionIssue[]) {
+    // An aggregate with nothing in it would be a usage error whose message is the empty string. The constructor is the
+    // last place that can refuse one, and refusing here means a future caller cannot produce a silent failure.
+    if (issues.length === 0) {
+      throw new Error(
+        "QAT-CLI-OPTIONS-INTERNAL: DoctorOptionError requires at least one issue.",
+      );
+    }
+
     super(
       ErrorCode.invalidArgument,
       issues.map((issue) => issue.message).join("; "),
@@ -171,6 +192,9 @@ const MAX_DIRECTORY_LENGTH = 4096;
 /** How many rejected values a single message will quote before summarising the rest. */
 const MAX_UNRECOGNISED_QUOTED = 3;
 
+/** How much of a rejected value the machine-readable `value` field carries. */
+const MAX_QUOTED_LENGTH = 120;
+
 /**
  * Quotes a rejected value in a message, bounded.
  *
@@ -183,6 +207,20 @@ function quoteRejected(values: readonly string[]): string {
   return values.length <= MAX_UNRECOGNISED_QUOTED
     ? shown
     : `${shown}, and ${values.length - MAX_UNRECOGNISED_QUOTED} more`;
+}
+
+/**
+ * Bounds a value carried on an issue.
+ *
+ * The human message is already bounded by `quoteRejected`; this bounds the machine-readable field so it cannot become a
+ * multi-kilobyte context entry through a different route.
+ */
+function boundedValue(values: readonly string[]): string {
+  const joined = values.join(", ");
+
+  return joined.length <= MAX_QUOTED_LENGTH
+    ? joined
+    : `${joined.slice(0, MAX_QUOTED_LENGTH)}…`;
 }
 
 // ---------------------------------------------------------------------------
@@ -238,7 +276,7 @@ function readCategories(
       ok: false,
       issue: {
         option: "category",
-        value: unrecognised.join(", "),
+        value: boundedValue(unrecognised),
         // Spelled out rather than assembled from a stem plus a suffix: the previous expression produced "categorys",
         // which is how a message about a typo becomes a typo itself.
         message:
@@ -345,7 +383,7 @@ function readEnvironment(
         option: "env",
         // Bounded in the message as well as in the check: the rejected value is the user's, and quoting all of it would
         // put a kilobyte of nothing into a one-line diagnostic.
-        value: `${value.slice(0, 32)}…`,
+        value: boundedValue([value]),
         message: `The environment name is longer than ${MAX_ENVIRONMENT_NAME_LENGTH} characters.`,
       },
     };
@@ -354,6 +392,16 @@ function readEnvironment(
   return { ok: true, value };
 }
 
+/**
+ * Reads `--strict`.
+ *
+ * The accepted spellings are the booleans plus the four string forms the parser and programmatic callers produce. The
+ * rejection message names that set, because an earlier version told the reader `"--strict" does not take a value` while
+ * the same function accepted `=false` — a sentence that was false about the code it was printed from.
+ *
+ * If the string forms are ever dropped, delete the four comparisons and keep this message: the flag would then genuinely
+ * take no value, and the sentence would become true. Either choice is defensible; half of one is not.
+ */
 function readStrict(raw: RawDoctorOptions["strict"]): Read<boolean> {
   if (raw === undefined) return { ok: true, value: false };
   if (raw === true || raw === "true" || raw === "1")
@@ -361,16 +409,15 @@ function readStrict(raw: RawDoctorOptions["strict"]): Read<boolean> {
   if (raw === false || raw === "false" || raw === "0")
     return { ok: true, value: false };
 
-  // A flag that only means "on" should never arrive with a value that could be read two ways; refusing it is friendlier
-  // than guessing. Every boolean and the two documented spellings have returned above, so `raw` is a string here — no
-  // conversion, and nothing that could stringify an object into "[object Object]".
+  // Every boolean and every accepted spelling has returned above, so `raw` is a string here — no conversion, and
+  // nothing that could stringify an object into "[object Object]".
   return {
     ok: false,
     issue: {
       option: "strict",
       value: raw,
-      message: '"--strict" does not take a value.',
-      hint: "Use --strict to enable it, or omit it.",
+      message: '"--strict" accepts only true or false.',
+      hint: "Use --strict on its own to enable it, or --strict=false to disable it.",
     },
   };
 }
@@ -380,9 +427,17 @@ function readDirectory(
 ): Read<string | undefined> {
   if (raw === undefined) return { ok: true, value: undefined };
 
+  // Trimmed, like every other value this parser accepts. A leading or trailing space around a path is a paste artefact
+  // almost every time it appears, and leaving it in turns a copied command into "is not a directory" — a failure the user
+  // can only fix by retyping. The one case trimming loses — a directory genuinely named with surrounding spaces — is
+  // reachable by running the command from inside it, which is the only spelling that does not put the padding in the
+  // argument. Trimming has a workaround; not trimming does not.
   const value = raw.trim();
 
-  if (value === "") {
+  // Blankness is judged on the trimmed form, but the value itself is returned untouched — see the module docblock. A
+  // leading or trailing space is part of a filename, and trimming here would resolve a different directory from the one
+  // the user named, silently, before the resolver ever saw it.
+  if (isBlank(value)) {
     return {
       ok: false,
       issue: {
@@ -399,7 +454,7 @@ function readDirectory(
       ok: false,
       issue: {
         option: "directory",
-        value: `${value.slice(0, 32)}…`,
+        value: boundedValue([value]),
         message: "The project directory path is unreasonably long.",
       },
     };
@@ -412,20 +467,41 @@ function readDirectory(
       ok: false,
       issue: {
         option: "directory",
-        value,
+        // The value is not echoed: printing a control character can move the cursor, and the reader needs the diagnosis
+        // rather than the bytes.
+        value: "<contains a null byte>",
         message: "The project directory contains a null byte.",
       },
     };
   }
 
-  // Note what is deliberately absent: no existence check. Whether the path is a readable directory is a filesystem
-  // question answered by the project resolver, which also owns the containment and symlink rules.
+  // Note what is deliberately absent: no existence check, and no trimming. Whether the path is a readable directory is a
+  // filesystem question answered by the project resolver, which also owns the containment and symlink rules.
   return { ok: true, value };
 }
 
 // ---------------------------------------------------------------------------
 // Public entry points
 // ---------------------------------------------------------------------------
+
+/**
+ * Takes the value out of a successful read.
+ *
+ * The sweep below returns when *any* reader failed, but TypeScript cannot carry that conclusion across five differently
+ * typed results, so each has to be unwrapped individually. Unwrapping here throws rather than returning an empty issue
+ * list: a `DoctorOptionError` with no issues prints an empty message, and a silent empty diagnostic is worse than a loud
+ * internal fault. `DoctorOptionError` refuses to be constructed with nothing, so this is the only shape the failure can
+ * take.
+ */
+function expect<T>(read: Read<T>): T {
+  if (!read.ok) {
+    throw new Error(
+      "QAT-CLI-OPTIONS-INTERNAL: a reader failed after the issue sweep reported none.",
+    );
+  }
+
+  return read.value;
+}
 
 /**
  * Validates raw options and returns either a complete `DoctorOptions` or every problem found.
@@ -451,34 +527,25 @@ export function validateDoctorOptions(
     .filter((read): read is { ok: false; issue: DoctorOptionIssue } => !read.ok)
     .map((read) => read.issue);
 
+  // Aggregated rather than first-error: a user with two bad flags should not have to run the command twice.
   if (issues.length > 0) return { ok: false, issues };
 
-  // Re-narrow after the guard above: TypeScript cannot see that a filtered union implies `ok: true` for the survivors,
-  // and this is the idiomatic way to say so without a cast. Unreachable at run time — every branch returns the same
-  // value when there are no issues — so it is a statement to the compiler rather than a decision.
-  if (
-    !categories.ok ||
-    !format.ok ||
-    !environment.ok ||
-    !strict.ok ||
-    !directory.ok
-  ) {
-    return { ok: false, issues };
-  }
+  const environmentValue = expect(environment);
+  const directoryValue = expect(directory);
 
   const options: DoctorOptions = Object.freeze({
-    categories: categories.value,
+    categories: expect(categories),
     // Total now, because the precedence was resolved above. This is the field whose two-layer resolution silently
     // failed: an absent property here reached the renderer as "no opinion" and the program switch — the only thing that
     // had an opinion — never arrived.
-    format: format.value,
-    strict: strict.value,
+    format: expect(format),
+    strict: expect(strict),
     // The two selections are added conditionally so the object never carries an explicit `undefined`. Absent means
     // absent, which the handler relies on under `exactOptionalPropertyTypes`.
-    ...(environment.value === undefined
+    ...(environmentValue === undefined
       ? {}
-      : { environment: environment.value }),
-    ...(directory.value === undefined ? {} : { directory: directory.value }),
+      : { environment: environmentValue }),
+    ...(directoryValue === undefined ? {} : { directory: directoryValue }),
   });
 
   return { ok: true, options };

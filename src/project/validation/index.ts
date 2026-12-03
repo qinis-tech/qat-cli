@@ -9,11 +9,7 @@
  * catalogue is: they are content this layer owns, and anything explaining a code should get the words from the
  * module that wrote them.
  */
-export {
-  assessDetection,
-  assessProject,
-  type AssessmentOptions,
-} from "./assess.js";
+export { assessDetection, assessProject } from "./assess.js";
 export { VALIDATION_GUIDANCE, type ValidationFacts } from "./catalogue.js";
 export type {
   RequirementVerdict,

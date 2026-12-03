@@ -4,11 +4,13 @@
  * Internal to this layer. A rule receives everything known about a project and returns the conditions it
  * found; it renders nothing, so the prose stays in one catalogue and the rule table stays readable as logic.
  *
- * The file holds two kinds of shape, and they are kept together on purpose:
+ * The file holds three kinds of shape, and they are kept together on purpose:
  *
  *   rule-facing     `ValidationInput`, `RequirementVerdict`, `ValidationRequirement` — what a requirement reads
- *                   and answers.
- *   service-facing  `AssessmentOptions` — what a caller passes to `assessDetection` / `assessProject`.
+ *                   and answers, and which question it answers.
+ *   service-facing  `AssessmentOptions`, `VerdictAssessmentOptions` — what a caller passes to `assessDetection`
+ *                   / `assessProject`.
+ *   partition       `AssessmentOperation` — the axis the gates divide on.
  *
  * Splitting them into `contracts.ts` and `options.ts` would put one import between a rule and the shape it
  * returns, and the import would be the thing people forgot to add when the service gained an input.
@@ -23,6 +25,19 @@ import type {
 import type { CypressDetection } from "../cypress-detection/contracts.js";
 
 import type { LayoutAssessment } from "./layout-policy.js";
+
+/**
+ * The question an assessment answers.
+ *
+ * `inspect` asks whether the project is well-formed; `execute` asks whether it may be run. They are separate
+ * because the answers genuinely differ — a structurally perfect project on an unsupported runtime passes the
+ * first and fails the second — and because a reader looking at a report needs to know which question a
+ * blocker refused.
+ *
+ * Declared here because this layer is the only place that partitions by it today. If a second layer ever
+ * needs the axis, it moves to core and this becomes a re-export: one definition, one spelling.
+ */
+export type AssessmentOperation = "inspect" | "execute";
 
 /** Everything a requirement is allowed to look at. */
 export interface ValidationInput {
@@ -69,29 +84,40 @@ export interface RequirementVerdict {
 /** One check, as data. */
 export interface ValidationRequirement {
   readonly id: ValidationRequirementId;
+
+  /**
+   * Which question this requirement contributes to.
+   *
+   * Declared rather than inferred. The gate builder partitions outcomes by operation, so a finding without
+   * one needs a default — and a default is a guess about what "inspect" means. The first time the guess is
+   * wrong, a reader sees a blocker filed under a question it never answered. The rule author knows which
+   * question they are asking; requiring the field costs one line and removes the guess.
+   *
+   * Every condition a requirement yields inherits its operation, which is why the field lives here rather
+   * than on `RequirementVerdict`: a requirement is evaluated for one question, not two.
+   */
+  readonly operation: AssessmentOperation;
+
   /** What it asserts, in one line. Printed for the ones that passed as well as the ones that did not. */
   readonly summary: string;
+
   readonly evaluate: (input: ValidationInput) => RequirementVerdict;
 }
 
 /**
- * What a caller may pass to the validation service.
+ * What a caller may pass when only the project's shape is in question.
  *
- * Two inputs, because validation is asked two different questions and only one of them needs the second:
+ * "Is this a well-formed Cypress project?" is answerable from detection alone, and a caller who has not run
+ * the checks — a partial command, an editor integration, a test that only exercises the rule table — should
+ * not be forced to fabricate an empty run.
  *
- * - "Is this a well-formed Cypress project?" is answerable from detection alone. A caller that omits
- *   `outcomes` is asking only that, and receives gates built from the project's shape.
- * - "May I run it?" is not. A structurally perfect project on an unsupported runtime answers the first
- *   question yes and the second no, which is why the gates judge both bodies of evidence when the second is
- *   supplied.
- *
- * Kept optional rather than required so that a caller who has not run the checks — a partial command, an
- * editor integration, a test that only exercises the rule table — is not forced to fabricate an empty run.
- * `undefined` and `[]` mean different things: "not asked" versus "asked, and nothing was found".
+ * `undefined` and `[]` mean different things and the difference is load-bearing: "not asked" versus "asked,
+ * and nothing was found". Collapsing them would let "we never looked" read as "we looked and it was clean".
  */
 export interface AssessmentOptions {
   /** How far to climb for a hoisted install. Carried through to the engine unchanged. */
   readonly maxDepth?: number;
+
   /**
    * What the diagnostic checks learned, when a caller has already run them.
    *
@@ -99,4 +125,19 @@ export interface AssessmentOptions {
    * must not be able to hide an unsupported interpreter behind it.
    */
   readonly outcomes?: readonly CheckOutcome[];
+}
+
+/**
+ * What a caller must pass when a verdict will be produced.
+ *
+ * `outcomes` is required here and optional above, and the asymmetry is the whole point. Asking whether a
+ * project is well-formed is answerable from its shape. Asking whether it may be run is not: a structurally
+ * perfect project on an unsupported runtime answers the first yes and the second no.
+ *
+ * A verdict computed without the outcomes is how a report came to say `ready` while a blocking finding said
+ * otherwise and the process exited 2. That call is no longer writable rather than merely discouraged — the
+ * compiler refuses it, which is the only kind of discipline that survives a busy release.
+ */
+export interface VerdictAssessmentOptions extends AssessmentOptions {
+  readonly outcomes: readonly CheckOutcome[];
 }

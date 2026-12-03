@@ -17,6 +17,24 @@
  *     feels — refusing to start the next check — is the run budget, applied by
  *     the orchestrator.
  *
+ * ## Two numbers, because two questions
+ *
+ * A check has a *category* bound, which describes the check, and an *effective*
+ * bound, which is that bound clamped by whatever remains of the run budget, and
+ * describes the schedule. `slow` is computed against the first, never the second:
+ * a check that took 900 ms when 50 ms of budget remained is not a slow check, it
+ * is a late one, and conflating the two publishes a scheduling fact as a
+ * performance claim.
+ *
+ * ## A crash is reported, and it is reported as a defect
+ *
+ * The catalogue's `CheckSkipReason` asks *whose problem* a skip is and offers two
+ * answers, neither of which is "QAT's own code failed". Until core grows a third
+ * member, a crash keeps `InputUnavailable` — `countIncomplete` already treats any
+ * skip as a gap, so the verdict is unaffected — but it carries an error code in
+ * the structured log and in its explanation, so it is searchable and attributable
+ * rather than an English sentence somebody has to read carefully.
+ *
  * ## Why there is no result validation here
  *
  * A check returns a *verdict*; this layer builds the outcome. The contract is
@@ -73,6 +91,11 @@ export interface CheckClockPort {
  * message, a finding, a fact or a configuration value: those can hold secrets,
  * and redaction belongs to the logger implementation — which cannot redact what it
  * never receives.
+ *
+ * `errorCode` is the one addition a crash needs. A stable code is safe to log, it
+ * groups recurrences of the same defect, and it is the handle a bug report can
+ * quote. The message and the stack stay out: the first may carry project values,
+ * the second carries paths and internals.
  */
 export interface CheckLoggerPort {
   readonly checkStarted: (event: {
@@ -85,8 +108,10 @@ export interface CheckLoggerPort {
     readonly category: CheckCategory;
     readonly status: CheckStatus;
     readonly durationMs: number;
-    /** True when the check exceeded its category bound. */
+    /** True when the check exceeded its *category* bound. */
     readonly slow: boolean;
+    /** Present only when the check threw. */
+    readonly errorCode?: string;
   }) => void;
 }
 
@@ -96,6 +121,11 @@ export interface CheckLoggerPort {
  * Exactly one outcome per check, because `CheckVerdict` is one verdict. The
  * catalogue settled that when it chose one identifier per *question*: a check with
  * several things to say says them in one finding.
+ *
+ * The log event is emitted exactly once, from a single point after the outcome
+ * exists. Two call sites (one in `try`, one in `catch`) could emit twice if the
+ * logger itself threw, and a duplicated event is worse than a missing one: it
+ * makes a single defect look like a pattern.
  */
 export function runCheck(input: {
   readonly planned: RunnablePlannedCheck;
@@ -107,9 +137,9 @@ export function runCheck(input: {
   readonly remainingMs?: number;
 }): CheckOutcome {
   const { check } = input.planned;
-  const boundMs = resolveTimeout(check, input.policy, input.remainingMs);
+  const bounds = resolveBounds(check, input.policy, input.remainingMs);
 
-  if (boundMs <= 0) {
+  if (bounds.effectiveMs <= 0) {
     // The run's budget is spent. Reporting the check as skipped is honest: we did
     // not look, and the sentence says why. Starting it would produce a result
     // nobody budgeted for.
@@ -123,23 +153,37 @@ export function runCheck(input: {
   const startedAt = input.clock.now();
   input.logger.checkStarted({ checkId: check.id, category: check.category });
 
+  const execution = executeCheck(check, input.facts);
+  const durationMs = elapsed(input.clock, startedAt);
+  const outcome = execution.outcome;
+
+  input.logger.checkFinished({
+    checkId: check.id,
+    category: check.category,
+    status: outcome.status,
+    durationMs,
+    slow: durationMs > bounds.categoryMs,
+    ...(execution.errorCode === undefined
+      ? {}
+      : { errorCode: execution.errorCode }),
+  });
+
+  return outcome;
+}
+
+/**
+ * Runs the check and never lets it throw.
+ *
+ * Separated from `runCheck` so the try/catch owns exactly one job — turning a
+ * throw into an outcome — and so the logging path has no branch in it.
+ */
+function executeCheck(
+  check: DiagnosticCheck,
+  facts: CheckFacts,
+): { readonly outcome: CheckOutcome; readonly errorCode?: string } {
   try {
-    const verdict = check.evaluate(input.facts);
-    const durationMs = elapsed(input, startedAt);
-    const outcome = toOutcome(check, verdict);
-
-    input.logger.checkFinished({
-      checkId: check.id,
-      category: check.category,
-      status: outcome.status,
-      durationMs,
-      slow: durationMs > boundMs,
-    });
-
-    return outcome;
-  } catch {
-    const durationMs = elapsed(input, startedAt);
-
+    return { outcome: toOutcome(check, check.evaluate(facts)) };
+  } catch (error) {
     // A defect in this layer, not a condition of the project: the catalogue's own
     // guards — `present()`, `requireFact()` — throw here when a check reads
     // evidence it never declared.
@@ -148,21 +192,16 @@ export function runCheck(input: {
     // imperfect check tells the reader nothing about the other nine. Reported as
     // `skipped` rather than `passed`, because the question was never answered;
     // and not as `failed`, because the project has done nothing wrong.
-    const outcome = skipped(
-      check,
-      CheckSkipReason.InputUnavailable,
-      "QAT encountered an internal error while running this check, so the question was not answered. This is a defect in QAT, not in your project.",
-    );
+    const errorCode = errorCodeOf(error);
 
-    input.logger.checkFinished({
-      checkId: check.id,
-      category: check.category,
-      status: outcome.status,
-      durationMs,
-      slow: durationMs > boundMs,
-    });
-
-    return outcome;
+    return {
+      outcome: skipped(
+        check,
+        CheckSkipReason.InputUnavailable,
+        `QAT encountered an internal error (${errorCode}) while running this check, so the question was not answered. This is a defect in QAT, not in your project.`,
+      ),
+      errorCode,
+    };
   }
 }
 
@@ -178,49 +217,74 @@ export function skipFromPlan(input: {
 }): CheckOutcome {
   const { check, skip } = input.planned;
 
-  // `CheckSkipReason` asks *whose problem* a skip is, and offers two answers.
-  // Neither a category filter nor evidence nobody gathered is a project problem,
-  // so both land on `InputUnavailable` — "a fact about the caller" — with the
-  // specific cause in the sentence. A third enum member for the caller's own
-  // filter would make every consumer handle a case that says nothing about the
-  // project.
-  const explanation =
-    skip === undefined
-      ? "The check was not scheduled."
-      : skip.kind === "filtered"
-        ? `Not selected by the ${skip.by} filter.`
-        : skip.kind === "disabled"
-          ? `Disabled by ${skip.by}.`
-          : `The ${skip.group} evidence this check reads was not gathered.`;
+  return skipped(
+    check,
+    CheckSkipReason.InputUnavailable,
+    explainPlanSkip(skip),
+  );
+}
 
-  return skipped(check, CheckSkipReason.InputUnavailable, explanation);
+/**
+ * `CheckSkipReason` asks *whose problem* a skip is, and offers two answers.
+ *
+ * Neither a category filter nor evidence nobody gathered is a project problem,
+ * so both land on `InputUnavailable` — "a fact about the caller" — with the
+ * specific cause in the sentence. A third enum member for the caller's own filter
+ * would make every consumer handle a case that says nothing about the project.
+ */
+function explainPlanSkip(skip: PlannedCheck["skip"]): string {
+  if (skip === undefined) return "The check was not scheduled.";
+
+  switch (skip.kind) {
+    case "filtered":
+      return `Not selected by the ${skip.by} filter.`;
+    case "disabled":
+      return `Disabled by ${skip.by}.`;
+    default:
+      return `The ${skip.group} evidence this check reads was not gathered.`;
+  }
 }
 
 /* -------------------------------------------------------------------------- */
 /* Bounds                                                                     */
 /* -------------------------------------------------------------------------- */
 
+/** The two bounds a check is judged by, kept distinct so neither lies about the other. */
+export interface CheckBounds {
+  /** The check's category bound: a statement about the check. Drives `slow`. */
+  readonly categoryMs: number;
+  /** That bound clamped by the remaining budget: a statement about the schedule. */
+  readonly effectiveMs: number;
+}
+
 /**
- * The bound this check is observed against.
+ * Resolves both bounds.
  *
  * Precedence is short because the model is short: the category, then the global
  * default. A check cannot declare its own bound — `CheckDefinition` has no such
  * field — so there is no third case to get wrong.
  *
- * Clamped by the policy ceiling and by whatever remains of the run budget, so a
- * single over-eager check cannot consume a run it shares with nine others.
+ * The ceiling and the remaining budget are applied to the effective bound only.
+ * Applying them to the category bound is what made a check that ran late in a
+ * starved run report itself as slow.
  */
-export function resolveTimeout(
+export function resolveBounds(
   check: DiagnosticCheck,
   policy: TimeoutPolicy,
   remainingMs?: number,
-): number {
-  const bound = Math.min(
+): CheckBounds {
+  const categoryMs = Math.min(
     policy.categoryTimeoutMs[check.category] ?? policy.defaultTimeoutMs,
     MAX_CHECK_TIMEOUT_MS,
   );
 
-  return remainingMs === undefined ? bound : Math.min(bound, remainingMs);
+  return {
+    categoryMs,
+    effectiveMs:
+      remainingMs === undefined
+        ? categoryMs
+        : Math.min(categoryMs, remainingMs),
+  };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -231,8 +295,9 @@ export function resolveTimeout(
  * Maps a `CheckVerdict` onto the catalogue's `CheckOutcome` union.
  *
  * No severity translation, and that is worth stating: `CheckSeverity` *is*
- * `DiagnosticSeverity`. An earlier draft of this file invented a mapping between
- * them, which is precisely how two names for one concept start disagreeing.
+ * `CheckSeverity` — one type, one definition. An earlier draft of this file
+ * invented a mapping between two names for it, which is precisely how two names
+ * for one concept start disagreeing.
  *
  * `failed` is only reachable for an `error`-severity check. The catalogue test
  * holds every entry to that rule, so this mapping does not enforce it and must not
@@ -293,9 +358,22 @@ function skipped(
 /* -------------------------------------------------------------------------- */
 
 /** Monotonic elapsed time. Never wall-clock: a clock change must not yield −1 ms. */
-function elapsed(
-  input: { readonly clock: CheckClockPort },
-  startedAt: number,
-): number {
-  return Math.max(0, input.clock.now() - startedAt);
+function elapsed(clock: CheckClockPort, startedAt: number): number {
+  return Math.max(0, clock.now() - startedAt);
+}
+
+/**
+ * A stable code for a thrown value, without importing the error hierarchy.
+ *
+ * Duck-typed on purpose: the runner should not depend on the concrete error class
+ * to log a string, and `unknown` catches are the one place a structural read is
+ * honest about how little we know. A thrown string, a rejected non-Error and an
+ * `ApplicationError` all produce something quotable, and none of them produces a
+ * message — which is the part that could carry a project value.
+ */
+function errorCodeOf(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && code !== ""
+    ? code
+    : "QAT-DIAG-CHECK-CRASHED";
 }
