@@ -12,12 +12,27 @@
  * A command that scaffolded a tree of empty output folders would look helpful and would be the first thing anyone
  * deleted.
  *
- * ## It is create-only
+ * ## It is create-only, and "already there" is two different conditions
  *
- * If a configuration is already there — valid, broken, or empty — the command reports what it found and exits non-zero.
- * It does not repair, merge into, or back up what somebody else wrote. A tool that silently replaced a file it did not
- * write would be one mistyped path away from destroying a project's settings, and the reader would have no way to tell it
- * had happened.
+ * Nothing is ever repaired, merged into, or replaced. What happens when a `qat.config.json` is already present depends on
+ * which of two things it is, and conflating them is how this section once came to contradict the status table below:
+ *
+ *   • **a readable configuration at the expected path** — the postcondition a caller cares about already holds, so the
+ *     command reports what it found and succeeds. A provisioning script that runs `qat init` twice must not fail on the
+ *     second run.
+ *   • **anything else at that path** — unreadable, malformed, or a directory sitting on the name — is something in the way
+ *     that only a person can resolve, so the command reports what it found and fails. A script that continued past it
+ *     would be operating on a file it did not understand.
+ *
+ * ## The positional is part of the contract, and declaring it is what makes it real
+ *
+ * The handler reads `values['directory']`, and that read is necessary but not sufficient: a command that does not
+ * *declare* the argument never receives one, because the parser rejects the extra word before the handler is called. The
+ * symptom is not a wrong directory — it is `too many arguments for 'init'`, on every invocation that names one, alongside
+ * an example in this very file that could not run.
+ *
+ * Both halves have to exist, and they are asserted in different places: the declaration by
+ * `tests/unit/cli/commands/init/resolution.test.ts`, and the behaviour by `tests/e2e/init.test.ts`.
  *
  * ## It does not throw for a project condition
  *
@@ -51,31 +66,46 @@ import { reportResult } from "../output/report.js";
 /**
  * The status each outcome earns.
  *
- * Declared as a `Record` over the outcome union so that adding an outcome without deciding its status is a compile error
- * rather than a runtime `undefined` handed to the process. One mapping, from one field: everything that decided *why* a
- * result came out this way is already on the result.
+ * Declared as a frozen `Record` over the outcome union so that adding an outcome without deciding its status is a compile
+ * error rather than a runtime `undefined` handed to the process. One mapping, from one field: everything that decided *why*
+ * a result came out this way is already on the result.
  *
  * `already-initialised` earns success. The postcondition a caller cares about — this project has a QAT configuration — is
  * true, and a provisioning script that runs `qat init` twice must not fail on the second run. The status answers "is the
  * project configured", not "did this particular call do the work".
  *
  * `existing-configuration` earns failure even though the project may be perfectly healthy: something is in the way that
- * only a person can resolve, and a script that continued past it would be operating on a file it did not understand.
+ * only a person can resolve, and a script that continued past it would be operating on a file it did not understand. The
+ * difference between the two outcomes is the difference between *a file QAT can read* and *something at that path*, and
+ * it is the only reason they are separate outcomes at all.
+ *
+ * `project-not-usable` shares the invalid-input status because both cases end the same way for a caller: the command did
+ * not do what was asked, and no amount of re-running it will help. The distinction that matters to the reader is in the
+ * codes the service returned, which the rendered message carries.
  */
-const STATUS: Readonly<Record<InitialisationOutcome, ExitCode>> = {
-  [InitialisationOutcome.Created]: ExitCode.Success,
-  [InitialisationOutcome.AlreadyInitialised]: ExitCode.Success,
-  [InitialisationOutcome.ExistingConfiguration]: ExitCode.InvalidInput,
-  [InitialisationOutcome.ProjectNotUsable]: ExitCode.InvalidInput,
-};
+const STATUS: Readonly<Record<InitialisationOutcome, ExitCode>> = Object.freeze(
+  {
+    [InitialisationOutcome.Created]: ExitCode.Success,
+    [InitialisationOutcome.AlreadyInitialised]: ExitCode.Success,
+    [InitialisationOutcome.ExistingConfiguration]: ExitCode.InvalidInput,
+    [InitialisationOutcome.ProjectNotUsable]: ExitCode.InvalidInput,
+  },
+);
 
 export const initCommand: CommandDefinition = {
   name: "init",
   summary: "Create a QAT configuration for this project",
   description: [
     "Writes qat.config.json at the project root so the project can be inspected and run. The file contains only the two settings that have no default — the configuration version and the framework — because everything else is documented and filled in when a command needs it.",
-    "Requires a directory QAT recognises as a Cypress project. Never modifies the framework's own configuration, never creates an output directory, and never replaces a qat.config.json that is already present, including one that cannot be read.",
+    "Requires a directory QAT recognises as a Cypress project. Never modifies the framework's own configuration, never creates an output directory, and never replaces a qat.config.json that is already present — a readable one is reported and left alone, and anything else at that path is refused.",
   ].join("\n\n"),
+  /**
+   * Declared, because the handler's `values['directory']` can only be populated by an argument the parser knows about.
+   *
+   * Optional rather than required: the overwhelmingly common invocation is `qat init` from inside the project, and
+   * demanding a path would turn the ordinary case into a ceremony. The two are the same directory when no path is named,
+   * which is what the resolver below decides.
+   */
   arguments: [
     {
       name: "directory",
@@ -90,6 +120,9 @@ export const initCommand: CommandDefinition = {
     // own precedence would eventually work it out slightly differently from its neighbours, and an invalid directory
     // would reach the service before anyone noticed — turning a bad argument into a misleading statement about a
     // project.
+    //
+    // No parse step to bypass, unlike `doctor`: this command has no options of its own beyond the program switch, so the
+    // resolver *is* the validator and there is no second place for a directory to be read.
     const { directory } = await application.discovery.resolveWorkingDirectory({
       argument: values["directory"],
       option: options.cwd,

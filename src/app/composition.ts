@@ -41,7 +41,7 @@
  * | `executables.locateExecutable(command)` | `createPathLocator()` | **None** — the factory's method carries the port's name |
  * | `files.inspect` / `resolveRealPath` / `readPrefix` / `canList` | `createFileInspector()` | **None** — the methods are named exactly as the port names them |
  * | `writeProbe.probe(directory)` | `createWriteProbe(ledger)` | **None** — the factory's method carries the port's name, and its one collaborator is the ledger this file also owns |
- * | `doctor.run(request)` | `assess` + `gatherDoctorFacts` + `runChecks` + `summarise` + `blocksRun` | **Composed** — a workflow of five steps, exposed as one call |
+ * | `doctor.run(request)` | `assess` + `gatherDoctorFacts` + `runChecks` + `summarise` + `deriveVerdict` | **Composed** — a workflow of six steps, exposed as one call |
  *
  * The rule worth keeping: **narrow a test seam, reshape an argument, translate a vocabulary, or compose a workflow —
  * and know which of them you are doing.** A member that needed none of them is assigned directly rather than wrapped for
@@ -61,7 +61,7 @@
  *
  * What *is* assembled is the run around them, and it is assembled here rather than in the command because a command may
  * not import the diagnostics layer at all. The `doctor` member below is that assembly: assess, gather, run, aggregate,
- * decide. Publishing those five steps as five ports would invite a caller to perform three of them and print a report
+ * decide. Publishing those six steps as six ports would invite a caller to perform three of them and print a report
  * that never happened — the same argument `InitialisationService` makes for keeping nine steps behind one method.
  *
  * ## Why the fact sources are a named constant
@@ -164,7 +164,8 @@
  * - **One ledger per application.** A module-level singleton would let two applications in one process sweep each other's
  *   in-flight probes, which turns a diagnostic into a race.
  * - **The sweep runs before the logger flushes.** A sweep that fails logs an error, and that log entry is the one thing
- *   telling the user about a file they now own — flushing first would drop it.
+ *   telling the user about a file they now own — flushing first would drop it. For the same reason the flush sits in its
+ *   own `finally`: a sweep that *throws* must not take the message down with it.
  *
  * ## Where the configuration verdict comes from
  *
@@ -173,7 +174,9 @@
  * returns a six-state verdict instead of throwing:
  *
  * - **One read per project root per run.** The memo caches the *promise*, not the result, so two callers starting at once
- *   share one read rather than racing to produce two.
+ *   share one read rather than racing to produce two. A *rejected* read is evicted rather than cached, for the reason the
+ *   assessment memo also states: a filesystem that refused once may answer on a retry, and a memo that remembers a failure
+ *   turns one bad moment into a permanently broken application.
  * - **The loader's failure vocabulary is translated, not re-derived.** `loadConfiguration` already knows *why* it failed —
  *   empty, malformed with a location, oversized, absent — so the adapter converts that into a
  *   `ConfigurationLoadFailure`, and the facade classifies a reason instead of inferring one.
@@ -190,6 +193,17 @@
  * - **Absence stays absence.** An uninitialised project is a supported state, so `assess` attaches nothing. What changes
  *   is that a file which exists and is broken is now *distinguishable* from that state — the difference between "not
  *   configured" and "configured incorrectly".
+ *
+ * ## Where the verdict comes from
+ *
+ * From the execute gate, and this is worth reading as a decision rather than a detail. The gate is the only value that has
+ * already reconciled the project's shape with the checks' outcomes, so it is the only complete answer to "may this run".
+ * The verdict used to be computed a second time from the outcome list alone — a second opinion about half the evidence,
+ * implemented twice with different rules — and the two disagreed whenever a blocking condition existed in the assessment
+ * and not in an outcome. The guard that compares them turned that disagreement into an internal fault on four of thirteen
+ * end-to-end cases.
+ *
+ * Now: one computation, one word, and a guard that catches a caller assigning it rather than deriving it.
  *
  * ## One seam per port, never one per object
  *
@@ -220,6 +234,7 @@ import {
   validateConfiguration,
   type ConfigurationDiagnostic,
 } from "../config/validation/index.js";
+import type { CheckOutcome } from "../core/application/checks.js";
 import type {
   ConfigurationAccessCode,
   ConfigurationFinding,
@@ -237,7 +252,12 @@ import type {
   RuntimeProbe,
   WriteProbe,
 } from "../core/application/ports.js";
-import type { ProjectAssessment } from "../core/application/validation.js";
+// `QatOperation` is a value, not a type: the gate is a record keyed by it, and reading a gate by a string literal would
+// keep compiling through a rename.
+import {
+  QatOperation,
+  type ProjectAssessment,
+} from "../core/application/validation.js";
 // The widened name, because there is now only one. The runtime-era alias in `core/compatibility` survives only so that
 // call sites in flight keep compiling; using it here would keep a second vocabulary alive in the one file whose job is to
 // name things once.
@@ -274,7 +294,11 @@ import {
   gatherDoctorFacts,
   type DoctorFactSources,
 } from "../diagnostics/gather.js";
-import { blocksRun, summarise } from "../diagnostics/models/summarise.js";
+import { summarise } from "../diagnostics/models/summarise.js";
+import {
+  assertVerdictConsistent,
+  deriveVerdict,
+} from "../diagnostics/models/verdict.js";
 import { createInitialisationService } from "../init/index.js";
 import { InMemoryExecutionRepository } from "../persistence/index.js";
 import {
@@ -462,6 +486,10 @@ export function createApplication(
    *
    * The *promise* is cached rather than the eventual value: two callers starting at once share the same in-flight read
    * instead of racing to produce two. Typed in the port's vocabulary, because that is what a consumer sees.
+   *
+   * A rejected read is evicted, exactly as the assessment memo below evicts one. Two caches of the same shape that fail
+   * differently is how one of them quietly becomes permanent — this one used to remember its failure for the life of the
+   * process, so a single transient `EACCES` made every later `qat doctor` report that the configuration was unreadable.
    */
   const inspections = new Map<string, Promise<ConfigurationInspection>>();
 
@@ -485,7 +513,6 @@ export function createApplication(
       };
     },
 
-    /** The composed verdict: locate, load, gate on version, validate, resolve — once, then translated. */
     inspect: (projectRoot) => {
       const cached = inspections.get(projectRoot);
       if (cached !== undefined) return cached;
@@ -582,15 +609,13 @@ export function createApplication(
 
         /**
          * Reshaped, and reused: the same call the `resolve` member above makes, so a caller that inspects and a caller
-         * that resolves cannot arrive at different anchors for the same file. This one takes the bundle, which is what
-         * the resolver is branded to accept.
+         * that resolves cannot arrive at different anchors for the same file. The parameter is the **bundle**, which is
+         * what the resolver is branded to accept — hence the name, because calling it `document` read as a mistake next
+         * to the projection two members above.
          */
         resolver: {
-          resolve: (document) => {
-            const resolution = resolveConfiguration({
-              loaded: document,
-              projectRoot,
-            });
+          resolve: (loaded) => {
+            const resolution = resolveConfiguration({ loaded, projectRoot });
 
             if (!resolution.ok) {
               // A failure here is an internal inconsistency, not a user condition: the document already passed
@@ -608,7 +633,14 @@ export function createApplication(
         // Wrapped, not replaced: the schema module owns the version, this array is the gate's vocabulary. A legacy version
         // joining the set is a change to this line's *contents*, not to any signature.
         supportedVersions: [SUPPORTED_CONFIG_VERSION],
-      }).then(toPortInspection);
+      })
+        .then(toPortInspection)
+        .catch((error: unknown) => {
+          // Evicted for the same reason the assessment memo below evicts: a filesystem that refused once may answer on a
+          // retry, and a memo that remembers a failure turns one bad moment into a permanently broken application.
+          inspections.delete(projectRoot);
+          throw error;
+        });
 
       inspections.set(projectRoot, pending);
 
@@ -678,6 +710,12 @@ export function createApplication(
    * perfect but whose interpreter is unsupported reported `ready` — because the gate had only ever seen the shape — while
    * the exit status, derived from the outcomes, said otherwise. Two layers describing different runs.
    *
+   * The parameter is the outcome list itself rather than a conditional type read off `assessProject`'s options. The
+   * previous signature inferred it, which meant a change to that option changed this function's type silently, an
+   * `undefined` was accepted as an outcome list, and the expression it was built from tested `CheckFacts extends never` —
+   * a condition that is always false and mentions a type with nothing to do with the question. Naming the type costs one
+   * import and makes the contract reviewable.
+   *
    * `assessProject` accepts the outcomes and hands them to the gate builder, so the execute gate judges both bodies of
    * evidence. The configuration is re-attached afterwards, because `assessProject` knows nothing about it and a report that
    * lost its output block would be a regression in the same edge.
@@ -690,13 +728,7 @@ export function createApplication(
    */
   function assessmentAgainst(
     root: string,
-    outcomes: CheckFacts extends never
-      ? never
-      : Parameters<typeof assessProject>[1] extends infer O
-        ? O extends { readonly outcomes?: infer U }
-          ? U
-          : never
-        : never,
+    outcomes: readonly CheckOutcome[],
   ): Promise<ProjectAssessment> {
     return assessProject(root, { outcomes }).then((assessment) =>
       withConfiguration(root, assessment),
@@ -729,6 +761,11 @@ export function createApplication(
    * keeps them out of reach. `writeNewFile` is the create-only half of a module that also knows how to replace, and
    * `replaceFileWithBackup` demands a hash of the content it replaces, so it cannot be bound here at all: replacement is
    * not withheld from initialisation by discipline, it does not fit.
+   *
+   * `assess` is bound to `assessProject` rather than to `assessmentFor`. That is deliberate and it has a cost worth
+   * naming: `qat init` does its own read of the tree, so the memo's claim that every caller shares one read holds for
+   * `discovery.assess` and `doctor` only. A one-shot command paying for one read is cheaper than giving the initialisation
+   * workflow a dependency on a cache it can never reuse.
    */
   const initialisation = createInitialisationService({
     assess: assessProject,
@@ -802,14 +839,17 @@ export function createApplication(
    * 2. **Gather** — the only asynchronous part, and it happens once: every check then reads one set of values, so two
    *    checks cannot form different opinions about what is installed, what a file contains or whether a directory can be
    *    written.
-   * 3. **Run** — pure. The catalogue's order, the skip rules, the bounds and the verdict mapping all live behind
-   *    `runChecks`, and so does the cancellation signal: the engine decides when a check has had enough time and when to
-   *    stop, and a caller that passed its own timeouts would be a second policy.
+   * 3. **Run** — pure. The catalogue's order, the skip rules and the bounds live behind `runChecks`, and so does the
+   *    cancellation signal: the engine decides when a check has had enough time and when to stop, and a caller that
+   *    passed its own timeouts would be a second policy.
    * 4. **Aggregate** — one producer of the counts, so a summary cannot drift from the outcomes it describes.
-   * 5. **Assess again, against the outcomes** — the step that was missing. The execute gate is what both the printed
-   *    verdict and the exit status derive from, and a gate built before the checks ran can only judge the project's shape.
-   *    A clean project on an unsupported interpreter therefore said `ready` over a failed check, and the process exited 2.
-   * 6. **Decide** — `blocksRun` adds this run's strictness to the ordinary "did anything fail" question.
+   * 5. **Assess again, against the outcomes** — the execute gate judges the project's shape *and* the checks' outcomes,
+   *    which is the only place both are visible at once. A gate built before the checks ran can only judge the shape, and
+   *    that gap is what once produced a report claiming `ready` over a failed check.
+   * 6. **Decide, once** — the verdict is derived from that gate, with strictness applied there, and `blocking` *is* the
+   *    verdict. It used to be a second reading — `blocksRun(report)`, which can only see the outcomes, so for a project
+   *    blocked by an assessment finding it answered `false` while the verdict said `blocked`, and the exit-code
+   *    cross-check turned that disagreement into an internal fault. One question, one answer.
    *
    * The gatherer receives the sources it needs rather than the assembled application: the application object does not
    * exist yet at this point in the function, and passing it would make the gatherer depend on a type whose only purpose is
@@ -839,15 +879,27 @@ export function createApplication(
 
       const summary = summarise(report.outcomes);
 
-      // The verdict, from the same tree read *plus* what the checks learned. This is the line whose absence produced a
+      // The assessment, from the same tree read *plus* what the checks learned. This is the line whose absence produced a
       // report claiming `ready` while the exit status said 2.
       const assessment = await assessmentAgainst(request.root, report.outcomes);
+
+      // The verdict, from the gate that has already reconciled both bodies of evidence. `deriveVerdict` deliberately does
+      // not read the outcome list: doing so was a second opinion about half the evidence, and it disagreed with the gate
+      // precisely when a blocking condition existed in the assessment and not in an outcome.
+      const readiness = assessment.gates[QatOperation.Execute].readiness;
+      const verdict = deriveVerdict({ readiness, strict: request.strict });
+
+      // The guard still earns its place — it catches a caller that assigns a verdict rather than deriving one. It no
+      // longer invents a rival answer and then complains that the other half of the evidence disagrees.
+      assertVerdictConsistent({ verdict, readiness, strict: request.strict });
 
       return {
         assessment,
         report,
         summary,
-        blocking: blocksRun(report, { strict: request.strict }),
+        verdict,
+        // Not `blocksRun(report, …)`. There is one answer to "does this run stop the caller", and it is the verdict.
+        blocking: verdict === "blocked",
       };
     },
   };
@@ -891,13 +943,18 @@ export function createApplication(
       try {
         await repository.close();
       } finally {
-        // Sweep the ledger before the flush. A sweep that could not remove a file reports it through `onLeftover`, which
-        // writes to this logger at `error` — and that line is the only thing telling the user about a file they now own.
-        // Flushing first would drop it, and dropping it is the outcome the whole ledger exists to prevent.
-        await probeLedger.sweep();
-        inspections.clear();
-        assessments.clear();
-        logger.flush();
+        try {
+          // Sweep the ledger before the flush. A sweep that could not remove a file reports it through `onLeftover`, which
+          // writes to this logger at `error` — and that line is the only thing telling the user about a file they now own.
+          await probeLedger.sweep();
+        } finally {
+          // A `finally` of its own, not a following statement. A sweep that *throws* would otherwise skip the flush and
+          // drop the very message the ordering above exists to preserve — the ledger's whole purpose, lost to the failure
+          // it was meant to report.
+          inspections.clear();
+          assessments.clear();
+          logger.flush();
+        }
       }
     },
   };

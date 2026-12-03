@@ -9,6 +9,16 @@
  * detection condition gates execution without anyone writing a rule for it — this layer cannot forget to consult a
  * condition it has never heard of.
  *
+ * ## Every row declares which question it answers
+ *
+ * `operation` is required on a requirement, and it is not decoration: the gate decides what a finding can **block** from
+ * it. `inspect` reports — it surfaces blockers without refusing anything — while `execute` decides whether a run may
+ * start. Five of the rows below are about whether the project can run, so they answer `execute`.
+ *
+ * `RootUnambiguous` is the exception, and it is the one classification here that is a judgement rather than an
+ * observation: "this root declares workspaces" is advice about *how the project was chosen*, not a condition that stops
+ * the project running. Filing it under `execute` would put a navigational hint into the list that gates a run.
+ *
  * ## Two entries decline to speak
  *
  * A requirement exists to add a condition detection has no opinion about. Where detection already reports the same
@@ -38,20 +48,27 @@ import { CYPRESS_VERSION_POLICY } from "./policy.js";
  * Typed as a `Record` before being flattened into a list: the keys guarantee every identifier has exactly one
  * requirement, and the list preserves declaration order for a report. With a plain array, a requirement could be
  * deleted and the only symptom would be a check that silently stopped running.
+ *
+ * `operation` is a literal rather than a shared constant because `AssessmentOperation` is a union of two literals: a
+ * typo does not compile, which is the whole protection a constant would have bought.
  */
 const BY_ID: Readonly<
   Record<RequirementId, Omit<ValidationRequirement, "id">>
 > = {
   [ValidationRequirementId.ProjectRecognised]: {
     summary: "Every condition detection reported has been considered",
-    // Forwarded, never re-derived and never re-worded: the diagnosis owns the prose for its own codes.
+    // Everything detection reports is about whether this project can be run, so it answers that question. Forwarded,
+    // never re-derived and never re-worded: the diagnosis owns the prose for its own codes.
+    operation: "execute",
     evaluate: ({ diagnosis }) => ({ findings: diagnosis.findings }),
   },
 
   [ValidationRequirementId.ConfigurationLocated]: {
     summary: "The configuration sits where Cypress loads it from",
     // Fires only in the two states that mean "no usable configuration at the root", so it needs no guard of its own:
-    // the placement classifier has already established that neither a file nor a working layout exists.
+    // the placement classifier has already established that neither a file nor a working layout exists. A project
+    // Cypress cannot load a configuration for cannot be run, which is the question this answers.
+    operation: "execute",
     evaluate: ({ layout }) =>
       layout.configuration === ConfigurationPlacement.Misplaced ||
       layout.configuration === ConfigurationPlacement.NameOccupied
@@ -61,6 +78,7 @@ const BY_ID: Readonly<
 
   [ValidationRequirementId.LayoutSupported]: {
     summary: "A spec location exists that QAT can drive",
+    operation: "execute",
     evaluate: ({ layout }) => {
       // Only a project with a usable configuration can have a layout problem. Without one, detection has already said
       // why nothing can run — absent, incomplete, ambiguous, or a format it cannot read — and adding "no spec location
@@ -78,6 +96,7 @@ const BY_ID: Readonly<
 
   [ValidationRequirementId.VersionSupported]: {
     summary: "The installed major is within the range QAT will drive",
+    operation: "execute",
     evaluate: ({ diagnosis }) => {
       const version = diagnosis.framework.installation?.version;
 
@@ -109,6 +128,7 @@ const BY_ID: Readonly<
 
   [ValidationRequirementId.BinaryAvailable]: {
     summary: "No verification has found the framework executable unusable",
+    operation: "execute",
     evaluate: ({ diagnosis }) =>
       // Only an explicit `false`. `undefined` means nothing has looked, and treating "nobody checked" as "checked and
       // broken" would manufacture a failure out of the absence of evidence.
@@ -124,6 +144,11 @@ const BY_ID: Readonly<
   [ValidationRequirementId.RootUnambiguous]: {
     summary:
       "The root is a project, not a container that also happens to be one",
+    // `inspect`, not `execute`, and this is the one row where the classification is debatable. The finding says the
+    // reader is probably one directory too high — advice about how the project was chosen. A run started from here
+    // would still start, and filing a navigational hint under the gate that refuses runs would make the refusal list
+    // read as though something were wrong with the project.
+    operation: "inspect",
     evaluate: ({ diagnosis, layout }) =>
       diagnosis.identity.declaredWorkspaces.length > 0 &&
       layout.configuration === ConfigurationPlacement.AtRoot

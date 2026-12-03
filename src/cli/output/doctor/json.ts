@@ -11,6 +11,10 @@
  *      contract. That makes this file the single definition, which is why it is asserted by a schema test rather
  *      than trusted.
  *
+ *      A caller that assembles its own envelope defeats all of it — the schema version, the projection, the
+ *      null-versus-absent decisions and the guard below. `renderJson` is therefore the only public way to turn a run
+ *      into text, and the command handler must call it rather than pass a hand-built object to the output port.
+ *
  *   2. One document, nothing else. No banner, no progress line, no trailing commentary. Anything printed alongside
  *      JSON breaks every consumer, including `| jq`. Human-facing text goes to stderr through the output port,
  *      never here.
@@ -44,8 +48,10 @@
  */
 import {
   CheckStatus,
+  type CheckCategory,
   type CheckFinding,
   type CheckOutcome,
+  type CheckSeverity,
   type CheckSummary,
   type DoctorReport,
 } from "../../../core/application/checks.js";
@@ -97,9 +103,8 @@ export interface DoctorDocumentInput {
 /**
  * The document, as plain data.
  *
- * Pure and ordered. Exported because a future consumer — a report writer, an evidence manifest — may want the
- * structure rather than the text, and because a schema test is easier to write against an object than against a
- * parse of a string.
+ * Pure and ordered. Exported because a schema test is easier to write against an object than against a parse of a
+ * string — not so that a caller can assemble one. `renderJson` is the producer.
  */
 export function buildDoctorDocument(
   input: DoctorDocumentInput,
@@ -119,14 +124,16 @@ export function buildDoctorDocument(
 /**
  * Renders the document as JSON.
  *
- * Returns a string ending in exactly one newline, so the result is well-formed for shells and editors that expect a
- * terminated line. The handler tolerates a missing newline, so this contract can change without breaking the caller.
+ * The only public way to turn a run into machine-readable text. Returns a string ending in exactly one newline, so
+ * the result is well-formed for shells and editors that expect a terminated line; the handler tolerates a missing
+ * newline, so this contract can change without breaking the caller.
  */
 export function renderJson(input: DoctorDocumentInput): string {
   const text = serialise(buildDoctorDocument(input));
 
   // Cheap invariant with a high payoff: if a future field is ever decorated, this fails loudly in tests instead of
-  // producing a document that some consumers accept and others choke on.
+  // producing a document that some consumers accept and others choke on. It only works because nothing else
+  // serialises the document — a hand-built envelope would skip this line entirely.
   if (ANSI_PATTERN.test(text)) {
     throw new Error(
       "Doctor report contained terminal escape sequences; machine output must be plain text.",
@@ -193,7 +200,7 @@ function projectSummary(summary: CheckSummary): SerialisedSummary {
       warning: summary.bySeverity.warning,
       information: summary.bySeverity.information,
     },
-    byCategory: summary.byCategory,
+    byCategory: { ...summary.byCategory },
     blocking: summary.blocking,
   };
 }
@@ -205,28 +212,30 @@ function projectSummary(summary: CheckSummary): SerialisedSummary {
  * spread would publish every field the model happens to gain, including ones that were never meant to leave the
  * process — and it would silently change the contract with no diff in this file.
  *
- * The two status families are kept apart rather than merged with optional fields, because a consumer should not
- * have to check `status` before trusting `reason`. A skipped outcome has a reason and no finding; a concluded one
- * has a finding and no reason. Publishing both members as optional would make both of them unreliable.
+ * The two status families produce two different **types**, not one type with optional members. A consumer reading a
+ * concluded outcome never has to ask whether `reason` is trustworthy, because it is not there to read; the published
+ * `SerialisedOutcome` union below is the declaration of that, and a JSON Schema produced from it can say `oneOf`
+ * rather than "any of these may be absent".
  */
 function projectOutcome(outcome: CheckOutcome): SerialisedOutcome {
-  const base = {
+  const identity = {
     check: outcome.check,
     category: outcome.category,
-    status: outcome.status,
     severity: outcome.severity,
   };
 
   if (outcome.status === CheckStatus.Skipped) {
     return {
-      ...base,
+      ...identity,
+      status: outcome.status,
       reason: outcome.reason,
       explanation: outcome.explanation,
     };
   }
 
   return {
-    ...base,
+    ...identity,
+    status: outcome.status,
     // `finding` is optional only on a pass: a concluded outcome always has one. The absence is meaningful, so it is
     // published as an explicit `null` rather than omitted — a consumer can tell "nothing to report" from "this
     // document is from an older producer".
@@ -279,21 +288,37 @@ interface SerialisedSummary {
   readonly blocking: number;
 }
 
-/** One outcome, as it appears in the document. */
-interface SerialisedOutcome {
+/**
+ * One outcome, as it appears in the document.
+ *
+ * A discriminated union rather than one interface with optional members, because the two families genuinely carry
+ * different data and a consumer should be able to branch on `status` once and then read the rest without doubt.
+ * Declaring the members optional — which an earlier version did, while the function above argued against exactly
+ * that — would make `reason` and `finding` both permanently unreliable.
+ */
+type SerialisedOutcome = SerialisedSkippedOutcome | SerialisedConcludedOutcome;
+
+interface SerialisedSkippedOutcome {
   readonly check: string;
-  readonly category: string;
-  readonly status: string;
-  readonly severity: string;
-  readonly reason?: string;
-  readonly explanation?: string;
-  readonly finding?: SerialisedFinding | null;
+  readonly category: CheckCategory;
+  readonly status: "skipped";
+  readonly severity: CheckSeverity;
+  readonly reason: string;
+  readonly explanation: string;
+}
+
+interface SerialisedConcludedOutcome {
+  readonly check: string;
+  readonly category: CheckCategory;
+  readonly status: "passed" | "warned" | "failed";
+  readonly severity: CheckSeverity;
+  readonly finding: SerialisedFinding | null;
 }
 
 /** One finding, as it appears in the document. */
 interface SerialisedFinding {
   readonly code: string;
-  readonly severity: string;
+  readonly severity: CheckSeverity;
   readonly explanation: string;
   readonly remediation?: string;
   readonly path?: string;

@@ -49,6 +49,24 @@
  * and discarded is worse than one that is not offered, because the report then describes an environment nobody selected
  * and the flag appears to have worked. It is forwarded below, and the port member it feeds is `environment`.
  *
+ * The same rule reaches the positional argument, which used to be the one value this file passed *around* the parser
+ * rather than through it: `directory` went into `parseDoctorOptions` for validation and then the raw value was handed to
+ * the resolver. Whatever normalisation the parser performed was discarded, which is the `--env` defect wearing different
+ * clothes. Step 2 now uses `parsed.directory`, and if the parser does not expose it that is a compile error rather than a
+ * silent second reading.
+ *
+ * ## Narrowing refuses, it never drops
+ *
+ * The helpers at the bottom convert `commandOptions` — typed `unknown` — into the shapes `options.ts` accepts. They do not
+ * decide whether a value is *valid*: `--strict` spelled `"maybe"` reaches `readStrict` and is refused there, in the one
+ * place that knows the accepted spellings.
+ *
+ * What they must never do is discard a value they cannot represent. `readFlag` learned that first and refuses with a
+ * `DoctorOptionError`; `readOptionString` now does the same, because a `--format` that arrived as a non-string used to
+ * become `undefined` — and `undefined` reads downstream as "not supplied", so the run quietly produced the human report
+ * the caller did not ask for. Both refusals raise the command's single usage error, so a caller can still branch on "I
+ * typed something wrong" exactly once.
+ *
  * ## The status is decided once, from two facts that answer different questions
  *
  * A blocked run exits non-zero, an internal defect is never rebadged, and neither is ever `TestsFailed`. That rule lives
@@ -62,10 +80,10 @@
  *
  * ## One error class per command
  *
- * Every usage mistake this command can produce is a `DoctorOptionError`, including the one this file raises itself for a
- * flag given an unrepresentable value. That is not tidiness: the bootstrap selects the exit category from the error's
- * type or code, so two classes for one category of mistake is two exit statuses for one kind of failure — and a caller
- * cannot branch on "I typed something wrong" if the command reports it two ways.
+ * Every usage mistake this command can produce is a `DoctorOptionError`, including the ones this file raises itself for a
+ * value it cannot represent. That is not tidiness: the bootstrap selects the exit category from the error's type or code,
+ * so two classes for one category of mistake is two exit statuses for one kind of failure — and a caller cannot branch on
+ * "I typed something wrong" if the command reports it two ways.
  *
  * ## It catches nothing
  *
@@ -107,9 +125,13 @@ export async function runDoctorCommand(
   // `...(x === undefined ? {} : { env: x })` produces an optional property without `undefined` in it only when `x` is a
   // narrowed *const*. Computed inline, each call is a fresh expression with nothing to narrow, and the object fails to
   // assign.
+  //
+  // The positional is read straight from the parser's own type rather than through a narrowing helper: the parser types
+  // it `string | undefined`, so there is nothing to narrow and a helper here would only add a second place that could
+  // disagree about what a directory argument may be.
   const directory = values["directory"];
-  const environment = readString(commandOptions["env"]);
-  const explicitFormat = readString(commandOptions["format"]);
+  const environment = readOptionString("env", commandOptions["env"]);
+  const explicitFormat = readOptionString("format", commandOptions["format"]);
   const strict = readFlag(commandOptions["strict"]);
   const category = toStringList(commandOptions["category"]);
 
@@ -133,8 +155,12 @@ export async function runDoctorCommand(
   // 2. Resolve the intended project directory, through the shared resolver so the precedence is not re-implemented here.
   //    An explicit positional path wins over `--cwd` and is never silently replaced by the working directory — running
   //    against a different project than the one named is the worst possible failure mode for a health check.
+  //
+  //    `parsed.directory` and not `directory`: the parser is the only place a directory argument is validated or
+  //    normalised, and handing the resolver the raw value would discard whatever it decided. If the parser does not
+  //    expose the field, that is a compile error to fix in the parser — not a reason to read the value a second time.
   const resolved = await application.discovery.resolveWorkingDirectory({
-    argument: directory,
+    argument: parsed.directory,
     option: options.cwd,
   });
 
@@ -205,19 +231,34 @@ export async function runDoctorCommand(
 //
 // These convert `commandOptions` — typed `unknown` by the parser — into the shapes `options.ts` accepts. They do not
 // decide whether a value is *valid*: `--strict` spelled `"maybe"` reaches `readStrict` and is refused there, in the one
-// place that knows the accepted spellings. The one exception is a value that has no representation in the parser's input
-// type at all, which is refused here — as a `DoctorOptionError`, so the command still has exactly one usage error.
+// place that knows the accepted spellings.
+//
+// What they do decide is that a value with no representation in the parser's input type is refused rather than dropped.
+// A dropped value is indistinguishable downstream from an absent one, which is how `--format` arriving as a non-string
+// used to produce the human report while the caller waited for a document.
 // ---------------------------------------------------------------------------
 
 /**
- * Reads a string-valued command option.
+ * Reads a string-valued command option, refusing anything a string cannot represent.
  *
- * Every option this command declares takes a value, so a string is the only thing the parser can produce; the guard
- * exists because the type says otherwise. An absent or non-string value is passed through as `undefined`, which the
- * parser reads as "not supplied".
+ * Absent stays absent. A string is returned untouched for the parser to validate. Anything else raises the command's
+ * single usage error, naming the option — because the alternative, returning `undefined`, tells every consumer
+ * downstream that the flag was never supplied.
+ *
+ * The name is a parameter so the message names the flag the user typed rather than the field this layer calls it.
  */
-function readString(value: unknown): string | undefined {
-  return typeof value === "string" ? value : undefined;
+function readOptionString(option: string, value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value === "string") return value;
+
+  throw new DoctorOptionError([
+    {
+      option,
+      value: describeValue(value),
+      message: `"--${option}" takes a value.`,
+      hint: `Use --${option} <value>, or omit it.`,
+    },
+  ]);
 }
 
 /**
@@ -248,6 +289,9 @@ function readFlag(value: unknown): boolean | string | undefined {
  * `String(value)` on anything structured yields "[object Object]", which is the one thing a diagnostic must not print: it
  * names neither the typo nor the type. So strings are quoted and bounded, primitives are shown as themselves, and
  * structures are described by shape.
+ *
+ * `JSON.stringify` on the string rather than bare interpolation, because it escapes newlines and quotes — a rejected
+ * value carrying either would otherwise be able to break the line it is printed on.
  */
 function describeValue(value: unknown): string {
   const MAX = 60;
@@ -283,6 +327,11 @@ function describeValue(value: unknown): string {
  * Comma-separated values are split because that is the habit people bring to a repeatable flag, and accepting it costs
  * one `flatMap` rather than one confused user. Unknown categories survive this function untouched; refusing them is
  * `parseDoctorOptions`' job, and it can name the valid set because it owns it.
+ *
+ * A non-array, non-string value yields an empty list, which the parser reads as "no filter". That is deliberate and not
+ * the silent-drop this file refuses elsewhere: the parser's *empty list* is a defined input meaning "all categories",
+ * whereas a dropped `--format` silently changed the output format. The distinction is that one has a meaning and the
+ * other had none.
  */
 function toStringList(value: unknown): readonly string[] {
   if (typeof value === "string") return splitAndTrim([value]);

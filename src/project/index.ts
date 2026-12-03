@@ -224,7 +224,6 @@ export {
   REQUIREMENTS,
   SpecsShape,
   VALIDATION_GUIDANCE,
-  type AssessmentOptions,
   type LayoutAssessment,
   type RequirementVerdict,
   type ValidationFacts,

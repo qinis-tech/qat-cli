@@ -1,276 +1,144 @@
 /**
- * The verdict: one word, derived, never assigned.
+ * The verdict: one word, derived from the gate's word and the caller's strictness.
  *
- * The file's whole reason for existing is the defect it was written from — a report that said `ready` while a blocking
- * finding sat underneath it and the process exited 2. So the cases below are organised around three questions, in the
- * order the implementation asks them:
+ * This file used to be large, because `deriveVerdict` used to classify outcomes — counting blocking failures, advisories
+ * and gaps. That made it a second implementation of rules the execute gate already applied, with different inputs and a
+ * slightly different rule for "blocking"; the guard that compared the two turned the inevitable disagreement into an
+ * internal fault.
  *
- *   1. does anything block?
- *   2. is there advice to give?
- *   3. did we learn what we set out to learn?
+ * Classification now lives in `buildGates`, which is the only place that has seen both bodies of evidence: the project's
+ * shape and the checks' outcomes. So the three questions this file's cases were once organised around are answered
+ * elsewhere, and a reader looking for them should know where:
  *
- * The third is the one that is easy to get wrong, and the one with the least obvious rule: a skip caused by a failed
- * prerequisite is a *consequence* already visible in the report, while a skip caused by missing evidence is an *absence*
- * nothing else records. Only the absence caps the verdict. Encoding that distinction here is the point of the gap tests
- * below, because it is the distinction a future reader will most want to "simplify" away.
+ *   1. does anything block?            `buildGates` — `outcomes.some(failed at error severity)`
+ *   2. is there advice to give?        `buildGates` — `warned`, `failed` short of `error`, or a check that could not run
+ *   3. did we learn what we set out?   `countIncomplete` / `didNotEstablish`, consumed by `summarise` and by the gate
  *
- * Fixtures are literals, not factories with clocks and catalogues: the verdict is a pure function of outcomes and a flag,
- * and a test that needs a filesystem to state "this run is blocked" is testing the wrong thing.
+ * Their cases moved with them: the gate's are in the assessment suites, the gap count's in `summarise.test.ts`, and the
+ * agreement between all of them across a real project is `tests/integration/diagnostics/verdict-consistency.test.ts`.
+ *
+ * ## What is left, and why it is worth its own file
+ *
+ * A total function of two inputs, and a guard. Small enough to read in one screen — which is the point: the word that
+ * decides whether a CI job passes should be something a reviewer can hold in their head, not something they have to
+ * trace through five modules.
  */
 import { describe, expect, it } from "vitest";
 
-import {
-  CheckSkipReason,
-  CheckStatus,
-  type CheckFinding,
-  type CheckOutcome,
-} from "~/core/application/checks.js";
+import { OperationReadiness } from "~/core/application/validation.js";
 import {
   assertVerdictConsistent,
-  countIncomplete,
   deriveVerdict,
   VerdictDivergedError,
+  type Verdict,
 } from "~/diagnostics/models/verdict.js";
 
-/* -------------------------------------------------------------------------- */
-/* Fixtures                                                                   */
-/* -------------------------------------------------------------------------- */
-
-/** A minimal finding. Annotated rather than asserted, so a new required field fails here rather than downstream. */
-function finding(overrides: Partial<CheckFinding> = {}): CheckFinding {
-  const base: CheckFinding = {
-    code: "QAT-H018",
-    severity: "error",
-    explanation: "A condition was observed.",
-  };
-
-  return { ...base, ...overrides };
-}
-
-const passed = (
-  check: CheckOutcome["check"] = "runtime.node-version",
-): CheckOutcome => ({
-  check,
-  category: "runtime",
-  severity: "error",
-  status: CheckStatus.Passed,
-});
-
-const warned = (
-  check: CheckOutcome["check"] = "cypress.installed",
-): CheckOutcome => ({
-  check,
-  category: "cypress-installation",
-  severity: "warning",
-  status: CheckStatus.Warned,
-  finding: finding({ code: "QAT-H015", severity: "warning" }),
-});
-
-const failed = (
-  check: CheckOutcome["check"] = "cypress.configuration-located",
-): CheckOutcome => ({
-  check,
-  category: "cypress-configuration",
-  severity: "error",
-  status: CheckStatus.Failed,
-  finding: finding(),
-});
-
-/**
- * A skip whose cause is already an outcome in the same report.
- *
- * This is the ordinary cascade: the check that failed is the fact, and this is what it prevented. It must not cap the
- * verdict, and the "does not treat a consequence as an absence" case below is what says so.
- */
-const skippedForPrerequisite = (
-  check: CheckOutcome["check"] = "cypress.version-supported",
-): CheckOutcome => ({
-  check,
-  category: "cypress-installation",
-  severity: "error",
-  status: CheckStatus.Skipped,
-  reason: CheckSkipReason.PreconditionFailed,
-  explanation: "Skipped because cypress.installed did not produce a verdict.",
-});
-
-/**
- * A skip with nothing behind it.
- *
- * Nobody gathered the evidence this check reads, so the question was never asked — and, unlike the cascade above, there
- * is no other outcome a reader can consult to discover that. Worded after the real message, because a fixture whose prose
- * drifts from production teaches the wrong thing.
- */
-const unevaluable = (
-  check: CheckOutcome["check"] = "environment.package-manager",
-): CheckOutcome => ({
-  check,
-  category: "package-manager",
-  severity: "warning",
-  status: CheckStatus.Skipped,
-  reason: CheckSkipReason.InputUnavailable,
-  explanation:
-    "The package-manager evidence this check reads was not gathered.",
-});
-
-const relaxed = { strict: false };
-const strict = { strict: true };
-
-/* -------------------------------------------------------------------------- */
-/* countIncomplete                                                            */
-/* -------------------------------------------------------------------------- */
-
-describe("countIncomplete", () => {
-  it("counts a skip nobody else in the report explains", () => {
-    expect(countIncomplete([passed(), unevaluable()])).toBe(1);
-  });
-
-  it("does not count a skip caused by a failed prerequisite", () => {
-    // The rule that keeps the verdict honest in both directions. Counting this would cap every run containing a cascade
-    // at "not fully evaluated" — which is every run with a failure, so the cap would be permanent and meaningless.
-    expect(countIncomplete([skippedForPrerequisite()])).toBe(0);
-  });
-
-  it("counts only gaps, when gaps and cascades are mixed", () => {
-    expect(
-      countIncomplete([
-        failed(),
-        skippedForPrerequisite(),
-        skippedForPrerequisite("qat.configuration-valid"),
-        unevaluable(),
-      ]),
-    ).toBe(1);
-  });
-
-  it("never counts an outcome that produced a verdict", () => {
-    expect(countIncomplete([passed(), warned(), failed()])).toBe(0);
-  });
-
-  it("is zero for an empty run", () => {
-    expect(countIncomplete([])).toBe(0);
-  });
-
-  it("does not depend on the order it is given", () => {
-    const outcomes = [
-      unevaluable(),
-      skippedForPrerequisite(),
-      unevaluable("qat.configuration-loadable"),
-    ];
-
-    expect(countIncomplete(outcomes)).toBe(
-      countIncomplete([...outcomes].reverse()),
-    );
-  });
-});
+const relaxed = { strict: false } as const;
+const strict = { strict: true } as const;
 
 /* -------------------------------------------------------------------------- */
 /* deriveVerdict                                                              */
 /* -------------------------------------------------------------------------- */
 
 describe("deriveVerdict", () => {
-  it("is ready when everything that applied passed", () => {
+  /**
+   * The whole contract, one row at a time, because each row is a policy decision rather than a data point.
+   *
+   * Written as separate cases instead of a `it.each` table: a table is right for enumerating *inputs*, and wrong for
+   * stating *reasons*. Every one of these six has a sentence justifying it, and that sentence is the thing a future
+   * reader needs when they are tempted to "simplify" one row into another.
+   */
+  it("is ready when the gate is ready, whatever the caller asked for", () => {
+    // Strictness promotes advice. A gate with no advice to give has nothing to promote, so `--strict` cannot turn a clean
+    // run into a failure — a flag that did would be a flag that fails on nothing.
     expect(
-      deriveVerdict({
-        outcomes: [passed(), passed("project.recognised")],
-        ...relaxed,
-      }),
+      deriveVerdict({ readiness: OperationReadiness.Ready, ...relaxed }),
+    ).toBe("ready");
+    expect(
+      deriveVerdict({ readiness: OperationReadiness.Ready, ...strict }),
     ).toBe("ready");
   });
 
-  it("is ready for an empty run", () => {
-    // Nothing to find is not the same as nothing found; the caller decides whether an empty run is meaningful, and the
-    // verdict does not invent a caveat it cannot substantiate.
-    expect(deriveVerdict({ outcomes: [], ...strict })).toBe("ready");
-  });
-
-  it("is blocked by a single failure, in either mode", () => {
-    expect(deriveVerdict({ outcomes: [passed(), failed()], ...relaxed })).toBe(
-      "blocked",
-    );
-    expect(deriveVerdict({ outcomes: [failed()], ...strict })).toBe("blocked");
-  });
-
-  it("is ready-with-warnings for a warning in the default mode, and blocked under strict", () => {
-    // The same outcomes, two words. Strictness reclassifies the *run*, not the finding — which is why it is an argument
-    // here and appears nowhere in an outcome.
-    const outcomes = [passed(), warned()];
-
-    expect(deriveVerdict({ outcomes, ...relaxed })).toBe("ready-with-warnings");
-    expect(deriveVerdict({ outcomes, ...strict })).toBe("blocked");
-  });
-
-  it("is ready-with-warnings for a gap, even with no warnings at all", () => {
-    // The defect in one assertion: three checks passed, a dozen could not be evaluated, no warning was raised. The old
-    // rule called that `ready`, and the words on screen said "healthy".
+  it("is ready-with-warnings when the gate advises and the caller is relaxed", () => {
+    // The gate already reconciled the shape and the outcomes; "advises" here means a warning, a weak failure, or a check
+    // that could not run. One word covers all three, because the reader's action is the same: look at the detail.
     expect(
       deriveVerdict({
-        outcomes: [passed(), passed("project.recognised"), unevaluable()],
+        readiness: OperationReadiness.ReadyWithWarnings,
         ...relaxed,
       }),
     ).toBe("ready-with-warnings");
   });
 
-  it("does not promote a gap to blocked under strict", () => {
-    // `--strict` is documented as "treat warnings as blocking". A check that could not run is an absence, not a warning,
-    // and failing CI for a defect in the caller's assembly is the opposite of useful. The verdict caps; the exit status
-    // follows the verdict.
-    expect(
-      deriveVerdict({ outcomes: [passed(), unevaluable()], ...strict }),
-    ).toBe("ready-with-warnings");
-  });
-
-  it("stays at ready-with-warnings when warnings and gaps are both present", () => {
-    // Two reasons to advise, one word. The verdict is not a counter, and a longer list of complaints is not a louder one.
-    expect(
-      deriveVerdict({ outcomes: [warned(), unevaluable()], ...relaxed }),
-    ).toBe("ready-with-warnings");
-  });
-
-  it("is blocked rather than advised when a failure sits among warnings and gaps", () => {
+  it("is blocked when the gate advises and the caller asked for strictness", () => {
+    // The documented meaning of the flag: advice becomes a refusal. This is the *only* transformation `--strict` may
+    // perform, and it happens here rather than inside any finding.
     expect(
       deriveVerdict({
-        outcomes: [failed(), warned(), unevaluable()],
-        ...relaxed,
+        readiness: OperationReadiness.ReadyWithWarnings,
+        ...strict,
       }),
     ).toBe("blocked");
   });
 
-  it("does not treat a cascade as a gap", () => {
-    // A failure and everything it prevented. The failure is the answer; the skips are the footnote.
+  it("is blocked when the gate is blocked, whatever the caller asked for", () => {
+    // There is no `--lax`. A project that cannot run cannot be made runnable by an argument, and a flag that appeared to
+    // do so would be the most dangerous option in the tool.
     expect(
-      deriveVerdict({
-        outcomes: [
-          failed(),
-          skippedForPrerequisite(),
-          skippedForPrerequisite("cypress.version-supported"),
-        ],
-        ...relaxed,
-      }),
+      deriveVerdict({ readiness: OperationReadiness.Blocked, ...relaxed }),
     ).toBe("blocked");
-
-    // And a run whose only skip is a cascade but whose cause is a warning: the warning is what caps it, not the cascade.
     expect(
-      deriveVerdict({
-        outcomes: [warned(), skippedForPrerequisite()],
-        ...relaxed,
-      }),
-    ).toBe("ready-with-warnings");
+      deriveVerdict({ readiness: OperationReadiness.Blocked, ...strict }),
+    ).toBe("blocked");
   });
 
-  it("does not depend on the order it is given", () => {
-    const outcomes = [passed(), warned(), unevaluable(), failed()];
-
-    expect(deriveVerdict({ outcomes, ...relaxed })).toBe(
-      deriveVerdict({ outcomes: [...outcomes].reverse(), ...relaxed }),
-    );
+  it("uses one vocabulary for the gate and for the word", () => {
+    // The two unions are declared separately and happen to be spelled identically. This asserts the correspondence rather
+    // than trusting it: if one were ever respelled, every relaxation below would silently return a word the renderer does
+    // not know, and the failure would appear in a terminal rather than here.
+    for (const readiness of Object.values(OperationReadiness)) {
+      expect(deriveVerdict({ readiness, ...relaxed })).toBe(readiness);
+    }
   });
 
-  it("counts duplicates as separate outcomes but reaches the same word", () => {
-    expect(deriveVerdict({ outcomes: [failed(), failed()], ...relaxed })).toBe(
+  it("is monotone in strictness: it never makes a run more permissive", () => {
+    // Stated as a property over the whole domain rather than as three comparisons, because the property is the promise.
+    // `never satisfied` would be a regression no individual case above would necessarily catch.
+    const rank: Readonly<Record<Verdict, number>> = {
+      ready: 0,
+      "ready-with-warnings": 1,
+      blocked: 2,
+    };
+
+    for (const readiness of Object.values(OperationReadiness)) {
+      const lenient = deriveVerdict({ readiness, ...relaxed });
+      const severe = deriveVerdict({ readiness, ...strict });
+
+      expect(rank[severe]).toBeGreaterThanOrEqual(rank[lenient]);
+    }
+  });
+
+  it("always answers with one of the three words", () => {
+    const words: readonly Verdict[] = [
+      "ready",
+      "ready-with-warnings",
       "blocked",
-    );
-    expect(
-      deriveVerdict({ outcomes: [unevaluable(), unevaluable()], ...relaxed }),
-    ).toBe("ready-with-warnings");
+    ];
+
+    for (const readiness of Object.values(OperationReadiness)) {
+      for (const mode of [relaxed, strict]) {
+        expect(words).toContain(deriveVerdict({ readiness, ...mode }));
+      }
+    }
+  });
+
+  it("is pure: the same input gives the same word, repeatedly", () => {
+    const input = {
+      readiness: OperationReadiness.ReadyWithWarnings,
+      ...relaxed,
+    } as const;
+
+    expect(deriveVerdict(input)).toBe(deriveVerdict(input));
   });
 });
 
@@ -279,114 +147,106 @@ describe("deriveVerdict", () => {
 /* -------------------------------------------------------------------------- */
 
 describe("assertVerdictConsistent", () => {
-  it("returns silently when the recorded verdict matches the outcomes", () => {
-    const outcomes = [passed(), failed()];
+  const EVERY_READINESS: readonly OperationReadiness[] =
+    Object.values(OperationReadiness);
+  const EVERY_VERDICT: readonly Verdict[] = Object.values(OperationReadiness);
 
-    expect(() =>
-      assertVerdictConsistent({ verdict: "blocked", outcomes, ...relaxed }),
-    ).not.toThrow();
-  });
+  it.each(EVERY_READINESS)(
+    "accepts the word derived from a %s gate",
+    (readiness) => {
+      for (const mode of [relaxed, strict]) {
+        const verdict = deriveVerdict({ readiness, ...mode });
 
-  it("throws when a blocked run has been recorded as ready", () => {
-    // The original defect, reproduced as a test: a structural assessment produced `ready` while a health check had
-    // failed. Continuing would print a reassuring word over a red status.
-    const outcomes = [passed(), failed()];
+        expect(() =>
+          assertVerdictConsistent({ verdict, readiness, ...mode }),
+        ).not.toThrow();
+      }
+    },
+  );
 
-    expect(() =>
-      assertVerdictConsistent({ verdict: "ready", outcomes, ...relaxed }),
-    ).toThrow(VerdictDivergedError);
-  });
+  it.each(EVERY_READINESS)(
+    "rejects every other word for a %s gate",
+    (readiness) => {
+      // The exhaustive half. A guard tested only on the pairings a defect happened to produce is a guard that catches that
+      // defect and no other, so every wrong word is tried for every gate.
+      for (const mode of [relaxed, strict]) {
+        const derived = deriveVerdict({ readiness, ...mode });
 
-  it("throws when a healthy run has been recorded as blocked", () => {
-    expect(() =>
-      assertVerdictConsistent({
-        verdict: "blocked",
-        outcomes: [passed()],
-        ...relaxed,
-      }),
-    ).toThrow(VerdictDivergedError);
-  });
+        for (const verdict of EVERY_VERDICT) {
+          if (verdict === derived) continue;
 
-  it("throws when a gap-capped run has been recorded as ready", () => {
-    // The quieter version of the same defect: no failure anywhere, so nothing looks wrong, and the only thing standing
-    // between the user and "healthy" is this assertion.
-    expect(() =>
-      assertVerdictConsistent({
-        verdict: "ready",
-        outcomes: [passed(), unevaluable()],
-        ...relaxed,
-      }),
-    ).toThrow(VerdictDivergedError);
-  });
+          expect(() =>
+            assertVerdictConsistent({ verdict, readiness, ...mode }),
+          ).toThrow(VerdictDivergedError);
+        }
+      }
+    },
+  );
 
-  it("accepts a strict-promoted blocked verdict when it is checked with the same strictness", () => {
-    // Consistency is judged against the same run configuration the verdict was derived from. Checking a strict verdict
-    // with `strict: false` would report a divergence that does not exist — and a guard that cries wolf is a guard people
+  it("judges a strict verdict against a strict derivation", () => {
+    // Consistency is judged against the same run configuration the verdict came from. Checking a strict verdict with
+    // `strict: false` would report a divergence that does not exist — and a guard that cries wolf is a guard people
     // disable.
-    const outcomes = [passed(), warned()];
+    const readiness = OperationReadiness.ReadyWithWarnings;
+    const verdict = deriveVerdict({ readiness, ...strict });
 
+    expect(verdict).toBe("blocked");
     expect(() =>
-      assertVerdictConsistent({ verdict: "blocked", outcomes, ...strict }),
+      assertVerdictConsistent({ verdict, readiness, ...strict }),
     ).not.toThrow();
+    expect(() =>
+      assertVerdictConsistent({ verdict, readiness, ...relaxed }),
+    ).toThrow(VerdictDivergedError);
   });
 
-  it("carries a code a caller can branch on, and names both words", () => {
+  it("names both words, so a log says what disagreed", () => {
     const error = captureError(() =>
       assertVerdictConsistent({
         verdict: "ready",
-        outcomes: [failed()],
+        readiness: OperationReadiness.Blocked,
         ...relaxed,
       }),
     );
 
-    expect(error).toBeInstanceOf(VerdictDivergedError);
-    expect(error.code).toBe("QAT-DIAG-VERDICT-DIVERGED");
     expect(error.message).toContain("ready");
     expect(error.message).toContain("blocked");
+    expect(error.message).toContain("derived, never assigned");
   });
 });
 
 /* -------------------------------------------------------------------------- */
-/* Purity                                                                     */
+/* The error                                                                  */
 /* -------------------------------------------------------------------------- */
 
-describe("purity", () => {
-  it("does not mutate or re-order its input", () => {
-    const outcomes = Object.freeze([warned(), passed()]);
-    const before = [...outcomes];
+describe("VerdictDivergedError", () => {
+  it("carries the code a handler branches on", () => {
+    // The code is what lets the top-level handler report this as an internal fault rather than as a project problem — the
+    // difference between exit 4 and exit 2 for the same message.
+    const error = new VerdictDivergedError("ready", "blocked");
 
-    deriveVerdict({ outcomes, ...relaxed });
-    countIncomplete(outcomes);
-
-    expect(outcomes).toStrictEqual(before);
+    expect(error.code).toBe("QAT-DIAG-VERDICT-DIVERGED");
   });
 
-  it("returns the same word for the same input, repeatedly", () => {
-    const input = { outcomes: [passed(), unevaluable(), warned()], ...relaxed };
+  it("is recognisable as its own type, not merely as an Error", () => {
+    // A caller that can only catch `Error` cannot distinguish "the report is inconsistent" from "the disk is full", and
+    // the two need different responses.
+    const error = new VerdictDivergedError("ready", "blocked");
 
-    expect(deriveVerdict(input)).toBe(deriveVerdict(input));
-  });
-
-  it("scales linearly enough not to matter", () => {
-    // A guard against an accidental O(n²) — a `.filter().length` inside a `.some()` would pass every behavioural test
-    // above and still be wrong. The bound is loose enough that only a real complexity regression trips it.
-    const many = Array.from({ length: 10_000 }, () => passed());
-
-    const started = performance.now();
-    const verdict = deriveVerdict({ outcomes: many, ...relaxed });
-    const elapsed = performance.now() - started;
-
-    expect(verdict).toBe("ready");
-    expect(elapsed).toBeLessThan(250);
+    expect(error).toBeInstanceOf(VerdictDivergedError);
+    expect(error).toBeInstanceOf(Error);
+    expect(error.name).toBe("VerdictDivergedError");
   });
 });
+
+/* -------------------------------------------------------------------------- */
+/* Helpers                                                                    */
+/* -------------------------------------------------------------------------- */
 
 /**
  * Runs a callback that is expected to throw, and returns the error with its type narrowed.
  *
- * Written here rather than imported, because the assertion helper a suite uses should be the one it can read: the two
- * lines below are the whole contract, and reaching across the tree for a shared `captureError` would hide which assertion
- * is actually being made.
+ * Written here rather than imported: the assertion helper a suite uses should be the one it can read, and these two lines
+ * are the whole contract.
  */
 function captureError(run: () => void): VerdictDivergedError {
   try {

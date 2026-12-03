@@ -3,23 +3,35 @@
  *
  * ## What this layer is now
  *
- *   contracts.ts    a bridge: re-exports core's vocabulary, plus the JSON value types that live nowhere else
+ *   index.ts        this barrel — the list of what the layer offers, written by hand
  *   summarise.ts    counting, and the two decisions that follow from it
  *   verdict.ts      the run's verdict word — derived from the outcomes, never assigned
- *   <check>.ts      one evidence shape per check family — node-runtime, package-manager, directory, environment,
- *                   qat-configuration, cypress-health, cypress-config
+ *   reconcile.ts    merging the assessment's findings into the engine's outcomes, once
+ *   <check>.ts      one evidence shape per check family — node-runtime, package-manager, directory,
+ *                   environment, qat-configuration, cypress-health, cypress-config
  *
  * What it is *not* any more is a result model. There is no `DoctorResult`, no factory that constructs one, no schema that
  * validates it, and no serialiser that writes it — a check returns a `CheckVerdict`, the runner maps it to core's
  * `CheckOutcome`, and the report is core's `DoctorReport`. Everything this barrel used to publish for that model went with
  * it, which is why the list below is short enough to read in one glance.
  *
+ * Two things the layer no longer owns, not even by re-export:
+ *
+ *   • the JSON value types, which live in `core/domain/evidence.ts` beside the evidence they describe
+ *   • `contracts.ts` itself, which is now a bridge with a deletion order rather than a definition
+ *
+ * The gate for that second point is a grep, not a memory:
+ *
+ *     grep -rn "from '\./contracts" src/diagnostics/models
+ *
+ * When it prints nothing, `contracts.ts` goes, and this barrel loses nothing but a forwarding note.
+ *
  * ## Why `blocksRun` and `deriveVerdict` are both here
  *
  * They answer different questions and neither may be re-derived by a caller:
  *
- *   `blocksRun(summary, { strict })`  does anything stop this run?      a boolean
- *   `deriveVerdict({ outcomes })`      which of three words describes it?  the verdict
+ *   `blocksRun(summary, { strict })`   does anything stop this run?           a boolean
+ *   `deriveVerdict({ outcomes })`      which of three words describes it?     the verdict
  *
  * The word is composed *from* the decision, not instead of it: the verdict answers "blocked" only because `blocksRun` did,
  * and adds the one thing a boolean cannot express — the difference between a run with no findings and a run that never
@@ -49,8 +61,12 @@
 
 /**
  * Re-exported from `core/application/checks.js` rather than through `./contracts.js`, so this barrel names the origin
- * directly. The bridge module exists for the files still importing it during migration; new code should not route through a
- * module that is scheduled for deletion.
+ * directly.
+ *
+ * This is the one place the layer forwards another layer's names, and it is a convenience for the consumers of *this*
+ * surface — the command and the renderers — not a second definition. A name with two import paths is a mild version of the
+ * defect this layer was rebuilt to remove, so the forwarding earns its keep only while those consumers would otherwise
+ * reach into `core` for half their imports.
  */
 export {
   CheckSkipReason,
@@ -69,12 +85,14 @@ export type {
 } from "../../core/application/checks.js";
 
 /**
- * The one thing this layer still owns: values that survive `JSON.stringify` unchanged.
+ * Values that survive `JSON.stringify` unchanged — now owned by `core/domain/evidence.ts`.
  *
- * The restriction is the point — evidence that can only be JSON cannot carry a formatter, a live object or a `Buffer` into a
- * report, so no consumer needs a custom encoder and no diff between two reports is spurious.
+ * Re-exported from its origin, not through `./contracts.js`: routing new code through a module scheduled for deletion is
+ * how bridges become permanent. The restriction is still the point — evidence that can only be JSON cannot carry a
+ * formatter, a live object or a `Buffer` into a report, so no consumer needs a custom encoder and no diff between two
+ * reports is spurious.
  */
-export type { JsonPrimitive, JsonValue } from "./contracts.js";
+export type { JsonPrimitive, JsonValue } from "../../core/domain/evidence.js";
 
 /* -------------------------------------------------------------------------- */
 /* Aggregation                                                                */
@@ -86,6 +104,9 @@ export type { JsonPrimitive, JsonValue } from "./contracts.js";
  * `summarise` is the only producer of the counts, and `blocksRun` is the only definition of blocking outside core's
  * `isBlocked` — it adds strict mode to it and never re-derives it. Both are exported because a renderer needs the first and
  * a command needs the second, and neither may compute its own.
+ *
+ * `emptySummary` is here for the run that selected no checks at all: a report still owes its renderer a shape, and
+ * `undefined` is not one.
  */
 export { blocksRun, emptySummary, summarise } from "./summarise.js";
 
@@ -113,15 +134,6 @@ export { deriveVerdict } from "./verdict.js";
 export type { Verdict } from "./verdict.js";
 
 /**
- * The single definition of a "gap": an outcome that set out to establish something and did not.
- *
- * Exported because `summarise` derives `CheckSummary.incomplete` from it and a test asserts the two agree. Anywhere else that
- * needs the number before summarising — an early exit, a progress line — calls this rather than counting skips again, so
- * there is one rule for what counts and one place to change it.
- */
-export { countIncomplete } from "./verdict.js";
-
-/**
  * The guard for the invariant the whole command rests on: verdict word, finding list and exit status describe the same run.
  *
  * Asserted where the report is assembled. It throws rather than warns — a divergence is unrecoverable, and continuing would
@@ -137,3 +149,33 @@ export { assertVerdictConsistent } from "./verdict.js";
  * somewhere else.
  */
 export { VerdictDivergedError } from "./verdict.js";
+
+/* -------------------------------------------------------------------------- */
+/* Reconciliation                                                             */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Merges the assessment's findings into the engine's outcomes, once.
+ *
+ * A run produces findings twice: the assessment describes what the project IS, the engine describes what we LEARNED, and
+ * both can report the same condition. The assembly point calls this, and everything downstream — renderer, counts, gates,
+ * verdict, exit status — reads only the list it returns. Nothing reads the two inputs again.
+ *
+ * `promote` and `absorb` are required arguments rather than defaults because a default would be a hidden policy, and a
+ * hidden policy is how the two channels drifted apart in the first place.
+ */
+export { outcomeKey, reconcileFindings } from "./reconcile.js";
+
+/**
+ * The shapes reconciliation speaks in.
+ *
+ * `ReconciliableFinding` is deliberately structural rather than `CheckFinding`: the assessment does not yet emit
+ * `CheckFinding`s, and declaring them to be the same would be a lie the reconciler has to maintain. It collapses into
+ * `CheckFinding` on the day the assessment does emit one — and the `ignored` list, which records observations that were
+ * deliberately not promoted, disappears with it.
+ */
+export type {
+  KeyedOutcome,
+  ReconciliableFinding,
+  Reconciliation,
+} from "./reconcile.js";

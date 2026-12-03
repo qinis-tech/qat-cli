@@ -1,38 +1,34 @@
 /**
- * The invariant the whole command rests on, tested where all four modules meet.
+ * The invariant the whole command rests on, tested where the modules meet.
  *
- * Each of these modules is unit-tested against its own contract:
+ * Each module is unit-tested against its own contract:
  *
- *   `summarise`            counts what it is given
- *   `deriveVerdict`        turns outcomes and a strictness flag into one word
- *   `blocksRun`            turns a report and a strictness flag into one boolean
- *   `exitCodeForDoctorRun` turns a verdict and that boolean into an exit status
- *   `assessProject`        combines the project's shape with the same outcomes into gates
+ *   `summarise`             counts what it is given
+ *   `deriveVerdict`         turns the execute gate's readiness and a strictness flag into one word
+ *   `assessProject`         builds that gate from the project's shape *and* the same outcomes
+ *   `exitCodeForDoctorRun`  turns the verdict into an exit status, refusing to trust a contradiction
+ *   `assertVerdictConsistent` refuses a verdict that was assigned rather than derived
  *
  * Every one of them can pass its own suite while the chain disagrees with itself — which is precisely what happened: a
- * gate said `ready` while the outcomes implied `blocked` and the process exited 2. A unit test cannot see that, because
- * the disagreement lives *between* the modules. This file exists to see it.
+ * gate said `blocked` while a second derivation from the outcome list said `ready-with-warnings`, and four end-to-end
+ * cases exited `4`. A unit test cannot see that, because the disagreement lives *between* the modules.
  *
- * ## What is asserted
+ * ## What changed here, and why the obvious sections are gone
  *
- *   • the summary's totals and gap count agree with the outcomes they came from;
- *   • `blocksRun` agrees with `deriveVerdict` for every outcome set the catalogue can produce;
- *   • the exit status is success exactly when the gate allows the run, and never masks a contradiction;
- *   • the assessment's gate **never under-reports** — it may be more severe than the outcomes alone (a project-shape
- *     problem is a real problem), but it may never be less severe, which is the direction the defect went;
- *   • the consistency guard accepts the derived verdict and rejects every other word.
+ * This file used to compare `deriveVerdict(outcomes)` against the gate. That comparison was itself a second
+ * implementation: two functions deciding one word from two different inputs, and the guard that compared them turned the
+ * inevitable disagreement into an internal fault. Classification now happens once, in the gate, and this file asserts the
+ * properties that must hold between the two *channels* rather than between two derivations:
  *
- * ## Why this file builds its own project
+ *   • a blocking failure among the outcomes implies a blocked gate;
+ *   • a warning, or a check that could not run, implies the gate is not `ready`;
+ *   • and — the direction that used to crash — a gate blocked by a **project** condition with no failed outcome at all is
+ *     legal, produces the word `blocked`, and exits `2` rather than `4`.
  *
- * The assessment section needs a project whose *shape* contributes nothing, so that a difference between two gates is
- * attributable to the outcomes alone. A shared fixture would be a fixture this suite does not control: the moment
- * somebody adds a spec directory or removes a lockfile, an assertion here would fail for a reason that has nothing to do
- * with verdict consistency — or worse, would keep passing while measuring something else.
- *
- * The tree below is the recipe a manual pass uses for exactly this purpose, and it is checked by the guard case: if it
- * ever stops producing a runnable project, that case says so instead of leaving the differential vacuous.
+ * The last of those is the regression test. It is the case the old chain could not express, and the reason a project
+ * whose configuration is missing failed four of thirteen end-to-end cases.
  */
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -44,7 +40,6 @@ import {
   CheckStatus,
   type CheckFinding,
   type CheckOutcome,
-  type DoctorReport,
 } from "~/core/application/checks.js";
 import {
   OperationReadiness,
@@ -52,11 +47,7 @@ import {
   type ProjectAssessment,
 } from "~/core/application/validation.js";
 import { ExitCode } from "~/core/errors/index.js";
-import {
-  blocksRun,
-  summarise,
-  type CheckSummary,
-} from "~/diagnostics/models/summarise.js";
+import { summarise } from "~/diagnostics/models/summarise.js";
 import {
   assertVerdictConsistent,
   deriveVerdict,
@@ -133,10 +124,6 @@ const gap = (
     "The package-manager evidence this check reads was not gathered.",
 });
 
-const report = (outcomes: readonly CheckOutcome[]): DoctorReport => ({
-  outcomes,
-});
-
 /**
  * The outcome sets the chain must agree about.
  *
@@ -156,15 +143,12 @@ const SCENARIOS = {
   "nothing ran at all": [] as readonly CheckOutcome[],
 } satisfies Record<string, readonly CheckOutcome[]>;
 
-/** Ordered severity, so "the gate may be more severe, never less" is an assertion rather than a paragraph. */
-const RANK: Readonly<Record<OperationReadiness, number>> = {
-  [OperationReadiness.Ready]: 0,
-  [OperationReadiness.ReadyWithWarnings]: 1,
-  [OperationReadiness.Blocked]: 2,
+/** Ordered severity, so "this may be more severe, never less" is an assertion rather than a paragraph. */
+const RANK: Readonly<Record<OperationReadiness | Verdict, number>> = {
+  ready: 0,
+  "ready-with-warnings": 1,
+  blocked: 2,
 };
-
-const RELAXED = { strict: false };
-const STRICT = { strict: true };
 
 /**
  * A manifest declaring the framework, a configuration Cypress would load, a spec directory, an installed package and a
@@ -172,23 +156,13 @@ const STRICT = { strict: true };
  *
  * Every member is load-bearing: without the spec directory the layout is unsupported, without the installed package the
  * dependency check fails, without the lockfile the package-manager check advises. Any of those would put a project
- * finding into the gate and turn this section into a test of the fixture.
+ * finding into the gate and turn the assessment section into a test of the fixture.
  */
-async function buildRunnableProject(): Promise<string> {
+async function writeProject(
+  files: Readonly<Record<string, unknown>>,
+  extra: Readonly<Record<string, string>> = {},
+): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "qat-verdict-"));
-
-  const files: Record<string, unknown> = {
-    "package.json": {
-      name: "verdict-fixture",
-      version: "1.0.0",
-      devDependencies: { cypress: "^13.15.0" },
-    },
-    "package-lock.json": { name: "verdict-fixture", lockfileVersion: 3 },
-    "node_modules/cypress/package.json": {
-      name: "cypress",
-      version: "13.15.0",
-    },
-  };
 
   for (const [path, contents] of Object.entries(files)) {
     const absolute = join(root, path);
@@ -196,23 +170,61 @@ async function buildRunnableProject(): Promise<string> {
     await writeFile(absolute, JSON.stringify(contents), "utf8");
   }
 
-  await writeFile(
-    join(root, "cypress.config.ts"),
-    "export default {};\n",
-    "utf8",
-  );
-  await mkdir(join(root, "cypress", "e2e"), { recursive: true });
-  await writeFile(
-    join(root, "cypress", "e2e", "example.cy.ts"),
-    "// spec\n",
-    "utf8",
-  );
+  for (const [path, contents] of Object.entries(extra)) {
+    const absolute = join(root, path);
+    await mkdir(dirname(absolute), { recursive: true });
+    await writeFile(absolute, contents, "utf8");
+  }
 
   return root;
 }
 
+function buildRunnableProject(): Promise<string> {
+  return writeProject(
+    {
+      "package.json": {
+        name: "verdict-fixture",
+        version: "1.0.0",
+        devDependencies: { cypress: "^13.15.0" },
+      },
+      "package-lock.json": { name: "verdict-fixture", lockfileVersion: 3 },
+      "node_modules/cypress/package.json": {
+        name: "cypress",
+        version: "13.15.0",
+      },
+    },
+    {
+      "cypress.config.ts": "export default {};\n",
+      "cypress/e2e/example.cy.ts": "// spec\n",
+    },
+  );
+}
+
+/**
+ * A Cypress project with no configuration file.
+ *
+ * The shape that used to crash: detection blocks it with `QAT-D002`, which lives in the assessment and in no outcome at
+ * all, because the check that would report it skips for want of evidence.
+ */
+function buildUnconfiguredProject(): Promise<string> {
+  return writeProject(
+    {
+      "package.json": {
+        name: "verdict-fixture",
+        version: "1.0.0",
+        devDependencies: { cypress: "^13.15.0" },
+      },
+      "node_modules/cypress/package.json": {
+        name: "cypress",
+        version: "13.15.0",
+      },
+    },
+    { "cypress/e2e/example.cy.ts": "// spec\n" },
+  );
+}
+
 /* -------------------------------------------------------------------------- */
-/* summarise → deriveVerdict                                                  */
+/* summarise                                                                  */
 /* -------------------------------------------------------------------------- */
 
 describe("the summary agrees with the outcomes it describes", () => {
@@ -226,8 +238,8 @@ describe("the summary agrees with the outcomes it describes", () => {
     );
 
     // The gap count is a subset of the skip count, never a separate tally. If it ever exceeds it, `incomplete` has
-    // started counting something that is not a skip — and every sentence built from it describes a different number
-    // from the one printed beside it.
+    // started counting something that is not a skip — and every sentence built from it describes a different number from
+    // the one printed beside it.
     const gaps = outcomes.filter(
       (outcome) =>
         outcome.status === CheckStatus.Skipped &&
@@ -242,187 +254,46 @@ describe("the summary agrees with the outcomes it describes", () => {
 });
 
 /* -------------------------------------------------------------------------- */
-/* deriveVerdict → blocksRun                                                  */
+/* deriveVerdict                                                              */
 /* -------------------------------------------------------------------------- */
 
-describe("the verdict and the blocking decision describe the same run", () => {
+describe("the verdict is a total function of the gate and the caller", () => {
   /**
-   * The two functions answer different questions — "how does the report describe this" and "should the process fail" —
-   * and they must never disagree about whether a run is stoppable. This is the property that keeps the printed word, the
-   * exit status and the JSON in step, and it is only true if both consult the same statuses.
+   * Six cases, and the table is the whole contract. `deriveVerdict` decides nothing about the run — the gate did that —
+   * so there is nothing here to vary except the word it is given and whether the caller asked for strictness.
    */
-  it.each(Object.keys(SCENARIOS))("%s: relaxed", (name) => {
-    const outcomes = SCENARIOS[name as keyof typeof SCENARIOS];
+  const TABLE: readonly (readonly [OperationReadiness, boolean, Verdict])[] = [
+    [OperationReadiness.Ready, false, "ready"],
+    [OperationReadiness.Ready, true, "ready"],
+    [OperationReadiness.ReadyWithWarnings, false, "ready-with-warnings"],
+    [OperationReadiness.ReadyWithWarnings, true, "blocked"],
+    [OperationReadiness.Blocked, false, "blocked"],
+    [OperationReadiness.Blocked, true, "blocked"],
+  ];
 
-    expect(blocksRun(report(outcomes), RELAXED)).toBe(
-      deriveVerdict({ outcomes, ...RELAXED }) === OperationReadiness.Blocked,
-    );
+  it.each(TABLE)("gate %s + strict=%s → %s", (readiness, strict, expected) => {
+    expect(deriveVerdict({ readiness, strict })).toBe(expected);
   });
 
-  it.each(Object.keys(SCENARIOS))("%s: strict", (name) => {
-    const outcomes = SCENARIOS[name as keyof typeof SCENARIOS];
-
-    expect(blocksRun(report(outcomes), STRICT)).toBe(
-      deriveVerdict({ outcomes, ...STRICT }) === OperationReadiness.Blocked,
-    );
-  });
-
-  it("does not let strictness turn a gap into a refusal", () => {
-    // `--strict` is "treat warnings as blocking". A check nobody could run is an absence, so it caps the verdict and
-    // stops there — otherwise CI would refuse a project over a defect in QAT's own evidence collection.
-    const outcomes = SCENARIOS["a gap and no findings"];
-
-    expect(deriveVerdict({ outcomes, ...STRICT })).toBe(
-      OperationReadiness.ReadyWithWarnings,
-    );
-    expect(blocksRun(report(outcomes), STRICT)).toBe(false);
-  });
-});
-
-/* -------------------------------------------------------------------------- */
-/* verdict → exit status                                                      */
-/* -------------------------------------------------------------------------- */
-
-describe("the exit status agrees with the verdict", () => {
-  it.each(Object.keys(SCENARIOS))("%s", (name) => {
-    const outcomes = SCENARIOS[name as keyof typeof SCENARIOS];
-    const verdict = deriveVerdict({ outcomes, ...RELAXED });
-    const blocking = blocksRun(report(outcomes), RELAXED);
-
-    const code = exitCodeForDoctorRun({ verdict, blocking });
-
-    expect(code).toBe(blocking ? ExitCode.InvalidInput : ExitCode.Success);
-  });
-
-  it("reports a verdict that contradicts the decision as an internal defect, not a success", () => {
-    // The one pairing this layer can see and the others cannot: two callers disagreeing about whether the run may
-    // proceed. Neither answer can be trusted, so neither is given.
-    const code = exitCodeForDoctorRun({
-      verdict: OperationReadiness.Blocked,
-      blocking: false,
-    });
-
-    expect(code).toBe(ExitCode.Internal);
-    expect(code).not.toBe(ExitCode.Success);
-  });
-});
-
-/* -------------------------------------------------------------------------- */
-/* assessment gate vs the derived verdict                                     */
-/* -------------------------------------------------------------------------- */
-
-describe("the assessment gate never under-reports the run", () => {
-  /**
-   * The gate is allowed to be *more* severe than the outcomes alone, because it also sees the project's shape: a valid
-   * outcome set on an undetectable project is still a blocked project. It is never allowed to be *less* severe — that is
-   * exactly the defect, where the gate said `ready` because it had only looked at the shape.
-   */
-  let projectRoot: string;
-  let assessments: ReadonlyMap<string, ProjectAssessment>;
-
-  beforeAll(async () => {
-    projectRoot = await buildRunnableProject();
-
-    const entries = await Promise.all(
-      Object.entries(SCENARIOS).map(
-        async ([name, outcomes]) =>
-          [name, await assessProject(projectRoot, { outcomes })] as const,
-      ),
-    );
-
-    assessments = new Map(entries);
-  });
-
-  afterAll(async () => {
-    await rm(projectRoot, { recursive: true, force: true });
-  });
-
-  /**
-   * The guard on the rest of this block.
-   *
-   * Every case below compares one gate against another and attributes the difference to the outcomes. That inference is
-   * only valid if the project itself contributes nothing blocking — so the first thing asserted is that it does not.
-   * Without this, a fixture that quietly gained a project finding would make the differential pass for the wrong reason
-   * and the section would stop testing anything.
-   */
-  it("uses a project whose shape does not block, so the comparison isolates the outcomes", () => {
-    const clean = assessments.get("everything that applied passed");
-    expect(clean).toBeDefined();
-
-    expect(clean!.gates[QatOperation.Execute].readiness).not.toBe(
-      OperationReadiness.Blocked,
-    );
-  });
-
-  it.each(Object.keys(SCENARIOS))(
-    "%s: the gate is never less severe than the outcomes alone",
-    (name) => {
-      const assessment = assessments.get(name);
-      expect(assessment).toBeDefined();
-
-      const gate = assessment!.gates[QatOperation.Execute].readiness;
-      const derived = deriveVerdict({
-        outcomes: SCENARIOS[name as keyof typeof SCENARIOS],
-        ...RELAXED,
-      });
-
-      expect(RANK[gate]).toBeGreaterThanOrEqual(RANK[derived]);
-    },
-  );
-
-  it("blocks the run when a health check failed, whatever the project's shape", () => {
-    // The reported defect, asserted as a differential: one project, one set of project findings, two outcome sets. Any
-    // difference between the gates is attributable to the outcomes, because nothing else changed.
-    const clean = assessments.get("everything that applied passed");
-    const withFailure = assessments.get(
-      "a failure and the checks it prevented",
-    );
-    expect(clean).toBeDefined();
-    expect(withFailure).toBeDefined();
-
-    // Same project, therefore the same project findings — the gate's own lists must be identical.
-    expect(withFailure!.gates[QatOperation.Execute].blocking).toStrictEqual(
-      clean!.gates[QatOperation.Execute].blocking,
-    );
-    expect(withFailure!.gates[QatOperation.Execute].warnings).toStrictEqual(
-      clean!.gates[QatOperation.Execute].warnings,
-    );
-
-    // Yet the verdict differs, and only the outcomes can have caused it.
-    expect(clean!.gates[QatOperation.Execute].readiness).not.toBe(
-      OperationReadiness.Blocked,
-    );
-    expect(withFailure!.gates[QatOperation.Execute].readiness).toBe(
-      OperationReadiness.Blocked,
-    );
-    expect(withFailure!.outcomes).toBeDefined();
+  it("does not let strictness make a run permissive", () => {
+    // The only direction strict may move is towards refusing. A `--strict` that turned `blocked` into anything else
+    // would be a flag that makes a broken project runnable.
     expect(
-      withFailure!.outcomes.some(
-        (outcome) => outcome.status === CheckStatus.Failed,
-      ),
-    ).toBe(true);
+      deriveVerdict({ readiness: OperationReadiness.Blocked, strict: true }),
+    ).toBe("blocked");
   });
 
-  it("still allows an inspection of a project it would refuse to run", () => {
-    // The gate is per operation. A blocked execution must not become a blocked report, or the report could never show
-    // the blockers that caused it.
-    const assessment = assessments.get("a failure and the checks it prevented");
-    expect(assessment).toBeDefined();
-
-    expect(assessment!.gates[QatOperation.Inspect].readiness).not.toBe(
-      OperationReadiness.Blocked,
-    );
-  });
-
-  it("caps, without blocking, a run that established nothing", () => {
-    const assessment = assessments.get("a gap and no findings");
-    expect(assessment).toBeDefined();
-
-    const gate = assessment!.gates[QatOperation.Execute].readiness;
-
-    expect(gate).not.toBe(OperationReadiness.Blocked);
-    expect(RANK[gate]).toBeGreaterThanOrEqual(
-      RANK[OperationReadiness.ReadyWithWarnings],
+  it("is pure: the same input gives the same word", () => {
+    expect(
+      deriveVerdict({
+        readiness: OperationReadiness.ReadyWithWarnings,
+        strict: false,
+      }),
+    ).toBe(
+      deriveVerdict({
+        readiness: OperationReadiness.ReadyWithWarnings,
+        strict: false,
+      }),
     );
   });
 });
@@ -432,46 +303,285 @@ describe("the assessment gate never under-reports the run", () => {
 /* -------------------------------------------------------------------------- */
 
 describe("the consistency guard", () => {
-  const EVERY_VERDICT: readonly Verdict[] = Object.values(OperationReadiness);
+  const EVERY_READINESS: readonly OperationReadiness[] =
+    Object.values(OperationReadiness);
 
-  it.each(Object.keys(SCENARIOS))(
-    "%s: accepts the verdict its own outcomes imply",
-    (name) => {
-      const outcomes = SCENARIOS[name as keyof typeof SCENARIOS];
-      const verdict = deriveVerdict({ outcomes, ...RELAXED });
-
-      expect(() =>
-        assertVerdictConsistent({ verdict, outcomes, ...RELAXED }),
-      ).not.toThrow();
-    },
-  );
-
-  it.each(Object.keys(SCENARIOS))(
-    "%s: rejects every verdict the outcomes do not imply",
-    (name) => {
-      const outcomes = SCENARIOS[name as keyof typeof SCENARIOS];
-      const derived = deriveVerdict({ outcomes, ...RELAXED });
-
-      for (const verdict of EVERY_VERDICT) {
-        if (verdict === derived) continue;
+  it.each(EVERY_READINESS)(
+    "accepts the word its own gate implies (%s)",
+    (readiness) => {
+      for (const strict of [false, true]) {
+        const verdict = deriveVerdict({ readiness, strict });
 
         expect(() =>
-          assertVerdictConsistent({ verdict, outcomes, ...RELAXED }),
-        ).toThrow(VerdictDivergedError);
+          assertVerdictConsistent({ verdict, readiness, strict }),
+        ).not.toThrow();
       }
     },
   );
 
-  it("names the discrepancy in a way a log can be searched for", () => {
-    const outcomes = SCENARIOS["a failure and the checks it prevented"];
+  it.each(EVERY_READINESS)("rejects every other word (%s)", (readiness) => {
+    for (const strict of [false, true]) {
+      const derived = deriveVerdict({ readiness, strict });
 
+      for (const verdict of Object.values(OperationReadiness)) {
+        if (verdict === derived) continue;
+
+        expect(() =>
+          assertVerdictConsistent({ verdict, readiness, strict }),
+        ).toThrow(VerdictDivergedError);
+      }
+    }
+  });
+
+  it("names the discrepancy in a way a log can be searched for", () => {
     const error = captureError(() =>
-      assertVerdictConsistent({ verdict: "ready", outcomes, ...RELAXED }),
+      assertVerdictConsistent({
+        verdict: "ready",
+        readiness: OperationReadiness.Blocked,
+        strict: false,
+      }),
     );
 
     expect(error.code).toBe("QAT-DIAG-VERDICT-DIVERGED");
     expect(error.message).toContain("ready");
     expect(error.message).toContain("blocked");
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* The gate against the outcomes                                              */
+/* -------------------------------------------------------------------------- */
+
+describe("the gate reflects the outcomes without being derived from them alone", () => {
+  let runnableRoot: string;
+  let unconfiguredRoot: string;
+  let assessments: ReadonlyMap<string, ProjectAssessment>;
+  let unconfigured: ProjectAssessment;
+
+  beforeAll(async () => {
+    runnableRoot = await buildRunnableProject();
+    unconfiguredRoot = await buildUnconfiguredProject();
+
+    const entries = await Promise.all(
+      Object.entries(SCENARIOS).map(
+        async ([name, outcomes]) =>
+          [name, await assessProject(runnableRoot, { outcomes })] as const,
+      ),
+    );
+
+    assessments = new Map(entries);
+
+    // The regression fixture: a project blocked by its own shape, with an outcome set containing no failure at all.
+    unconfigured = await assessProject(unconfiguredRoot, {
+      outcomes: SCENARIOS["a gap and no findings"],
+    });
+  });
+
+  afterAll(async () => {
+    await Promise.all([
+      rm(runnableRoot, { recursive: true, force: true }),
+      rm(unconfiguredRoot, { recursive: true, force: true }),
+    ]);
+  });
+
+  /**
+   * The guard on the rest of this block.
+   *
+   * The cases below attribute a difference in the gate to the outcomes, and that inference is only valid if the project
+   * itself contributes nothing blocking. Without this, a fixture that quietly gained a project finding would make the
+   * comparison pass for the wrong reason and the section would stop testing anything.
+   */
+  it("uses a project whose shape does not block, so the comparison isolates the outcomes", () => {
+    const clean = assessments.get("everything that applied passed");
+
+    expect(clean).toBeDefined();
+    expect(clean!.gates[QatOperation.Execute].readiness).not.toBe(
+      OperationReadiness.Blocked,
+    );
+  });
+
+  it("blocks when an outcome is a blocking failure", () => {
+    const assessment = assessments.get("a failure and the checks it prevented");
+
+    expect(assessment).toBeDefined();
+    expect(assessment!.gates[QatOperation.Execute].readiness).toBe(
+      OperationReadiness.Blocked,
+    );
+  });
+
+  it("never reports ready when an outcome is a warning", () => {
+    const assessment = assessments.get("a warning and nothing else");
+
+    expect(assessment).toBeDefined();
+    expect(
+      RANK[assessment!.gates[QatOperation.Execute].readiness],
+    ).toBeGreaterThanOrEqual(RANK[OperationReadiness.ReadyWithWarnings]);
+  });
+
+  it("never reports ready when a check could not run", () => {
+    // Silence is not evidence of health. A run that established nothing caps the word at `ready-with-warnings`, and the
+    // cap is the gate's, so the verdict inherits it without a second rule.
+    const assessment = assessments.get("a gap and no findings");
+
+    expect(assessment).toBeDefined();
+
+    const gate = assessment!.gates[QatOperation.Execute].readiness;
+
+    expect(gate).not.toBe(OperationReadiness.Blocked);
+    expect(RANK[gate]).toBeGreaterThanOrEqual(
+      RANK[OperationReadiness.ReadyWithWarnings],
+    );
+  });
+
+  it("keeps the gate's lists to project findings, so outcome evidence is not duplicated", () => {
+    // Same project, therefore the same project findings — the gate's lists are the shape's, and the outcomes reach the
+    // gate through `readiness` rather than by being copied into them. Two structures holding one fact is how the copies
+    // eventually disagree.
+    const clean = assessments.get("everything that applied passed");
+    const withFailure = assessments.get(
+      "a failure and the checks it prevented",
+    );
+
+    expect(clean).toBeDefined();
+    expect(withFailure).toBeDefined();
+
+    expect(withFailure!.gates[QatOperation.Execute].blocking).toStrictEqual(
+      clean!.gates[QatOperation.Execute].blocking,
+    );
+    expect(withFailure!.gates[QatOperation.Execute].warnings).toStrictEqual(
+      clean!.gates[QatOperation.Execute].warnings,
+    );
+  });
+
+  it("still allows an inspection of a project it would refuse to run", () => {
+    // Per operation. A blocked execution must not become a blocked report, or the report could never show the blockers
+    // that caused it.
+    const assessment = assessments.get("a failure and the checks it prevented");
+
+    expect(assessment).toBeDefined();
+    expect(assessment!.gates[QatOperation.Inspect].readiness).not.toBe(
+      OperationReadiness.Blocked,
+    );
+  });
+
+  /**
+   * The regression. A project blocked by a *project* condition, with no failed outcome anywhere in the run.
+   *
+   * This shape used to exit `4`: the gate said `blocked`, a second derivation from the outcomes said `ready-with-warnings`,
+   * and the guard between them raised an internal fault. It is now the ordinary case it always should have been — the
+   * gate is the authority, and a blocking condition that only the assessment can see is still blocking.
+   */
+  it("blocks on a project condition the outcomes never mention, and exits two rather than four", () => {
+    const readiness = unconfigured.gates[QatOperation.Execute].readiness;
+
+    expect(readiness).toBe(OperationReadiness.Blocked);
+    expect(
+      unconfigured.gates[QatOperation.Execute].blocking.map(
+        (entry) => entry.code,
+      ),
+    ).toContain("QAT-D002");
+
+    // Nothing failed, and that is the point: the condition is in the assessment channel only.
+    expect(
+      unconfigured.outcomes.some(
+        (outcome) => outcome.status === CheckStatus.Failed,
+      ),
+    ).toBe(false);
+
+    const verdict = deriveVerdict({ readiness, strict: false });
+
+    expect(verdict).toBe("blocked");
+    expect(() =>
+      assertVerdictConsistent({ verdict, readiness, strict: false }),
+    ).not.toThrow();
+    expect(
+      exitCodeForDoctorRun({ verdict, blocking: verdict === "blocked" }),
+    ).toBe(ExitCode.InvalidInput);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* The exit status                                                            */
+/* -------------------------------------------------------------------------- */
+
+describe("the exit status agrees with the verdict", () => {
+  /**
+   * The whole table, because the interesting content is the asymmetry.
+   *
+   * `blocking` wins towards failure everywhere: a caller that said "this stops" gets a failing status, whatever word
+   * accompanies it. The internal status is reserved for the one pairing with no safe side — a report calling the project
+   * blocked while the decision says it may proceed — where believing either field produces a status nobody should act on.
+   *
+   * Stated as a table rather than as three separate cases because a reader comparing two rows learns the policy, and a
+   * future change that "tidies" the asymmetry fails here with the pairing quoted back.
+   */
+  const TABLE: readonly (readonly [Verdict, boolean, ExitCode])[] = [
+    ["ready", false, ExitCode.Success],
+    ["ready", true, ExitCode.InvalidInput],
+    ["ready-with-warnings", false, ExitCode.Success],
+    ["ready-with-warnings", true, ExitCode.InvalidInput],
+    ["blocked", false, ExitCode.Internal],
+    ["blocked", true, ExitCode.InvalidInput],
+  ];
+
+  it.each(TABLE)(
+    "verdict %s + blocking=%s → %s",
+    (verdict, blocking, expected) => {
+      expect(exitCodeForDoctorRun({ verdict, blocking })).toBe(expected);
+    },
+  );
+
+  it("never succeeds when any signal says the run stops", () => {
+    // The safety property behind the table, asserted on its own so a future rule can be checked against it directly: it
+    // does not matter which side a caller believed, a decision to block must never exit 0.
+    for (const verdict of [
+      "ready",
+      "ready-with-warnings",
+      "blocked",
+    ] as const) {
+      expect(exitCodeForDoctorRun({ verdict, blocking: true })).not.toBe(
+        ExitCode.Success,
+      );
+    }
+  });
+
+  it("names an unresolvable disagreement instead of choosing a side", () => {
+    // `blocked` with `blocking: false` is the pairing with no safe answer: both readings produce a status that would
+    // mislead somebody, so the caller is told the run is internally inconsistent rather than given either.
+    const code = exitCodeForDoctorRun({ verdict: "blocked", blocking: false });
+
+    expect(code).toBe(ExitCode.Internal);
+    expect(code).not.toBe(ExitCode.Success);
+  });
+
+  it("treats a decision to block as a project failure, not as a QAT defect", () => {
+    // The mirror image, and the one my earlier assertion got wrong by assuming symmetry. `ready` + `blocking: true` is a
+    // caller disagreeing with itself — but the decision is the safe side to believe, so the run fails for the ordinary
+    // reason rather than being reported as a defect in QAT.
+    expect(exitCodeForDoctorRun({ verdict: "ready", blocking: true })).toBe(
+      ExitCode.InvalidInput,
+    );
+  });
+
+  it("fails a run that warned only when the caller asked for strictness", () => {
+    const relaxed = deriveVerdict({
+      readiness: OperationReadiness.ReadyWithWarnings,
+      strict: false,
+    });
+    const strict = deriveVerdict({
+      readiness: OperationReadiness.ReadyWithWarnings,
+      strict: true,
+    });
+
+    expect(
+      exitCodeForDoctorRun({
+        verdict: relaxed,
+        blocking: relaxed === "blocked",
+      }),
+    ).toBe(ExitCode.Success);
+    expect(
+      exitCodeForDoctorRun({ verdict: strict, blocking: strict === "blocked" }),
+    ).toBe(ExitCode.InvalidInput);
   });
 });
 
@@ -491,6 +601,3 @@ function captureError(run: () => void): VerdictDivergedError {
     "Expected the call to throw VerdictDivergedError, but it returned.",
   );
 }
-
-/** Kept so the imported type is exercised rather than merely present: a summary is what these seams exchange. */
-export type SummaryExchange = CheckSummary;
