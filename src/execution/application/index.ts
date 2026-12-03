@@ -9,11 +9,14 @@
  *     by the test that exercises them.
  *
  * That is why each pipeline exposes exactly its entry point: `buildExecutionRequest`
- * describes a run, `recordExecutionAttempt` records one, and `verifyExecutionAttempt`
- * audits one. The individual validation rules, the precedence resolver, the argument
- * pairing function and the candidate shapes stay out. They are internals of a single
- * stage, and promoting them would freeze a private decomposition into the tool's public
- * surface — the tax that makes a later refactor look like a breaking change.
+ * describes a run, `recordExecutionAttempt` records one, and `recordAdapterRefusal`
+ * records a run that never started. The individual validation rules, the precedence
+ * resolver, the argument pairing function, `verifyExecutionAttempt` and the candidate
+ * shapes stay out. They are internals of a single stage, and promoting them would freeze
+ * a private decomposition into the tool's public surface — the tax that makes a later
+ * refactor look like a breaking change. The verifier in particular has exactly one
+ * legitimate external caller: the contract test, which reaches it through its module file
+ * like every other granular rule.
  *
  * The layer carries no vocabulary of its own beyond its *inputs*: the sealed request is
  * `CypressExecutionRequest` from the domain layer, the attempt is `ExecutionAttempt`, and
@@ -21,10 +24,15 @@
  * Nothing here is re-exported from those places, because a second home for a name is the
  * home that drifts.
  *
- * Note the asymmetry between the two pipelines, which is deliberate:
+ * Note the shape of the pipelines, which is deliberate:
  *
- *   describe:  input → resolve → validate → seal        (build.ts)
- *   record:    observation → classify → verify → seal   (record.ts)
+ *   describe:  input → resolve → validate → seal          (build.ts)
+ *   record:    observation → classify → verify → seal     (record.ts)
+ *   refuse:    refusal → synthesised observation → record (refusal.ts)
+ *
+ * The third is not a fourth pipeline: it is a bridge into the second, and it exists so
+ * the classifier never has to learn about refusals. A run that never started is still an
+ * outcome, and history is not allowed to have holes.
  *
  * `ExecutionObservation` is exported because it is the *input* to the second pipeline —
  * the process adapter, in another layer entirely, has to be able to name the shape it
@@ -70,6 +78,51 @@ export type {
 } from "./record.js";
 
 /* -------------------------------------------------------------------------- */
+/* The adapter port                                                            */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The contract an adapter implements, and the shapes its callers must name.
+ *
+ * This is the one place the rule above bends, and for a structural reason rather than a
+ * convenient one: unlike a validation rule, these types are *consumed from outside this
+ * layer*. The composition root has to wire an implementation, the orchestrator has to
+ * call `run`, and the CLI has to render a refusal's issues. None of those can do their
+ * job without naming the port.
+ *
+ * The two predicates that live beside these types — `isCypressInstallationUsable` and
+ * `failureCodeForAdapterIssue` — are deliberately **not** exported here. They are rules
+ * applied by the adapter implementation, which imports its contract file directly, and
+ * a rule is not a shape a caller names.
+ */
+export type {
+  /** The port itself. Three operations: interpret, plan, run. */
+  CypressAdapter,
+  /** A refusal, and the issues that explain it. */
+  CypressRefusal,
+  /** Observed facts or a structured refusal; `run` never rejects. */
+  CypressRunOutcome,
+  /** Everything `run` is given, including the lineage the recorder needs. */
+  CypressRunInput,
+  /** How captured output is retained: size and digest, never content. */
+  CypressCaptureOptions,
+  /** One reason the adapter will not launch, or a caveat worth recording. */
+  CypressAdapterIssue,
+  CypressAdapterIssueCode,
+  CypressAdapterIssueSeverity,
+  /** What the adapter is willing to launch, given evidence it did not gather. */
+  CypressInstallation,
+  /** Evidence the project layer gathered; passive, so discovery stays in one place. */
+  CypressInstallationEvidence,
+  /** What planning needs beyond the request: the ambient environment, spec patterns. */
+  CypressPlanOptions,
+  /** A prepared launch. Treat as sensitive: it holds resolved secret material. */
+  CypressInvocationPlan,
+  /** Planning produces a launchable plan or explains why it cannot. */
+  CypressPlanOutcome,
+} from "./ports.js";
+
+/* -------------------------------------------------------------------------- */
 /* Describing a run                                                            */
 /* -------------------------------------------------------------------------- */
 
@@ -88,6 +141,21 @@ export {
   /** Assembles, classifies, verifies and seals one attempt; never throws. */
   recordExecutionAttempt,
 } from "./record.js";
+
+/* -------------------------------------------------------------------------- */
+/* Recording a run that never happened                                         */
+/* -------------------------------------------------------------------------- */
+
+export {
+  /**
+   * Turns an adapter refusal into a not-started attempt.
+   *
+   * Exported because refusals are produced by the adapter layer and consumed by the
+   * orchestration layer, so neither side can own the bridge between them. The invariant
+   * it leans on is the adapter's: a refusal means nothing was launched.
+   */
+  recordAdapterRefusal,
+} from "./refusal.js";
 
 /* -------------------------------------------------------------------------- */
 /* Compile-time guarantee, named so it is not deleted as an unused alias       */

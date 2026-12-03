@@ -16,8 +16,11 @@
  *  - **It does not compare versions against the range.** That belongs to the shared version engine, which owns one
  *    definition of "in range" for the runtime, package-manager and Cypress checks alike. A helper here that *looked*
  *    convenient would become a second semver implementation, and that is exactly the technical debt this design avoids.
+ *    The adapter therefore receives the engine's verdict through an injected predicate — see
+ *    `interpretInstallation` in `installation.ts` and the composition root that wires the two together.
  *  - **It does not decide severity or wording.** Whether an unsupported version blocks or advises is an assessment
- *    decision made against this declaration; the declaration only states what is supported.
+ *    decision made against this declaration; the declaration only states what is supported. `documentation` is data for
+ *    someone else's message, not a message this module composes.
  *  - **It does not read the project.** The project may declare any Cypress range it likes; this module states what the
  *    adapter supports, which is what the project's declaration is measured against.
  *  - **It has no import from the diagnostics side.** The shape below is structurally assignable to the policy type the
@@ -104,12 +107,33 @@ export const CYPRESS_ADAPTER_COMPATIBILITY: CypressAdapterCompatibility =
  *
  * Exists so a message, a `--verbose` header or a support answer can state the policy without any caller re-typing the range
  * — and without any caller being tempted to build the sentence from a second copy of the numbers.
+ *
+ * An empty verified list is stated rather than rendered as a dangling "(verified: )": a range with nothing behind it is a
+ * fact the reader should see, not a formatting artefact they have to notice.
  */
 export function describeCypressCompatibility(
   compatibility: CypressAdapterCompatibility = CYPRESS_ADAPTER_COMPATIBILITY,
 ): string {
-  return `Cypress ${compatibility.supportedRange} (verified: ${compatibility.verifiedReleases.join(", ")})`;
+  const tested =
+    compatibility.verifiedReleases.length === 0
+      ? "no verified releases"
+      : `verified: ${compatibility.verifiedReleases.join(", ")}`;
+
+  return `Cypress ${compatibility.supportedRange} (${tested})`;
 }
+
+/** A release broken into the three numbers that can be ordered. */
+type VersionTriple = readonly [number, number, number];
+
+/**
+ * A release, spelled strictly.
+ *
+ * Anchored and digit-bounded on purpose. `Number("")` is `0`, `Number("0x10")` is `16` and `Number(" 3 ")` is `3`, so a
+ * parser built on `Number` alone happily turns `"1..2"`, `"1.0x10.3"` and `"1.2. 3"` into plausible triples — and a
+ * malformed entry that becomes a recommendation is worse than one that is skipped. The upper bound keeps every component
+ * inside the range where integer arithmetic is exact, so two triples can always be compared.
+ */
+const RELEASE_TRIPLE = /^(\d{1,6})\.(\d{1,6})\.(\d{1,6})$/;
 
 /**
  * A comparable triple, or `null` when the string is not one.
@@ -117,22 +141,27 @@ export function describeCypressCompatibility(
  * Parsing here is a *format* check for ordering, not version comparison: it answers "can these three numbers be put in
  * order", which is the only question picking a recommendation asks. Whether a version satisfies the range remains the
  * engine's business, and this module still does not compare versions against it.
+ *
+ * Private deliberately — the contract test is meant to compute the expected recommendation independently, so exporting
+ * this would let the test agree with the implementation it is supposed to check.
  */
-function toTriple(release: string): readonly [number, number, number] | null {
-  const parts = release.split(".");
-  if (parts.length !== 3) return null;
+function toTriple(release: string): VersionTriple | null {
+  const match = RELEASE_TRIPLE.exec(release);
+  if (match === null) return null;
 
-  const [major, minor, patch] = parts.map(Number);
-  if (major === undefined || minor === undefined || patch === undefined)
+  const major = match[1];
+  const minor = match[2];
+  const patch = match[3];
+  if (major === undefined || minor === undefined || patch === undefined) {
     return null;
-  if (
-    !Number.isInteger(major) ||
-    !Number.isInteger(minor) ||
-    !Number.isInteger(patch)
-  )
-    return null;
+  }
 
-  return [major, minor, patch];
+  return [Number(major), Number(minor), Number(patch)];
+}
+
+/** Orders two triples by major, then minor, then patch. */
+function compareTriples(left: VersionTriple, right: VersionTriple): number {
+  return left[0] - right[0] || left[1] - right[1] || left[2] - right[2];
 }
 
 /**
@@ -141,12 +170,14 @@ function toTriple(release: string): readonly [number, number, number] | null {
  * The **highest** verified release, not the first one listed. That distinction is the whole reason this function exists
  * rather than a `.at(0)`: `verifiedReleases` is declared as a set, so treating element zero as the recommendation silently
  * advised `^12.17.4` while the policy had moved past that line — a recommendation outside the supported range, in the one
- * message whose entire job is to name a supported version. The contract test now pins this: it computes the highest release
- * independently and compares.
+ * message whose entire job is to name a supported version. The contract test now pins this: it computes the highest
+ * release independently and compares.
  *
- * Ordering is decided here rather than assumed of the array, because an array's order is a fact about how somebody typed it
- * and a recommendation must be a fact about the policy. Entries that are not triples are skipped rather than sorted to the
- * end, so a malformed entry cannot become the recommendation.
+ * Ordering is decided here rather than assumed of the array, because an array's order is a fact about how somebody typed
+ * it and a recommendation must be a fact about the policy. The maximum is found in one pass rather than by sorting a copy:
+ * the question is "which is highest", and a sort answers a larger question nobody asked, allocates to do it, and invites
+ * the next reader to wonder whether the input was mutated. Entries that are not triples are skipped, so a malformed entry
+ * cannot become the recommendation, and a duplicated entry is harmless because it resolves to the same version.
  *
  * Returns `null` when nothing is verifiable: a remediation that suggests an untested version is worse than one that only
  * states the range.
@@ -154,19 +185,19 @@ function toTriple(release: string): readonly [number, number, number] | null {
 export function recommendedCypressRange(
   compatibility: CypressAdapterCompatibility = CYPRESS_ADAPTER_COMPATIBILITY,
 ): string | null {
-  const highest = compatibility.verifiedReleases
-    .flatMap((release) => {
-      const triple = toTriple(release);
+  let highest: {
+    readonly release: string;
+    readonly triple: VersionTriple;
+  } | null = null;
 
-      return triple === null ? [] : [{ release, triple }];
-    })
-    .sort(
-      (a, b) =>
-        b.triple[0] - a.triple[0] ||
-        b.triple[1] - a.triple[1] ||
-        b.triple[2] - a.triple[2],
-    )
-    .at(0);
+  for (const release of compatibility.verifiedReleases) {
+    const triple = toTriple(release);
+    if (triple === null) continue;
 
-  return highest === undefined ? null : `^${highest.release}`;
+    if (highest === null || compareTriples(triple, highest.triple) > 0) {
+      highest = { release, triple };
+    }
+  }
+
+  return highest === null ? null : `^${highest.release}`;
 }

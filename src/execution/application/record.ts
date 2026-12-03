@@ -25,6 +25,14 @@
  * observations that cannot describe a real execution, so the record is refused here
  * rather than stored and trusted later.
  *
+ * ## Two arguments, on purpose
+ *
+ * Lineage is part of the observation, not a third parameter. A run's retry position is
+ * reported by whoever saw the process — exactly like the exit code it sits next to — and
+ * accepting it twice would let the adapter and the caller disagree about which attempt a
+ * record describes. Refusals therefore build their observation with
+ * `createRefusedObservation` below rather than calling this function differently.
+ *
  * ## Why the Cypress request, not the shared one
  *
  * Identity is inherited from the execution layer's own request rather than from the
@@ -80,6 +88,9 @@ export type ExecutionTiming = Omit<ExecutionLifecycleInput, "requestedAt">;
  * `reportedFailureCode` lets the layer that saw the failure name it precisely — a failed
  * output capture or an unreadable report cannot be inferred from process facts alone. It
  * is advisory: the status still decides whether a failure exists at all.
+ *
+ * This is the single observation shape in the codebase. The Cypress adapter port returns
+ * it directly, so there is no second "process observation" type to keep in step.
  */
 export interface ExecutionObservation {
   readonly started: boolean;
@@ -209,4 +220,92 @@ export function recordExecutionAttempt(
   const issues = verifyExecutionAttempt(attempt);
 
   return issues.length === 0 ? { ok: true, attempt } : { ok: false, issues };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Refusals                                                                    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Failure codes that can honestly describe a run that never started.
+ *
+ * A layer may refine the generic reason — "the executable is missing" is far more useful
+ * than a shrug — but it may not borrow a code that implies the process existed. Without
+ * this guard a refusal could be recorded as a deadline breach or a capture fault, and the
+ * row would contradict itself the moment anyone re-derived its status from its own facts.
+ *
+ * The members mirror the pre-launch half of the failure catalogue. An unlisted code falls
+ * back to the generic member below, which is the safe direction to be wrong in.
+ */
+const PRE_LAUNCH_FAILURE_CODES: ReadonlySet<ExecutionFailureCode> =
+  new Set<ExecutionFailureCode>([
+    "EXECUTION_NOT_STARTED",
+    "EXECUTABLE_NOT_FOUND",
+    "EXECUTABLE_NOT_EXECUTABLE",
+    "SPAWN_DENIED",
+    "PROCESS_SPAWN_FAILED",
+  ]);
+
+/** Everything a refused attempt can honestly claim to know. */
+export interface RefusedObservationInput {
+  /** The installed framework version, when it could be read: it explains the refusal. */
+  readonly frameworkVersion: string | null;
+  /** Why the run never started, as precisely as the refusing layer can say. */
+  readonly reportedFailureCode: ExecutionFailureCode;
+  /** Reduced platform error, when there was one. */
+  readonly cause: ExecutionFailureCause | null;
+  readonly lineage: ExecutionObservation["lineage"];
+}
+
+/**
+ * Builds the observation for a run that never started.
+ *
+ * It lives beside `ExecutionObservation` because it is the one shape that must satisfy
+ * that type with every process fact absent. Keeping the two adjacent means a new required
+ * field fails compilation here, in one file, rather than in whichever caller happened to
+ * be edited last — which is the failure this factory was added to prevent.
+ *
+ * `started: false` is not a default a caller may override. A refusal means nothing was
+ * launched, so the remaining facts are pinned to the values that must accompany it: no
+ * instants, no exit code, no signal, no output references and no verdict.
+ */
+export function createRefusedObservation(
+  input: RefusedObservationInput,
+): ExecutionObservation {
+  const failureCode = PRE_LAUNCH_FAILURE_CODES.has(input.reportedFailureCode)
+    ? input.reportedFailureCode
+    : "EXECUTION_NOT_STARTED";
+
+  return {
+    // Nothing was launched, and every process fact states it plainly.
+    started: false,
+    exitCode: null,
+    signal: null,
+    timedOut: false,
+    interruptRequested: false,
+
+    // The version is still recorded: it is the first thing anyone investigating the
+    // refusal will ask for.
+    framework: { name: "cypress", version: input.frameworkVersion },
+
+    // No report exists, and claiming otherwise would imply a suite ran.
+    frameworkVerdict: { outcome: "unknown", source: "none" },
+
+    // Absent rather than zero: nothing was measured because nothing ran.
+    timing: { startedAt: null, completedAt: null, durationMs: null },
+
+    // No stream was opened, so there is nothing to reference.
+    standardOutput: null,
+    standardError: null,
+
+    // The platform-level cause travels unchanged as `{ name, code }` only, so the failure
+    // stays traceable without exposing platform text that can embed paths or arguments.
+    cause: input.cause,
+    reportedFailureCode: failureCode,
+
+    lineage: {
+      attempt: input.lineage.attempt,
+      parentExecutionId: input.lineage.parentExecutionId,
+    },
+  };
 }

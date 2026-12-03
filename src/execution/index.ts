@@ -9,6 +9,8 @@
  *   • the means to *build* a request (input shapes plus two entry points),
  *   • the means to *record* an attempt (the observation input, the entry point, and the
  *     read-model types an attempt is made of),
+ *   • the means to *run* a framework (the adapter port, the bridge that records a refusal,
+ *     and the factory plus compatibility policy that make an implementation available),
  *   • the means to *read* a request and an attempt (the sealed values, their refusals,
  *     their provenance),
  *   • the projections that may leave the process (metadata, history summary, log lines),
@@ -17,13 +19,14 @@
  *     never restate a value.
  *
  * It deliberately does not carry **mechanisms**: the classifier, the lifecycle builder,
- * the failure resolver and both sealing helpers stay inside. The exclusions below are the
- * interesting part of this file, because each one names the second implementation that
- * would appear if it were exported.
+ * the failure resolver, the argument builder and both sealing helpers stay inside. The
+ * exclusions below are the interesting part of this file, because each one names the
+ * second implementation that would appear if it were exported.
  *
- * Both entry points cross for the same concrete reason: the composition root lives
- * outside this module, so dependency assembly has to be able to call them without
- * reaching into `./application`.
+ * Every entry point crosses for the same concrete reason: the composition root lives
+ * outside this module, so dependency assembly has to be able to call them without reaching
+ * into `./application`, and the run orchestrator has to be able to hold a port without
+ * reaching into `./adapters`.
  */
 
 /* -------------------------------------------------------------------------- */
@@ -117,6 +120,99 @@ export type {
  * failure vocabulary; one that picks a duration source has built a second clock policy.
  * The attempt already carries every decision, so a reader never needs the machinery that
  * made it — and persistence maps `error` from the attempt rather than re-deriving it. */
+
+/* -------------------------------------------------------------------------- */
+/* Running a framework: the port                                               */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The adapter contract crosses because it is consumed from outside this module on both
+ * sides: the composition root wires an implementation, the run orchestrator holds one,
+ * the CLI renders a refusal's issues, and the project layer produces the evidence an
+ * adapter interprets.
+ *
+ * Exported exactly once, here — through `./application`. The adapter package deliberately
+ * does not re-export it, so a caller cannot accidentally depend on "the Cypress adapter"
+ * where it should depend on "an adapter".
+ */
+export type {
+  /** The port itself. Three operations: interpret, plan, run. */
+  CypressAdapter,
+  /** A refusal, and the issues that explain it. */
+  CypressRefusal,
+  /** Observed facts or a structured refusal; `run` never rejects. */
+  CypressRunOutcome,
+  /** Everything `run` is given, including the lineage the recorder needs. */
+  CypressRunInput,
+  /** How captured output is retained: size and digest, never content. */
+  CypressCaptureOptions,
+  /** One reason the adapter will not launch, or a caveat worth recording. */
+  CypressAdapterIssue,
+  CypressAdapterIssueCode,
+  CypressAdapterIssueSeverity,
+  /** What the adapter is willing to launch, given evidence it did not gather. */
+  CypressInstallation,
+  /** Evidence the project layer gathered; passive, so discovery stays in one place. */
+  CypressInstallationEvidence,
+  /** What planning needs beyond the request: ambient environment, spec patterns. */
+  CypressPlanOptions,
+  /** A prepared launch. Treat as sensitive: it holds resolved secret material. */
+  CypressInvocationPlan,
+  /** Planning produces a launchable plan or explains why it cannot. */
+  CypressPlanOutcome,
+} from "./application/index.js";
+
+export {
+  /**
+   * Turns an adapter refusal into a not-started attempt.
+   *
+   * Crosses because refusals are produced in the adapter layer and consumed in the
+   * orchestration layer, so neither side can own the bridge between them. The invariant it
+   * leans on is the adapter's: a refusal means nothing was launched.
+   */
+  recordAdapterRefusal,
+} from "./application/index.js";
+
+/* Not exported: `isCypressInstallationUsable` and `failureCodeForAdapterIssue`. They are
+ * rules applied by an adapter implementation, not shapes a caller names; exporting them
+ * would let a caller build a second answer to "may this run proceed" and a second mapping
+ * between adapter reasons and failure codes. */
+
+/* -------------------------------------------------------------------------- */
+/* Running a framework: the implementation                                     */
+/* -------------------------------------------------------------------------- */
+
+export {
+  /** Assembles the adapter once; `interpret` and `plan` pure, `run` the only I/O. */
+  createCypressAdapter,
+  /** The support promise, quoted by health checks and documentation alike. */
+  CYPRESS_ADAPTER_COMPATIBILITY,
+  describeCypressCompatibility,
+  recommendedCypressRange,
+} from "./adapters/cypress/index.js";
+
+export type {
+  CypressAdapterDependencies,
+  CypressAdapterCompatibility,
+  /** The shared version engine's range check, injected at the composition root. */
+  CypressVersionPredicate,
+  /** The approved process utility, adapted to the seam's invoker shape. */
+  CypressProcessInvoker,
+  CypressProcessRequest,
+  CypressProcessResult,
+  CypressStreamCapture,
+} from "./adapters/cypress/index.js";
+
+/* Not exported: `interpretInstallation`, `buildCypressArguments`, `buildCypressEnvironment`,
+ * `buildInvocationPlan`, `describeInvocationPlan`, `invokeCypress`, `toProcessRequest`,
+ * `toOutputReference`, `toRunFacts`, `AMBIENT_PASSTHROUGH` and `MAX_ARGUMENT_BYTES`.
+ *
+ * Two of those are policy rather than mechanism — the allow-list and the command-line limit
+ * — and they are still excluded on purpose: a caller that quoted them would be a caller
+ * building argv, and the adapter is the only place allowed to do that. A caller that planned
+ * its own launch would have built a second argument-vector policy and a second environment
+ * allow-list, which is precisely the pair of disagreements this module exists to prevent.
+ * Tests reach all of them through the adapter package's own barrel. */
 
 /* -------------------------------------------------------------------------- */
 /* Reading a request                                                           */
@@ -214,10 +310,9 @@ export type {
 /* -------------------------------------------------------------------------- */
 
 /**
- * `./process`, `./adapters` and `./metadata` are not exported yet. They arrive when argv
- * materialisation, the Cypress invocation and run persistence are implemented, and each
- * will be added here explicitly — so "is this allowed to cross the module boundary?"
- * always has exactly one place to answer it.
+ * `./process` and `./metadata` are not exported. They arrive when argv materialisation and
+ * run persistence are implemented, and each will be added here explicitly — so "is this
+ * allowed to cross the module boundary?" always has exactly one place to answer it.
  *
  * One decision is recorded here in advance, because it will be tempting to skip:
  * downstream reporting and persistence are specified to consume the framework-agnostic
