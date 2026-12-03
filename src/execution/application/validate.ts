@@ -21,19 +21,24 @@
  * complaint about the same character is noise, and a message that sends the reader down a
  * dead end is worse than no message.
  *
+ * Shape parsing is shared rather than local where a second caller exists. The instant
+ * format comes from `shared/utils/timestamp.ts`, which round-trips through `Date` and so
+ * rejects `2026-02-30T00:00:00.000Z` — a value this file's own regular expression would
+ * have accepted while the platform silently rolled it forward to 2 March.
+ *
  * What this file deliberately does *not* re-check: secret and variable *values*. They
  * arrive inside `ResolvedExecutionEnvironment`, already resolved by the layer that owns
  * profile semantics. Inspecting them here would mean copying secret material into a
  * validator, which is the leak the container exists to prevent. Names are checked,
  * because a name decides where a value lands.
  *
- * One code in the contract is produced earlier, during argument pairing, and is
- * therefore not emitted here: `argument-not-a-flag`. `argument-inline-value` is handled
- * during pairing too. The rules below never assume pairing succeeded — a candidate can
- * arrive from a test or a future transport — so they re-check what they can.
+ * Two codes are produced earlier, during argument pairing, and are therefore not emitted
+ * here: `argument-not-a-flag` and `argument-inline-value`. The rules below never assume
+ * pairing succeeded — a candidate can arrive from a test or a future transport — so they
+ * re-check what they can.
  */
 import { EXECUTION_MODES } from "../../core/domain/execution.js";
-import type { ExecutionMode } from "../../core/domain/execution.js";
+import { isIsoTimestamp } from "../../shared/utils/timestamp.js";
 import type {
   ExecutionRequestIssue,
   ExecutionRequestIssueCode,
@@ -43,6 +48,7 @@ import {
   APPROVED_CYPRESS_ARGUMENTS,
   EXECUTION_LIMITS,
   isApprovedCypressFlag,
+  isExecutionMode,
   isReservedCypressFlag,
   isReservedEnvironmentVariableName,
 } from "../domain/policy.js";
@@ -62,7 +68,6 @@ import type { ExecutionRequestCandidate } from "./contracts.js";
 const EXECUTION_ID_SHAPE = /^[0-9A-Za-z][0-9A-Za-z-]*$/;
 const TOKEN_SHAPE = /^[A-Za-z][A-Za-z0-9]*(?:[_-][A-Za-z0-9]+)*$/;
 const ENVIRONMENT_VARIABLE_SHAPE = /^[A-Z_][A-Z0-9_]*$/;
-const ISO_8601_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
 /**
  * Deliberate subset of glob syntax; braces and brackets are excluded, and the alphabet
@@ -87,7 +92,14 @@ function issue(
     : { code, path, message, source };
 }
 
-/** Parses an absolute http(s) URL, returning `null` for anything else. */
+/**
+ * Parses an absolute http(s) URL, returning `null` for anything else.
+ *
+ * Narrower than the parse the attempt verifier uses, on purpose: this rule answers "may
+ * a run be pointed here at all?", where a stored base URL only has to be checked for
+ * credentials. Both belong in one `shared/utils/url.ts` once a third caller appears;
+ * keeping them separate until then avoids pretending the two policies are the same.
+ */
 function parseHttpUrl(value: string): URL | null {
   try {
     const parsed = new URL(value);
@@ -97,18 +109,6 @@ function parseHttpUrl(value: string): URL | null {
   } catch {
     return null;
   }
-}
-
-/**
- * Membership test derived from the shared mode list.
- *
- * Local for now, so that the guard and the message below cannot disagree: both read
- * `EXECUTION_MODES`. It belongs in `domain/policy.ts` the moment a second caller needs
- * it — a guard duplicated in two files is a guard that eventually accepts two different
- * sets.
- */
-function isMode(value: string): value is ExecutionMode {
-  return (EXECUTION_MODES as readonly string[]).includes(value);
 }
 
 /**
@@ -142,6 +142,11 @@ function isSafeSelector(selector: string): boolean {
  *
  * The id is an identifier, not free text: it is embedded in artefact names and log
  * lines, so it is restricted to characters that need no escaping.
+ *
+ * The instant is validated by the shared helper rather than by a local pattern. A
+ * pattern alone is not enough: `Date` normalises out-of-range fields, so a calendar day
+ * that does not exist parses successfully and becomes a different day. The helper
+ * requires the canonical re-serialisation to match, which rejects those values.
  */
 export function validateIdentity(
   candidate: ExecutionRequestCandidate,
@@ -163,10 +168,7 @@ export function validateIdentity(
     );
   }
 
-  if (
-    !ISO_8601_INSTANT.test(requestedAt) ||
-    Number.isNaN(Date.parse(requestedAt))
-  ) {
+  if (!isIsoTimestamp(requestedAt)) {
     issues.push(
       issue(
         "requested-at-invalid",
@@ -236,6 +238,11 @@ export function validateProjectRoot(
  * and a URL carrying credentials is refused outright rather than masked later: it would
  * be embedded in captured output, reports and stored metadata, and rotating a secret
  * that leaked into a report is far more expensive than rejecting it now.
+ *
+ * The resolved environment is read through one nullable branch rather than two optional
+ * chains. `null` and `undefined` both mean "no profile was selected", and collapsing them
+ * here keeps the reason in one place: the shared request type marks the field optional,
+ * while the execution layer's own request carries an explicit `null`.
  */
 export function validateEnvironment(
   candidate: ExecutionRequestCandidate,
@@ -264,7 +271,8 @@ export function validateEnvironment(
     );
   }
 
-  const baseUrl = candidate.resolvedEnvironment?.baseUrl;
+  const resolved = candidate.resolvedEnvironment;
+  const baseUrl = resolved === null ? undefined : resolved.baseUrl;
 
   if (baseUrl !== undefined) {
     const parsed = parseHttpUrl(baseUrl);
@@ -302,13 +310,17 @@ export function validateEnvironment(
  * refused for Electron specifically: it ships with Cypress and has no release channels,
  * so `electron:canary` is not a bold choice — it is a typo that would otherwise fail
  * deep inside a launched process.
+ *
+ * The mode guard now lives in `domain/policy.ts` alongside the flag guards, because the
+ * attempt verifier needs the same membership test. A guard duplicated in two files is a
+ * guard that eventually accepts two different sets.
  */
 export function validateExecutionShape(
   candidate: ExecutionRequestCandidate,
 ): readonly ExecutionRequestIssue[] {
   const issues: ExecutionRequestIssue[] = [];
 
-  if (!isMode(candidate.mode)) {
+  if (!isExecutionMode(candidate.mode)) {
     issues.push(
       issue(
         "mode-invalid",
@@ -755,9 +767,11 @@ export function validateEnvironmentVariables(
   const issues: ExecutionRequestIssue[] = [];
   const variableNames = Object.keys(resolved.variables);
   const secretNames = resolved.secrets.names();
-  const total = variableNames.length + secretNames.length;
 
-  if (total > EXECUTION_LIMITS.maxEnvironmentVariables) {
+  if (
+    variableNames.length + secretNames.length >
+    EXECUTION_LIMITS.maxEnvironmentVariables
+  ) {
     issues.push(
       issue(
         "environment-variable-count-exceeded",

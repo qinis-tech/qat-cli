@@ -110,28 +110,54 @@
  * this is the least disruptive place for it to live in the meantime — and it is the only place it appears, which is what
  * makes the substitution below a single decision.
  *
- * ## Where the execution request contract is composed, and why not yet
+ * ## Where the execution pipeline is composed, and why not yet
  *
- * The request builder — the one that resolves user options, project configuration and the selected environment into a
- * single validated, frozen request — is deliberately absent from the construction sequence below. The absence is
- * recorded here so that it is not mistaken for an oversight.
+ * The request builder and the attempt recorder both exist now, and neither appears in the construction sequence below.
+ * The reason is no longer "the code is not written" — it is — but **where the member that would hand them over has to be
+ * declared**.
  *
- * **Nothing consumes it yet.** The `run` command arrives with the execution slice, and until it exists a builder exposed
- * on the returned application would be a door with no caller: one more member to keep compiling, one more thing a reader
- * has to work out the purpose of. This file's rule about members is that a member exists because something asks for it.
+ * `Application` lives in `core/application/ports`, deliberately: a command depends on the contract, not on the thing that
+ * built it. Core may not import the execution module, so a member typed with `ExecutionRequestInput` or
+ * `ExecutionRequestOutcome` cannot be declared there without either moving execution vocabulary into core or duplicating
+ * it — and duplication is the one thing most of this file's length argues against.
  *
- * **The wiring is one line, and it will still be one line.** When the run path lands it is this:
+ * An earlier note here said the wiring would be one line. The wiring is one line. The *type* is the work, and the note
+ * skipped it.
  *
- *     const executionRequests = createExecutionRequestBuilder(clock);
+ * ## What will cross, and why it needs no new vocabulary
  *
- * plus a matching member on the returned object, beside `doctor` — because a command may not import `../execution` for
- * the same reason it may not import `../diagnostics`. **No seam is added.** `options.clock` is already the substitution
- * point: the builder reads `now()` once per build for the timestamp an execution records, and a test that supplies a
- * clock thereby controls both the `requestedAt` an assertion pins and the durations a report prints, from one fake.
+ * The **run workflow**, not the builder. `ExecutionRequest` and `ExecutionResult` are already core types, so this member
+ * is expressible in core today, with no import from `../execution` and no second shape:
  *
- * Note where it will *not* go: not among the seven evidence members. A validated request is a decision about a run, not
- * a fact about the machine, so it belongs with the workflows — `discovery`, `configuration`, `initialisation`, `doctor`
- * — rather than with the sources they read.
+ *     readonly execution: {
+ *       run(request: ExecutionRequest, signal?: AbortSignal): Promise<ExecutionResult>;
+ *     };
+ *
+ * The builder and the recorder stay inside the orchestrator behind that member: it takes the core request, builds the
+ * Cypress-shaped request with the clock below, invokes the framework, observes the process and records the attempt. Four
+ * steps, one member, one place to look — the same argument the `doctor` member makes for keeping six steps behind one
+ * call.
+ *
+ * That is also why no seam is added for any of the four. `options.clock` is already the substitution point: the builder
+ * reads `now()` once per build for the `requestedAt` an assertion pins. The recorder reads no clock at all — its timing
+ * arrives inside the observation — so a test that wants a different record supplies a different observation, which is an
+ * argument rather than a seam. The orchestrator itself is a workflow, and a workflow seam would let a test replace the
+ * very thing it is meant to exercise.
+ *
+ * ## The alternative, considered and rejected
+ *
+ * Widening `Application` in `src/app/contracts.ts` — an intersection with the builder's return type — would let the CLI
+ * hold the builder today. It was rejected because it makes every command import the execution module's shapes in order
+ * to render a line of output, which is exactly the coupling the doctor's assembly exists to avoid. If it is ever taken,
+ * it belongs in one place and with one comment:
+ *
+ *     // src/app/contracts.ts
+ *     export type Application = CoreApplication & {
+ *       readonly executionRequests: ReturnType<typeof createExecutionRequestBuilder>;
+ *     };
+ *
+ * The price is visible in that line: the CLI's contract now names the assembly's module, and `Application` is no longer
+ * declared where the comment above says it is.
  *
  * ## Where environment evidence comes from
  *
@@ -207,7 +233,7 @@
  *   that proves it was loaded: a source path and a marker. The version gate and the schema judge the **document** and
  *   refuse the bundle — a schema handed `{ source, document }` reports every required field as missing, and a gate handed
  *   one reads `undefined` and skips itself. Both failures are silent, both produce a plausible-looking report, and the
- *   only defence is that the projection is a declared dependency (`documentOf`) rather than an assumption about the
+ *   only defence is that the projection is a declared dependency `documentOf`) rather than an assumption about the
  *   loader's shape. It is supplied here because this is the only layer that knows the loader.
  * - **The locator is one name at one place.** `CONFIG_FILE_NAME`, imported rather than restated.
  * - **The states are re-expressed at the seam.** The facade speaks the configuration module's vocabulary — errno-style
@@ -936,6 +962,10 @@ export function createApplication(
     configuration,
     initialisation,
     doctor,
+
+    // `execution` joins here when the run orchestration lands: one member in core's vocabulary, with the builder, the
+    // framework invocation and the recorder behind it. Until then there is nothing to expose, and a member with no
+    // caller is one more thing to keep compiling.
 
     // Compatibility and inspection evidence, exposed rather than combined: the probe answers "what is running", the
     // requirement answers "what is required", the reader answers "is this variable usable", the locator answers "where is

@@ -1,109 +1,132 @@
 /**
  * Options for assembling an application.
  *
- * The assembled shape lives in `core/application/ports`, so that a consumer depends on what it receives rather than on
- * the thing that built it.
+ * The assembled shape lives in `core/application/ports`, so that a consumer depends on
+ * what it receives rather than on the thing that built it.
  *
- * Almost every member here is a seam for something a test cannot otherwise control. That is the rule: an option exists
- * because the thing it replaces is a property of the *machine* — an environment, a stream, a repository file, a runtime,
- * a clock, a PATH, a declared range, a filesystem — and a test that exercised the real one would be testing the CI image
+ * ## The rule
+ *
+ * An option exists because the thing it replaces is a property of the *machine* — an
+ * environment, a stream, a repository file, a runtime, a clock, a PATH, a declared range,
+ * a filesystem — and a test that exercised the real one would be testing the CI image
  * rather than the code.
  *
- * `logLevel` is the exception and is here for a different reason: it is an input a command parsed, passed to the factory
- * so validation happens once at the boundary rather than in every caller. It is not a seam and nothing is substituted by
- * passing it.
+ * `logLevel` is the exception and is here for a different reason: it is an input a command
+ * parsed, passed to the factory so validation happens once at the boundary rather than in
+ * every caller. It is not a seam and nothing is substituted by passing it.
  *
- * Nothing here is a feature flag. No option changes behaviour a user can rely on, and none of them may be set by a caller
- * outside a test without raising the question of what the build actually supports. Two options override *policy* rather
- * than infrastructure — `nodeRequirement` and `limits` — and both carry the review flag that makes them the exception
- * rather than the pattern.
+ * Nothing here is a feature flag. No option changes behaviour a user can rely on, and none
+ * of them may be set by a caller outside a test without raising the question of what the
+ * build actually supports. Two options override *policy* rather than infrastructure —
+ * `nodeRequirement` and `limits` — and both carry the review flag that makes them the
+ * exception rather than the pattern.
  *
- * ## Why there is no seam for the doctor
+ * ## What the rule excludes: workflows
  *
- * The application's newest member — the one that runs the health catalogue — has no option here, and that is a decision
- * with a reason rather than an omission.
+ * Three members of the application are workflows composed over the seams below, and none of
+ * them has an option here. The rule, applied strictly: an option exists because the thing
+ * it replaces is a property of the machine. A workflow is a property of *this program*.
  *
- * A seam exists to replace a property of the machine. The doctor is not one: it is a *workflow* over six machine facts and
- * one resolver, every one of which already has a seam in this file. A test drives the whole catalogue by supplying a
- * runtime version, a declared range, a PATH, a filesystem, a write probe and an environment — the same six values the
- * gatherer turns into evidence — and then asserts on the report. Adding `doctor?: DoctorService` on top of that would let
- * a caller replace the *workflow* as well, and a test that replaced it would be asserting against its own fake rather than
- * against the catalogue, the skip rules, the ordering or the aggregation. It is the failure mode a mocking framework
- * invites: a green suite that proves nothing.
+ * A seam for a workflow would let a test replace the very thing it is meant to exercise,
+ * and a test that replaced it would be asserting against its own fake rather than against
+ * the rules that ship. It is the failure mode a mocking framework invites: a green suite
+ * that proves nothing. The cost of doing without is real — a test cannot inject a report,
+ * a request or a record; it has to build facts and let the real code run — and that is the
+ * work that has value, because it exercises what ships.
  *
- * The rule is the one stated above, applied strictly: an option exists because the thing it replaces is a property of the
- * machine. The doctor is a property of this program.
+ * ### The doctor
  *
- * What that costs is worth naming. A test cannot inject a report; it has to build facts and let the real catalogue run.
- * That is more work per test and it is the work that has value, because it exercises the thing that ships. And the one
- * case a workflow seam would make easy — "the engine throws" — is already covered where it happens, by the orchestrator's
- * own tests, which supply a check that throws rather than a service that pretends to.
+ * The workflow over six machine facts and one resolver, every one of which already has a
+ * seam in this file. A test drives the whole catalogue by supplying a runtime version, a
+ * declared range, a PATH, a filesystem, a write probe and an environment — the same six
+ * values the gatherer turns into evidence — and then asserts on the report. Adding
+ * `doctor?: DoctorService` on top would let a caller replace the workflow as well, so the
+ * catalogue, the skip rules, the ordering and the aggregation would no longer be under
+ * test. The one case a workflow seam would make easy — "the engine throws" — is already
+ * covered where it happens, by the orchestrator's own tests, which supply a check that
+ * throws rather than a service that pretends to.
  *
- * ## A doctor *call* still takes four things, and none of them is a seam
+ * ### The execution request builder
  *
- * Worth stating beside the section above, because the distinction is easy to miss and the next reviewer will ask about
- * it. `run({ root, categories, strict, signal })` accepts four arguments, and none belongs in this file:
+ * The workflow that resolves user options, project configuration and the selected
+ * environment into one validated, frozen request. What it consumes is a clock and a set of
+ * already-resolved values: the configuration projection and the environment resolution
+ * arrive as arguments, from the layers that own them. It reads no filesystem, consults no
+ * PATH, opens no repository and inspects no environment — it applies defaults, validates a
+ * shape and freezes the result.
  *
- * - `root` is resolved by the caller through the shared resolver before anything is read. A door around that resolver
- *   would let a test point straight at a directory and quietly bypass the precedence rule the resolver exists to state.
- * - `categories` is the user's filter, validated against the closed set by the command. It selects work; it does not
- *   replace any of it.
- * - `strict` is a property of the *run*, decided by the caller. Putting it here would make it a property of the process,
- *   and two calls in one process would then be unable to disagree about it.
- * - `signal` is cancellation, forwarded untouched. It changes when the workflow stops, never what it does.
- *
- * All four are observable in the report. A value that shows up in the answer was an input, not a seam.
- *
- * ## Why there is no seam for the execution request builder
- *
- * The second workflow — the one that resolves user options, project configuration and the selected environment into a
- * single validated, frozen execution request — has no option here, for exactly the reason the doctor has none.
- *
- * It is not a property of the machine. What it consumes is a clock and a set of already-resolved values: the configuration
- * projection and the environment resolution arrive as arguments, produced by the layers that own them. The builder reads
- * no filesystem, consults no PATH, opens no repository and inspects no environment — it applies defaults, validates a
- * shape and freezes the result. A test therefore drives the whole of it by supplying a clock and a few plain values, and
+ * A test therefore drives the whole of it by supplying a clock and a few plain values, and
  * asserts against the real precedence order, the real rules and the real issue codes.
+ * Adding `executionRequests?: ExecutionRequestBuilder` would let a caller replace that
+ * schema, and the awkward cases a seam would make easy — "the clock returns nonsense", "the
+ * input cannot be satisfied" — are already covered in the builder's own tests, which supply
+ * a broken clock and expect a refusal rather than a provider that pretends to fail.
  *
- * Adding `executionRequests?: ExecutionRequestBuilder` would let a caller replace that schema, and a test that replaced it
- * would be asserting against its own fake rather than against the rules that ship — the same failure mode, one module
- * over. The awkward case a seam would make easy ("the clock returns nonsense", "the input cannot be satisfied") is
- * covered in the builder's own tests, which supply a broken clock and expect a refusal rather than a provider that
- * pretends to fail.
+ * ### The attempt recorder
  *
- * ## The builder needs a clock, and that seam already exists
+ * The newest workflow, and the strongest case of the three for having no seam at all. It
+ * turns an observation into a sealed record by classifying the status, resolving the failure
+ * code, inheriting identity from the request and verifying its own output.
  *
- * Worth saying explicitly, because it is the one place a reviewer will reach for a new option and be wrong. `clock`
- * below carries **two** members: `now()` and `monotonicMs()`. The builder reads `now()` once per build, for the timestamp
- * that ends up in stored metadata and in artefact names; the diagnostics engine reads `monotonicMs()` for bounds and
- * durations. One port, one seam, two questions — and the port's own documentation already explains why they must not be
- * conflated: a duration derived from wall-clock time can come out negative, and a timestamp derived from a monotonic
- * origin is years away from the calendar.
+ * It consumes nothing from the machine: not a clock, not a filesystem, not an environment.
+ * Its timing arrives as an argument — the adapter measured it — and its identity arrives
+ * from the request. That is what makes it *deterministic*: the same request and the same
+ * observation produce the same record, byte for byte. A seam here would not make a test
+ * easier; it would only make it possible to assert against a fake recorder instead of
+ * against the classification table, the failure catalogue and the status shapes, which are
+ * precisely the three things worth testing.
  *
- * A second `wallClock` option was considered and rejected. Two seams for one machine fact would let a fake be internally
- * inconsistent — a frozen monotonic reading beside a live calendar — and every test would then have to remember which
- * one the code under test actually read. Supplying `clock` gives a test both values, deliberately and independently.
+ * The classification rules in particular must never be replaceable through assembly. A
+ * substituted classifier would let a build store `succeeded` for a run that exited non-zero,
+ * and the record would then be internally consistent and completely wrong — the exact
+ * failure the derivation exists to prevent.
  *
- * ## Why `writeProbe` is the last seam in the file, and why it looks different
+ * ## A call still takes arguments, and none of them is a seam
  *
- * The other seams replace a source of *facts*: a runtime version, a clock, a PATH, a filesystem, an environment. A caller
- * supplies a fake and the check downstream reads whatever it says. `writeProbe` is a source of *effects* — the only
- * member of the application that writes without a command having asked it to — and the seam has to be honest about that
- * in a way the others do not.
+ * Worth stating separately, because the distinction is easy to miss and the next reviewer
+ * will ask about it.
  *
- * Two consequences worth stating once, because both surprise a reviewer:
+ * `run({ root, categories, strict, signal })` on the doctor accepts four arguments, and none
+ * belongs in this file:
  *
- * - **A fake probe owns its own cleanup.** The assembler builds a ledger and sweeps it on `dispose`, but the ledger only
- *   tracks paths the *real* probe created. A test that supplies a fake and then asserts "the application left no files
- *   behind" is asserting against the fake's behaviour, not the assembly's — the same rule `repository` already follows,
- *   where a fake that ignores `close()` gets no cleanup from the assembler either. Consistency is not the same as
- *   coverage: if a test needs to prove the real probe cleans up, it must run the real probe.
+ * - `root` is resolved by the caller through the shared resolver before anything is read. A
+ *   door around that resolver would let a test point straight at a directory and quietly
+ *   bypass the precedence rule the resolver exists to state.
+ * - `categories` is the user's filter, validated against the closed set by the command. It
+ *   selects work; it does not replace any of it.
+ * - `strict` is a property of the *run*, decided by the caller. Putting it here would make it
+ *   a property of the process, and two calls in one process would then be unable to disagree
+ *   about it.
+ * - `signal` is cancellation, forwarded untouched. It changes when the workflow stops, never
+ *   what it does.
  *
- * - **Supplying a probe does not disable the write path.** The check that reads the output facts will call whatever this
- *   member provides, and the verdict it produces flows through the same `QAT-H` codes and the same severity ladder.
- *   A fake that always reports `writable` is how the "unwritable" branch of the report is driven without a permissions
- *   dance on the CI filesystem, and a fake that reports `unverifiable` is how the "we could not establish this" row is
- *   tested without a disk that intermittently fails under load. Both are legitimate; neither is a feature.
+ * `record(request, observation)` on the recorder accepts two, for the same reason: the
+ * request was produced by the builder, the observation was produced by the process layer, and
+ * neither is a machine fact a test needs to fake. Everything the recorder decides is visible
+ * in the record it returns.
+ *
+ * The rule underneath all of it: a value that shows up in the answer was an input, not a seam.
+ *
+ * ## Seams reserved for the process layer
+ *
+ * The third workflow — invoking the framework, capturing its streams, forwarding cancellation
+ * and observing its exit — has not landed yet, and when it does it will need seams that are
+ * genuinely machine facts: process spawning, stream capture, signal delivery. They are not
+ * declared here in advance, because an option written before its caller exists is a guess
+ * about a shape, and this file's whole premise is that every member is one somebody has to
+ * defend.
+ *
+ * What is decided now is the standard they will be held to, so the decision is not relitigated
+ * later under deadline pressure:
+ *
+ * - Each replaces a *source*, never a decision. A fake spawner changes which process runs, not
+ *   whether a non-zero exit is a failure; a fake capture changes where bytes come from, not how
+ *   a truncated stream is recorded.
+ * - Each will be added here explicitly, in the same pass as the port it replaces, so "is this
+ *   allowed to be substituted?" keeps exactly one place to answer it.
+ * - The recorder will still get nothing, even though the process layer sits beside it and does
+ *   get seams. Two modules in one pipeline do not have to have the same testability strategy —
+ *   only the same rule.
  */
 import type { DestinationStream } from "pino";
 
@@ -177,6 +200,10 @@ export interface ApplicationOptions {
    * engine and the execution request builder without either of them reading a clock of its own — and why there is no
    * second wall-clock option below. A test supplies one fake and controls both questions, which is the only arrangement
    * that cannot produce a report whose duration and whose timestamp disagree about when it ran.
+   *
+   * The attempt recorder reads neither member: its timing arrives inside the observation, already measured by the process
+   * layer. One port, one seam, and a consumer that needs no part of it is the cheapest possible proof that the port is not
+   * doing two jobs by accident.
    */
   readonly clock?: Clock;
 
