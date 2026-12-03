@@ -12,11 +12,19 @@
  *   • the flags reserved by a typed request field, and which field owns them
  *   • reserved environment-variable namespaces
  *   • numeric and cardinality limits
+ *   • membership guards for the shared vocabulary this layer validates
  *
  * It deliberately does not own: defaults (./defaults.ts), type shapes
  * (./contracts.ts), and shape regexes for identifiers and paths
- * (../application/validate.ts).
+ * (../application/validate.ts). A membership guard is not a shape: it answers
+ * "is this one of the values the domain defines?", which is a fact about the
+ * vocabulary rather than about the text.
  */
+import {
+  EXECUTION_MODES,
+  type ExecutionMode,
+} from "../../core/domain/execution.js";
+
 import {
   APPROVED_CYPRESS_FLAGS,
   type ApprovedCypressFlag,
@@ -185,6 +193,31 @@ export const EXECUTION_LIMITS = Object.freeze({
 /* -------------------------------------------------------------------------- */
 /* Guards                                                                      */
 /* -------------------------------------------------------------------------- */
+
+/**
+ * True when `value` is a mode the domain defines.
+ *
+ * Two callers need exactly this answer: request validation, which must reject a
+ * mode that arrived from configuration or a command line, and attempt
+ * verification, which must reject a mode read back from a stored row.
+ *
+ * Parameter typed `unknown` rather than `string`, unlike the flag guards below.
+ * Those inspect text a caller has just typed; this one also inspects record data
+ * whose static type is a promise rather than a fact — a row can hold anything if
+ * it was written by an older build or edited by hand. Narrowing from `unknown`
+ * lets one guard serve both without the caller asserting the type it is about to
+ * disprove.
+ *
+ * Kept here rather than in `core/domain` because that module is deliberately
+ * types-and-constants only, and rather than duplicated per caller because a guard
+ * duplicated in two files is a guard that eventually accepts two different sets.
+ */
+export function isExecutionMode(value: unknown): value is ExecutionMode {
+  return (
+    typeof value === "string" &&
+    (EXECUTION_MODES as readonly string[]).includes(value)
+  );
+}
 
 /** True when `flag` is in the approved allow-list. */
 export function isApprovedCypressFlag(

@@ -34,29 +34,35 @@ import { EXECUTION_REQUEST_CONTRACT_VERSION } from "./contracts.js";
 import { EXECUTION_DEFAULTS } from "./defaults.js";
 
 /* -------------------------------------------------------------------------- */
-/* Freezing                                                                    */
+/* Sealing                                                                     */
 /* -------------------------------------------------------------------------- */
 
 /**
- * Recursively freezes a plain object graph.
+ * Recursively seals a plain object graph.
  *
- * Skips primitives and already-frozen nodes, so freezing a request that shares a
+ * Skips primitives and already-frozen nodes, so sealing a value that shares a
  * frozen nested object is cheap and idempotent. `Object.freeze` is shallow, which
  * is why this exists at all: a frozen request whose selection object is still
  * mutable is only frozen in appearance.
+ *
+ * Exported because every contract in this layer needs the same semantics: the
+ * request, and the attempt record assembled by `../application/record.ts`. Two
+ * copies of a recursive walk would eventually disagree about arrays, cycles or
+ * primitive wrappers, and the disagreement would be invisible until something
+ * mutated a value that was supposed to be history.
  *
  * Self-freezing containers are left untouched rather than descended into. That is
  * what keeps `ResolvedSecrets` intact: it freezes itself in its constructor, keeps
  * its values in a private field, and must never be walked by generic code looking
  * for properties to freeze.
  */
-function deepFreeze<T>(value: T): T {
+export function sealContract<T>(value: T): T {
   if (value === null || typeof value !== "object" || Object.isFrozen(value)) {
     return value;
   }
 
   for (const nested of Object.values(value as Record<string, unknown>)) {
-    deepFreeze(nested);
+    sealContract(nested);
   }
 
   return Object.freeze(value);
@@ -69,11 +75,15 @@ function deepFreeze<T>(value: T): T {
  * and frozen at runtime. Changing a run consequently means building a new request,
  * which keeps every stored `ExecutionMetadata` an accurate record of the attempt
  * it describes.
+ *
+ * Kept as a named function even though it now delegates, because the call site
+ * reads better as "seal this request" than "seal this object" — and because a
+ * request may one day need sealing rules of its own.
  */
 export function sealExecutionRequest(
   request: CypressExecutionRequest,
 ): CypressExecutionRequest {
-  return deepFreeze(request);
+  return sealContract(request);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -99,7 +109,7 @@ export function toExecutionMetadata(
 ): ExecutionMetadata {
   const resolved = request.resolvedEnvironment;
 
-  return deepFreeze({
+  return sealContract({
     contractVersion: EXECUTION_REQUEST_CONTRACT_VERSION,
     executionId: request.executionId,
     requestedAt: request.requestedAt,
@@ -193,7 +203,7 @@ function describeBudget(milliseconds: number): string {
 }
 
 /**
- * Describes a selection without exposing its patterns.
+ * Describes a selection without listing its patterns.
  *
  * Exhaustive over `SpecSelection` with no default branch, so a new selection kind
  * fails to compile here — the payoff the union was chosen for. Only the shape and

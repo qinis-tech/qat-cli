@@ -22,6 +22,10 @@ import type { ResolvedSecrets } from "./secret-values.js";
  * a failed run means the tests executed and some disagreed with reality, while an errored
  * run means they never executed at all. They map to different exit codes, and conflating
  * them produces a signal nobody can trust.
+ *
+ * `Cancelled` is distinct again: the run was stopped on purpose, by a caller or an
+ * operator. Reporting that as `errored` would send someone looking for a fault that does
+ * not exist.
  */
 export const ExecutionStatus = {
   Succeeded: "succeeded",
@@ -32,6 +36,25 @@ export const ExecutionStatus = {
 
 export type ExecutionStatus =
   (typeof ExecutionStatus)[keyof typeof ExecutionStatus];
+
+/**
+ * Every status, in the order a report should present them.
+ *
+ * Ordered as a decision rather than as declaration order: suite verdicts first, then the
+ * two outcomes in which no verdict exists, from the intentional one to the unexplained
+ * one. That is the order a reader scans a run history in.
+ *
+ * Exported for the same reasons as `EXECUTION_MODES` below: guards, help text and
+ * table-driven tests consume this list instead of restating its members, and a status
+ * added to `ExecutionStatus` without being added here is caught by a test that compares
+ * the two lengths.
+ */
+export const EXECUTION_STATUSES = [
+  ExecutionStatus.Succeeded,
+  ExecutionStatus.Failed,
+  ExecutionStatus.Cancelled,
+  ExecutionStatus.Errored,
+] as const satisfies readonly ExecutionStatus[];
 
 /** How a single test ended. */
 export const TestStatus = {
@@ -50,8 +73,8 @@ export type TestStatus = (typeof TestStatus)[keyof typeof TestStatus];
  * must never be reachable from CI, and naming the states makes that explicit at every
  * call site rather than implicit in a `false`.
  *
- * The framework's own spelling for interactive mode (`--headed`, a windowed browser) is an
- * adapter concern: this vocabulary names the intent, not the flag.
+ * The framework's own spelling for interactive mode (`--headed`, a windowed browser) is
+ * an adapter concern: this vocabulary names the intent, not the flag.
  */
 export const ExecutionMode = {
   Headless: "headless",
@@ -129,7 +152,7 @@ export interface ExecutionOptions {
 }
 
 /* -------------------------------------------------------------------------- */
-/* The environment a run targets                                              */
+/* The environment a run targets                                               */
 /* -------------------------------------------------------------------------- */
 
 /**
@@ -270,7 +293,7 @@ export interface ExecutionTotals {
 }
 
 /**
- * Why a run errored before producing test results.
+ * Why a run did not produce a trustworthy verdict.
  *
  * `code` is a plain string, not an application error code, so the domain depends on
  * nothing. Mapping an error onto this shape happens where the error is raised, not where
@@ -292,6 +315,11 @@ export interface ExecutionErrorInfo {
  * and is never persisted, and a stored result still records the environment as an
  * identifier. A secret value belongs in a child process's environment, never in a result
  * file, so the result shape is unchanged by design rather than by omission.
+ *
+ * Note that this is not the only version in play. The execution layer's in-memory attempt
+ * record and its history projection carry their own version, because they describe
+ * different shapes with different lifetimes. A change to how an attempt is explained must
+ * not force a migration of stored result files, and vice versa.
  */
 export const EXECUTION_RESULT_SCHEMA_VERSION = 1;
 
@@ -307,8 +335,25 @@ export interface ExecutionResult {
   readonly schemaVersion: typeof EXECUTION_RESULT_SCHEMA_VERSION;
   readonly executionId: ExecutionId;
   readonly status: ExecutionStatus;
+  /**
+   * When the run started.
+   *
+   * Required, including for a run that never started. In that case both this and
+   * `completedAt` record the instant the attempt was abandoned, `durationMs` is `0`, and
+   * `error.code` explains that nothing ran. The alternative — nullable timestamps — would
+   * make every duration aggregate, sort and window query handle a case that only occurs
+   * when a run fails before it begins.
+   */
   readonly startedAt: IsoTimestamp;
+  /** When the caller stopped waiting. For a timed-out run this is the deadline, not the exit. */
   readonly completedAt: IsoTimestamp;
+  /**
+   * Measured on a monotonic clock, not derived from the two timestamps above.
+   *
+   * A wall clock can step when the host synchronises time or resumes from suspend, so
+   * subtracting the timestamps can produce a negative or wildly wrong duration. `0` is a
+   * real value, meaning the run was too short to measure — it is not a placeholder.
+   */
   readonly durationMs: number;
   /**
    * The environment identifier, not its resolution.
@@ -329,10 +374,24 @@ export interface ExecutionResult {
    * unions in live code.
    */
   readonly framework: string;
+  /**
+   * Framework version, or the sentinel `"unknown"` when it could not be read.
+   *
+   * Required and non-null so every stored record has a comparable value. The in-memory
+   * attempt keeps `null` instead, because "we could not read it" and "it is version
+   * unknown" are different facts and only the first is actionable at run time.
+   */
   readonly frameworkVersion: string;
   readonly tests: readonly TestResult[];
   readonly totals: ExecutionTotals;
   readonly evidence: readonly EvidenceReference[];
-  /** Present only when the run errored before producing test results. */
+  /**
+   * Present exactly when no trustworthy verdict was obtained: `errored` or `cancelled`.
+   *
+   * Absent for `succeeded` and `failed`, whose outcome is the suite's own and whose detail
+   * belongs in `tests`. A cancelled run carries one because "stopped before finishing" is
+   * an execution outcome, not a test result, and a reader should not have to infer it from
+   * the status alone to explain a report.
+   */
   readonly error?: ExecutionErrorInfo;
 }
