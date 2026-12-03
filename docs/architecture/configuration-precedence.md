@@ -15,6 +15,13 @@ deliberate the act the more it should win.** A flag exists for one command. An e
 is set for one machine or one pipeline. A profile applies to one selected environment. A
 configuration file is shared and long-lived. A default is nobody's decision.
 
+Two families of settings use this model. The project's configuration — what the tool inspects, where
+it writes, which target it addresses — walks all five rungs and is the subject of most of this
+document. A _run's_ options — what to execute and how — walk three of them, and the section
+[The execution request](#the-execution-request-uses-the-same-model-with-three-rungs) records which
+three and why. Both are described in full in
+[execution-request.md](execution-request.md).
+
 ## Environment above file, specifically
 
 This is the part people argue about, so it is recorded separately in a decision record.
@@ -42,6 +49,11 @@ Two things it cannot do, both by construction rather than by policy:
   can reinterpret the document or change what the tool drives.
 - **It cannot supply a path.** An environment describes a target and a set of values; where reports
   and evidence are written is a property of the project, not of the target.
+
+It cannot supply a run option either, and that is a third consequence of the same idea: a profile
+describes _where_ a run points, not _how_ it executes. `browser`, `mode` and the timeouts are
+properties of the project or of the invocation, so they live at the root of the file or on the
+command line. See [the execution request](#the-execution-request-uses-the-same-model-with-three-rungs).
 
 ## The bottom rung is written down
 
@@ -72,8 +84,9 @@ target then fails with the field to set.
 | Profile     | `config/resolver/environment.ts`                                                     | After the document is validated, and only for the environment selected |
 | File        | `config/schema` while parsing, then `config/resolver` for anchoring                  | After the bytes are read                                               |
 | Default     | `config/schema` (`OUTPUT_DEFAULTS`) and `config/resolver/defaults.ts`                | Last in precedence — see the paragraph below                           |
+| Run option  | `execution/application/resolve.ts`                                                   | After the configuration is resolved, over a narrow projection of it    |
 
-One honesty note about that last row. Defaults are last **in precedence**, but not always last **in
+One honesty note about that fifth row. Defaults are last **in precedence**, but not always last **in
 time**: the schema fills `output.reports` and `output.evidence` while parsing, so the document that
 reaches the environment overlay already contains defaulted values. That is safe today for a reason
 worth stating so it survives: **no defaulted field is also settable from the environment, and no
@@ -87,6 +100,9 @@ is the note that says so.
 The resolution stage then re-applies the same defaults idempotently at the end. That is not a second
 authority — the values are imported from one constant — it is a guarantee that the last stage to run
 holds the last word on precedence.
+
+The sixth row is the same guarantee one layer further out, over a different set of settings. It is
+described in full below, because the two families share the rule and not the rungs.
 
 ## Empty is not the same as absent
 
@@ -102,6 +118,10 @@ The consequence interacts with the other rungs in a way worth spelling out: an e
 variable does not shadow a profile value, does not shadow a file value, and does not suppress a
 default. `QAT_LOG_LEVEL=` yields the configured level or the built-in one; `QAT_BASE_URL=` yields the
 selected profile's target.
+
+Run options have no environment rung, so this rule reaches them only through `baseUrl`: a blank
+`QAT_BASE_URL` does not shadow the profile's target, and the resolved environment carries the source
+that actually won. See [the execution request](#the-execution-request-uses-the-same-model-with-three-rungs).
 
 ## Validation
 
@@ -128,6 +148,11 @@ and the bypass is never noticed by a test of the file.
 **A requested name is validated before it is looked up.** `Production` is a malformed environment
 name, not an unknown environment: reporting it as unknown sends the reader to check their profiles
 instead of their typing.
+
+Run options follow both rules without restating them. A `--timeout 1s` that parses to `1000` is
+accepted and then refused by the run schema for being too short for its grace window — one answer,
+naming the field, rather than a silent fallback to the configured value. And a flag that is present
+but out of range does not fall through to the file, for the same reason `--log-level chatty` does not.
 
 ## Secrets
 
@@ -161,6 +186,10 @@ One related rule lives in the path layer: a configured value that looks like a U
 than repeated, because userinfo is the one place a path-shaped string routinely carries a credential —
 see [path-resolution.md](path-resolution.md).
 
+Once resolved, secrets cross into the run as the same container rather than as a map. The run contract
+never re-resolves them, never copies them, and never inspects a value; see
+[execution-request.md](execution-request.md) §Environment.
+
 ## One setting through every rung
 
 `baseUrl` is the only setting that can arrive from more than one place, and walking it through the five
@@ -176,6 +205,64 @@ rungs is the shortest way to see the model — including the two rungs that deli
 
 The result carries `baseUrlSource` — `flag`, `environment`, `configuration` or `none` — so "why is it
 talking to staging?" is answerable after the fact rather than re-derived.
+
+That decision ends here. The run receives the resolved target and its `baseUrlSource`, and does not
+consult `QAT_BASE_URL` a second time — a second resolution would let two layers disagree about a
+value both of them can see, and the disagreement would appear as a run pointed at the wrong host
+while every record insisted otherwise.
+
+## The execution request uses the same model, with three rungs
+
+A run's options — mode, browser, what to execute, the budget, retries, artefact capture — are a
+second family. They share the precedence rule and not the rungs:
+
+| Order | Source                 | Why it is here, or not                                                                                                                                                                          |
+| ----- | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1     | Command-line option    | Typed for this invocation. The narrowest act there is                                                                                                                                           |
+| 2     | Resolved configuration | Committed with the project. Applies to every run until somebody changes it                                                                                                                      |
+| 3     | Built-in default       | Nobody's decision, and the documented table is the only place it appears                                                                                                                        |
+| —     | Environment variable   | **No.** The `CYPRESS_` namespace is reserved precisely so the environment cannot restate what the typed options own. One fact, one owner                                                        |
+| —     | Environment profile    | **No.** A profile describes _where_ a run points, not _how_ it executes. Its contribution — the target, the variables, the secret references — arrives as a resolution rather than as an option |
+
+Four rules govern the merge, two of them shared with the family above:
+
+1. **Only omissions are defaulted.** A supplied `0`, `false` or empty list is a decision. The
+   projection from resolved configuration therefore carries `null` for "the file did not supply it"
+   and the real value otherwise — never `undefined`, and never a falsy test.
+2. **Selections are replaced, never merged.** Two sources never contribute half a spec list. The
+   winning source is recorded, so a re-run is reproducible from the record alone.
+3. **Resolved things are carried, not recomputed.** The environment is a finished resolution with a
+   redacting secret container. Copying it into run options would create a second redaction path, and
+   the second one is always the weaker.
+4. **Decisions are owned, not aliased.** A value the resolver chose is copied, so a run cannot end up
+   sharing structure with a module-level default table. Without this, freezing a request would freeze
+   the default for every later request in the process.
+
+Two provenance notes, because the two families answer two different questions and should not share
+one word:
+
+- **`OptionSource`** (`user` / `configuration` / `environment-profile` / `default`) records which
+  layer supplied an _option_. It is a total map over every option key, enforced by the type: a new
+  option cannot be added without every request having to record its origin.
+- **`BaseUrlSource`** (`flag` / `environment` / `configuration` / `none`) records which level supplied
+  the _target_. It travels with the resolved environment, so the run reports it rather than inferring
+  it.
+
+### What each run option may be supplied by
+
+| Run option                               | Flag                | Profile | File      | Default             | Note                                                                                                                                                        |
+| ---------------------------------------- | ------------------- | ------- | --------- | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mode`                                   | `--headed`          | —       | yes       | `headless`          | The flag is a switch, not a value                                                                                                                           |
+| `browser` (`name`, `channel`)            | yes                 | —       | yes       | `electron`          | Electron has no channels; a channel for it is refused rather than launched                                                                                  |
+| What to execute (`specSelection`)        | `--spec`, `--suite` | —       | **no**    | everything          | A run selection, not a project property. A configured default would make "what this project usually runs" and "what this invocation runs" indistinguishable |
+| Configuration file (`cypressConfigFile`) | `--cypress-config`  | —       | detection | **none**            | No default: detection supplies it, and a guessed path is a run against a configuration nobody wrote                                                         |
+| Approved arguments                       | yes                 | —       | yes       | none                | Allow-list only; reserved flags are refused with the option that owns the fact                                                                              |
+| Budget, grace, retries, switches         | yes                 | —       | yes       | the published table | The grace must be shorter than the budget, so a shortened budget shortens it too                                                                            |
+
+The bare flags that would restate one of these — `--spec` as a raw pass-through, `--env`, `--config`,
+`--record`, `--reporter` — are refused by name, with a message pointing at the option that owns the
+fact. Accepting both spellings would give the run two sources for one decision, resolved by whichever
+arrived last.
 
 ## What each rung may supply today
 
@@ -204,6 +291,10 @@ reachable from the file and a default only — never from a flag, the environmen
 because where a project writes is a property of the project, not of the machine invoking it. And
 `baseUrl` is the mirror image: no file-level value and no default, because a target only means
 something once somebody has said which environment they mean.
+
+The run options in the table above follow the same shape, and the reasoning in the previous section is
+the reasoning for every "—" in it: a gap is a decision with a written reason, not a rung waiting to be
+wired.
 
 ## Implementing a new setting
 
@@ -236,3 +327,15 @@ Six things to do alongside it, in the same change:
    test.
 6. **Record which rung answers a bad value.** A flag is answered, an environment variable is skipped,
    a file is refused by the schema. The choice depends on who can fix it.
+
+A _run option_ is the same checklist with three substitutions, and it is worth knowing which:
+
+1. **Add a key to the option list, not a field to a merge.** The provenance map is total over those
+   keys, so the compiler will refuse to build a request that does not record an origin. That is the
+   traceability, and it is cheaper than a test.
+2. **Add a catalogue row to the execution defaults**, with its reason, plus its entry in the list of
+   options that deliberately have no default. The coverage assertion fails otherwise — the same
+   mechanism as step 5 above, one layer out.
+3. **If it can only arrive from one layer, say so in the resolver**, with the reason. A run selection
+   has no file rung and the target has no default; both are one line of code and a paragraph of
+   justification, and the paragraph is the part that stops somebody "helpfully" wiring the rung later.
