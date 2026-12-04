@@ -60,6 +60,52 @@ export interface InstallationInterpretationOptions {
 }
 
 /**
+ * The issues this module is allowed to raise.
+ *
+ * A narrower type than the port's union, on purpose. The planner owns "arguments too large"
+ * and "environment incomplete", and the adapter owns "process unavailable"; if this file's
+ * `blocking()` accepted the whole union it would be able to raise conditions it has no
+ * evidence for, and the hint table below would have to invent wording for three codes that
+ * belong to somebody else.
+ */
+type InstallationIssueCode = Extract<
+  CypressAdapterIssue["code"],
+  | "cypress-not-installed"
+  | "cypress-package-unreadable"
+  | "cypress-version-unreadable"
+  | "cypress-version-unsupported"
+  | "cypress-binary-missing"
+  | "cypress-binary-not-executable"
+>;
+
+/**
+ * What to do about each condition.
+ *
+ * Kept as a table rather than a fourth argument at every call site: a required parameter
+ * can be passed as `""`, and an empty hint satisfies the type while giving the reader
+ * nothing. A lookup indexed by the narrowed code cannot be omitted, and it keeps the six
+ * remedies in one place where a technical writer can find them.
+ *
+ * Every hint is a constant sentence. None interpolates a path, a version or anything else
+ * from the evidence, which is what makes an issue safe to log without a review.
+ */
+const INSTALLATION_HINTS: Readonly<Record<InstallationIssueCode, string>> =
+  Object.freeze({
+    "cypress-not-installed":
+      "Install the project's dependencies from its root, then run this command again.",
+    "cypress-package-unreadable":
+      "Reinstall Cypress so its package manifest is intact; a partially written install cannot be trusted.",
+    "cypress-version-unreadable":
+      "Reinstall Cypress; an installed package that reports no version has a damaged manifest.",
+    "cypress-version-unsupported":
+      "Install a release inside the supported range, or upgrade this tool if the project requires a newer Cypress.",
+    "cypress-binary-missing":
+      "Run the project's install step so Cypress downloads its binary; a package present without a binary means the post-install step has not run.",
+    "cypress-binary-not-executable":
+      "Restore the execute permission on the resolved path, or reinstall the package.",
+  });
+
+/**
  * Builds a blocking issue.
  *
  * Severity is not a parameter because nothing in this file is advisory: every fact it
@@ -67,13 +113,19 @@ export interface InstallationInterpretationOptions {
  * business, where an unusual-but-workable environment belongs.
  */
 function blocking(
-  code: CypressAdapterIssue["code"],
+  code: InstallationIssueCode,
   path: string,
   message: string,
 ): CypressAdapterIssue {
   // Frozen here rather than in the descriptor: the array is frozen at the boundary, so an
   // unfrozen element would be the one remaining way to edit a published decision in place.
-  return Object.freeze({ code, severity: "blocking", path, message });
+  return Object.freeze({
+    code,
+    severity: "blocking",
+    path,
+    message,
+    hint: INSTALLATION_HINTS[code],
+  });
 }
 
 /**

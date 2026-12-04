@@ -32,11 +32,12 @@
  *
  * **Rule tables that encode *what the tool recognises* are exported.** `LEGACY_CONFIG_FILES`, `MISPLACED_CONFIG_FILES`,
  * `DetectionVerdict`, `ConfigurationPlacement`, `SpecsShape`, `REQUIREMENTS`,
- * `CYPRESS_RESOLUTION_DIAGNOSTIC_CODES` and — since this layer gained the question — `PACKAGE_MANAGER_POLICY` describe
- * facts about the tool, not about a scan. A consumer that wants to say "this tool reads `cypress.config.*`, including
- * inside `cypress/`" or "QAT supports npm, pnpm and yarn but only recognises Bun" should reach for the table rather than
- * restate it; a test that wants to prove every requirement has a fixture should iterate the table rather than keep its own
- * copy. The distinction — a lookup versus a rule — is the one worth applying when adding a constant here.
+ * `CYPRESS_RESOLUTION_DIAGNOSTIC_CODES`, `CYPRESS_LAYOUTS`, `CYPRESS_EXECUTABLE_KINDS`, `CYPRESS_SHIM_VARIANTS` and —
+ * since this layer gained the question — `PACKAGE_MANAGER_POLICY` describe facts about the tool, not about a scan. A
+ * consumer that wants to say "this tool reads `cypress.config.*`, including inside `cypress/`" or "QAT supports npm,
+ * pnpm and yarn but only recognises Bun" should reach for the table rather than restate it; a test that wants to prove
+ * every requirement has a fixture, or that every dependency layout is reachable, should iterate the table rather than keep
+ * its own copy. The distinction — a lookup versus a rule — is the one worth applying when adding a constant here.
  *
  * **The contracts are not re-exported.** `ProjectDiagnosis`, `DiagnosticCode`, `DiagnosticSeverity`, the statuses and
  * `hasBlockingErrors` are declared in `core/application/diagnostics.ts`. `ProjectAssessment`, `QatOperation`,
@@ -62,6 +63,11 @@
  * unrelated shapes. Only the detection engine's is re-exported here, because that is the one a consumer annotates; the
  * resolver's is reachable as `CypressResolution["layout"]` and is deliberately left out rather than aliased into
  * something like `CypressDependencyLayout`, which would invent a third name for a concept nobody has needed to name yet.
+ *
+ * The same discipline applies to the word "executable". `CypressExecutable` here means *which file inside the installed
+ * package is the CLI* — a filesystem fact this layer owns. Whether that file is interpreted by a runtime or executed
+ * directly is a launch decision owned by the execution layer, and its type lives there. Neither name is imported into the
+ * other's module, and neither barrel re-exports the other's.
  */
 
 /**
@@ -185,25 +191,47 @@ export {
  * the codes live in a union and a test that wants to prove each one is reachable iterates the list. A second list of
  * literals here would be the copy that goes stale.
  *
+ * **The rule tables are exported**, by the criterion stated at the top of this file: `CYPRESS_LAYOUTS` names every
+ * dependency layout this layer can report, `CYPRESS_EXECUTABLE_KINDS` distinguishes a package-manager shim from a
+ * declared entry point, and `CYPRESS_SHIM_VARIANTS` names the platform suffixes a shim may carry. A Windows test that
+ * wants to prove each variant is reachable should iterate the list; a report that wants to say "a batch shim, not a
+ * binary" should read the kind rather than compare strings.
+ *
+ * **The host's own shapes are exported with the host.** `CypressResolutionHost` exists so a caller can supply one, and a
+ * caller who *implements* one has to say what it returns: `CypressJsonRead` because absence and corruption are different
+ * answers, and `CypressHostStat` with `CypressHostStatKind` because a fake has to describe a file, a directory, a symlink
+ * and the executable bit — and, since executable resolution moved here, a size. Without these three, the only way to
+ * build a host is to import the module directly, which is the route this barrel exists to be.
+ *
  * **The walk is not exported.** `discoverCandidates`, `buildResolutionContext`, `interpretInstallation`,
  * `resolveExecutable`, `selectCandidate`, `isPathInside` and `MAX_ANCESTOR_DEPTH` describe how a search is performed. A
  * caller that needs one of them is writing a second resolver, and the answer to that is a new function in the module, not
  * a wider surface here.
  *
- * `CypressResolutionHost` is exported because `DetectionOptions` accepts an injected host; without the type, a caller
- * cannot supply one without importing the module directly, which is the route this barrel exists to be.
+ * **Launch strategy is not here either.** `CypressExecutable` answers "which file is the CLI"; whether that file is
+ * interpreted by a runtime or executed through the platform shim is an execution-layer decision with its own port and its
+ * own policy. Keeping the two apart is what stops a resolution result from silently acquiring an opinion about how it will
+ * be started.
  */
 export {
   blockingCypressDiagnostics,
   createCypressResolver,
   createNodeCypressResolutionHost,
+  CYPRESS_EXECUTABLE_KINDS,
+  CYPRESS_LAYOUTS,
   CYPRESS_RESOLUTION_DIAGNOSTIC_CODES,
+  CYPRESS_SHIM_VARIANTS,
   describeCypressResolution,
   isCypressResolved,
   resolveCypressInstallation,
   type CypressCompatibilityPolicy,
   type CypressDiagnosticSeverity,
   type CypressExecutable,
+  type CypressExecutableKind,
+  type CypressHostStat,
+  type CypressHostStatKind,
+  type CypressJsonRead,
+  type CypressLayout as CypressDependencyLayout,
   type CypressPackageCandidate,
   type CypressResolution,
   type CypressResolutionDependencies,
@@ -212,6 +240,7 @@ export {
   type CypressResolutionHost,
   type CypressResolver,
   type CypressResolverOptions,
+  type CypressShimVariant,
 } from "./cypress-resolution/index.js";
 
 /**

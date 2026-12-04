@@ -27,6 +27,11 @@
  * `core/domain/primitives.ts`, process and output facts from the attempt record,
  * failure wording from `domain/failure.ts`, and the request itself from
  * `domain/contracts.ts`. Only genuinely Cypress-specific shapes live here.
+ *
+ * Paths are the one exception, and stay `string`. The `AbsolutePath` alias is owned by
+ * the project resolution module, and importing it here would point a contract at a layer
+ * that sits beneath it — the dependency would run the wrong way to save a type alias that
+ * is itself just `string`. The meaning is carried in the field docs instead.
  */
 import type { CypressExecutionRequest } from "../domain/contracts.js";
 import { assertNever } from "../domain/contracts.js";
@@ -67,17 +72,25 @@ export interface CypressInstallationEvidence {
  * moving between them is not asked to learn a second convention. Failure codes
  * are spelled differently on purpose: they are identity constants owned by the
  * failure catalogue, and the mapping below is the only bridge between the two.
+ *
+ * Kept as a runtime list as well as a union so a test can assert that every code is
+ * reachable — a code that no test can produce is either dead or untested, and both are
+ * worse than one fewer code.
  */
+export const CYPRESS_ADAPTER_ISSUE_CODES = [
+  "cypress-not-installed",
+  "cypress-package-unreadable",
+  "cypress-version-unreadable",
+  "cypress-version-unsupported",
+  "cypress-binary-missing",
+  "cypress-binary-not-executable",
+  "cypress-arguments-too-large",
+  "cypress-environment-incomplete",
+  "cypress-process-unavailable",
+] as const;
+
 export type CypressAdapterIssueCode =
-  | "cypress-not-installed"
-  | "cypress-package-unreadable"
-  | "cypress-version-unreadable"
-  | "cypress-version-unsupported"
-  | "cypress-binary-missing"
-  | "cypress-binary-not-executable"
-  | "cypress-arguments-too-large"
-  | "cypress-environment-incomplete"
-  | "cypress-process-unavailable";
+  (typeof CYPRESS_ADAPTER_ISSUE_CODES)[number];
 
 /**
  * `blocking` prevents a launch; `advisory` is recorded and ignored.
@@ -94,12 +107,18 @@ export type CypressAdapterIssueSeverity = "blocking" | "advisory";
  * (`installation.executable`), so a reader is pointed at the exact subject of the
  * complaint. Messages are assembled from constants and field names only, which is
  * what makes an issue always safe to log.
+ *
+ * `hint` is not decoration. Every other diagnostic in this codebase carries one — the
+ * resolution diagnostics and the failure catalogue both do — because a reader who is told
+ * what is wrong but not what to do next will file a ticket instead of fixing it. The hint
+ * is a constant string, so it is as safe to log as the message.
  */
 export interface CypressAdapterIssue {
   readonly code: CypressAdapterIssueCode;
   readonly severity: CypressAdapterIssueSeverity;
   readonly path: string;
   readonly message: string;
+  readonly hint: string;
 }
 
 /**
@@ -113,9 +132,17 @@ export interface CypressAdapterIssue {
 export interface CypressInstallation {
   readonly framework: FrameworkIdentity;
   readonly detected: boolean;
+  /** Absolute path to the CLI, when one was resolved. */
   readonly executable: string | null;
   readonly source: "project" | "unknown";
   readonly issues: readonly CypressAdapterIssue[];
+}
+
+/** Every blocking issue, in the order the adapter produced them. */
+export function blockingCypressIssues(
+  issues: readonly CypressAdapterIssue[],
+): readonly CypressAdapterIssue[] {
+  return issues.filter((issue) => issue.severity === "blocking");
 }
 
 /**
@@ -130,7 +157,7 @@ export function isCypressInstallationUsable(
   return (
     installation.detected &&
     installation.executable !== null &&
-    !installation.issues.some((issue) => issue.severity === "blocking")
+    blockingCypressIssues(installation.issues).length === 0
   );
 }
 
@@ -209,12 +236,16 @@ export type CypressPlanOutcome =
  * `memory` keeps only size and digest. Neither path copies captured text into the
  * attempt record, which is what keeps a row small enough to store and safe enough
  * to share.
+ *
+ * A union rather than `{ mode; outputDirectory: string | null }`, because the nullable
+ * form makes two illegal states representable: a file capture with nowhere to write, and a
+ * memory capture that names a directory it will never use. Both would need a check at the
+ * point of use, and the first one would eventually be missing — the failure being a run
+ * that dies mid-suite rather than one that refuses to start.
  */
-export interface CypressCaptureOptions {
-  readonly mode: "memory" | "file";
-  /** Absolute; required when `mode` is `file`, ignored otherwise. */
-  readonly outputDirectory: string | null;
-}
+export type CypressCaptureOptions =
+  | { readonly mode: "memory" }
+  | { readonly mode: "file"; readonly outputDirectory: string };
 
 /**
  * Everything `run` needs.
@@ -312,6 +343,13 @@ export interface CypressAdapter {
  * so if the catalogue's spelling ever changes, exactly one switch changes with it.
  * Exhaustive by construction: a new issue code is a compile error here until it is
  * given a failure code, which stops untranslatable reasons from reaching reports.
+ *
+ * The split is between "there is nothing to launch" and "launching was attempted and
+ * refused". A missing or unusable executable is the former and has a specific code of its
+ * own; an unsupported version, an oversized argument vector or an incomplete environment
+ * are refusals decided before any process exists, so they map to the code that says
+ * exactly that rather than to `PROCESS_SPAWN_FAILED`, which would claim a spawn that never
+ * happened.
  */
 export function failureCodeForAdapterIssue(
   issue: CypressAdapterIssue,
@@ -329,7 +367,7 @@ export function failureCodeForAdapterIssue(
     case "cypress-version-unsupported":
     case "cypress-arguments-too-large":
     case "cypress-environment-incomplete":
-      return "PROCESS_SPAWN_FAILED";
+      return "EXECUTION_NOT_STARTED";
 
     case "cypress-process-unavailable":
       return "SPAWN_DENIED";

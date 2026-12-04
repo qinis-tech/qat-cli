@@ -9,15 +9,16 @@
  * - **No shell, ever.** Arguments are an array and there is no option to change that. A toggle that
  *   enables shell interpolation is a toggle that eventually gets enabled for a reason that sounded
  *   good at the time.
- * - **Standard input is closed.** A child that decides to prompt cannot block a run waiting for an
- *   answer that will never come.
+ * - **Standard input is closed, explicitly.** An empty pipe is written and ended immediately, so the
+ *   child sees EOF on every platform. Handing the child `/dev/null` and hoping it reports end-of-file
+ *   is a bet on a runtime detail; ending a pipe is a fact.
  * - **Timeout and cancellation send the termination signal, then force-kill.** A polite signal and
  *   hope is not a lifecycle. The child gets five seconds, then it is killed.
  * - **The environment is inherited and merged**, never replaced, and never described anywhere.
  * - **A non-zero exit is returned**, not thrown.
  */
 import { constants } from "node:fs";
-import { access } from "node:fs/promises";
+import { access, stat } from "node:fs/promises";
 import { delimiter, join, resolve } from "node:path";
 
 import { execa } from "execa";
@@ -44,21 +45,37 @@ const DEFAULT_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
  */
 const FORCE_KILL_AFTER_MS = 5_000;
 
+/** The environment a child will actually receive, for the checks that have to agree with it. */
+type ProcessEnvironment = Readonly<Record<string, string>> | undefined;
+
 /**
  * Extensions Windows appends when resolving a bare command name.
  *
  * Without them, a bare `cypress` is reported missing on Windows even though `cypress.cmd` is
  * present — the single most likely way this check could produce a false negative.
+ *
+ * The caller's environment is consulted first. Reading `process.env` here while the child receives
+ * an override would check one search path and spawn another, and the disagreement would surface as
+ * "not found" for a command the child could have run.
  */
-function windowsExtensions(): readonly string[] {
+function windowsExtensions(environment: ProcessEnvironment): readonly string[] {
   if (process.platform !== "win32") return [""];
 
-  const pathext = process.env["PATHEXT"] ?? ".COM;.EXE;.BAT;.CMD";
+  const pathext =
+    environment?.["PATHEXT"] ?? process.env["PATHEXT"] ?? ".COM;.EXE;.BAT;.CMD";
 
   return [
     "",
     ...pathext.split(";").filter((extension) => extension.length > 0),
   ];
+}
+
+/** True when a filesystem probe succeeds. */
+async function can(path: string, mode: number): Promise<boolean> {
+  return access(path, mode).then(
+    () => true,
+    () => false,
+  );
 }
 
 /**
@@ -72,6 +89,11 @@ function windowsExtensions(): readonly string[] {
  * Resolving first also separates the three outcomes the spawn error collapses together: found and
  * runnable, found and not runnable, and not found at all.
  *
+ * File-ness is checked, not just accessibility. On POSIX, `access(X_OK)` succeeds for a directory
+ * the user can traverse, and on Windows the execute bit does not exist at all — so a directory named
+ * like the command would pass a permission-only check and then fail at spawn, which is the late,
+ * poorly-worded failure this function exists to replace.
+ *
  * Known limit: if a `PATH` directory cannot be searched, every candidate inside it looks absent and
  * the answer is "not found" rather than an environment error. Reporting that accurately would mean
  * walking `PATH` with per-entry error reporting, which is more machinery than the case justifies.
@@ -79,49 +101,50 @@ function windowsExtensions(): readonly string[] {
 async function assertExecutable(
   executable: string,
   cwd: string | undefined,
+  environment: ProcessEnvironment,
 ): Promise<void> {
   const isPath = executable.includes("/") || executable.includes("\\");
 
-  const directories = (process.env["PATH"] ?? "")
+  const directories = (environment?.["PATH"] ?? process.env["PATH"] ?? "")
     .split(delimiter)
     .filter((entry) => entry.length > 0);
 
   const candidates = isPath
     ? [resolve(cwd ?? process.cwd(), executable)]
-    : windowsExtensions().flatMap((extension) =>
+    : windowsExtensions(environment).flatMap((extension) =>
         directories.map((directory) =>
           join(directory, `${executable}${extension}`),
         ),
       );
 
-  let foundButNotExecutable: string | undefined;
+  let foundButNotRunnable: string | undefined;
 
   for (const candidate of candidates) {
-    const exists = await access(candidate, constants.F_OK).then(
-      () => true,
-      () => false,
-    );
+    const info = await stat(candidate).catch(() => null);
+    if (info === null) continue;
 
-    if (!exists) continue;
+    if (!info.isFile()) {
+      // A directory, socket or device sharing the command's name. Recorded rather than skipped: the
+      // reader needs to know something is there and is the wrong kind of thing.
+      foundButNotRunnable ??= candidate;
+      continue;
+    }
 
-    const runnable = await access(candidate, constants.X_OK).then(
-      () => true,
-      () => false,
-    );
+    // Windows has no execute bit; a regular file is as runnable as the check can establish.
+    if (process.platform === "win32" || (await can(candidate, constants.X_OK)))
+      return;
 
-    if (runnable) return;
-
-    foundButNotExecutable ??= candidate;
+    foundButNotRunnable ??= candidate;
   }
 
   const context = { executable, ...(cwd === undefined ? {} : { cwd }) };
 
-  if (foundButNotExecutable !== undefined) {
+  if (foundButNotRunnable !== undefined) {
     throw new ProcessExecutionError(
       ErrorCode.processFailure,
       `${executable} is not executable.`,
       {
-        context: { ...context, path: foundButNotExecutable },
+        context: { ...context, path: foundButNotRunnable },
         remediation: "Check the file permissions.",
       },
     );
@@ -155,8 +178,9 @@ export async function runProcess(
   const startedAt = performance.now();
 
   // Answered here rather than inferred from a spawn failure afterwards, because the failure's errno
-  // varies by environment and "not installed" is the case where a wrong answer costs the most.
-  await assertExecutable(request.executable, request.cwd);
+  // varies by environment and "not installed" is the case where a wrong answer costs the most. The
+  // same environment the child will receive is passed in, so the two cannot disagree.
+  await assertExecutable(request.executable, request.cwd, request.env);
 
   const subprocess = execa(request.executable, args, {
     // execa merges `env` over `process.env`, which is the contract: a child needs `PATH` and
@@ -166,7 +190,10 @@ export async function runProcess(
     ...(request.timeoutMs === undefined ? {} : { timeout: request.timeoutMs }),
     ...(request.signal === undefined ? {} : { cancelSignal: request.signal }),
 
-    stdin: "ignore",
+    // A pipe that is ended immediately below. `ignore` would hand the child `/dev/null`, and whether
+    // a Node child emits `'end'` on a character device is a platform detail this call must not
+    // depend on: a test that reads standard input hung for the full timeout under that mapping.
+    stdin: "pipe",
     stdout: stdoutMode === ProcessOutput.Discard ? "ignore" : "pipe",
     stderr: stderrMode === ProcessOutput.Discard ? "ignore" : "pipe",
 
@@ -183,6 +210,10 @@ export async function runProcess(
     // Preserve output byte-for-byte: trimming a trailing newline changes what a parser sees.
     stripFinalNewline: false,
   });
+
+  // End-of-input, stated rather than implied. The optional call covers the shape where execa hands
+  // back no stdin stream at all; a child then sees EOF from the closed descriptor anyway.
+  subprocess.stdin?.end();
 
   // Forwarded output goes to standard error. A child's output is diagnostic input, not the result
   // of the command the user ran.

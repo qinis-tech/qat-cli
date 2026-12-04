@@ -237,11 +237,30 @@ export function throwingInvoker(message = "spawn failed"): {
 /* Run input and adapter                                                       */
 /* -------------------------------------------------------------------------- */
 
-/** Retain output in memory and reference it; the cheap default for a unit test. */
+/**
+ * The shapes a caller may ask for when choosing a capture policy.
+ *
+ * Written out rather than `Partial<CypressCaptureOptions>`, because a partial of that union is
+ * `{ mode?: "memory" } | { mode?: "file"; outputDirectory?: string }` — and the second member is
+ * precisely the state the union exists to prevent: a file capture with nowhere to write. Narrowing
+ * here keeps the illegal combination unrepresentable in the fixture as well as in the product.
+ */
+type CaptureOverrides =
+  | { readonly mode?: "memory" }
+  | { readonly mode: "file"; readonly outputDirectory: string };
+
+/**
+ * Retain output in memory and reference it; the cheap default for a unit test.
+ *
+ * Returns a fresh object rather than one with unused fields set to `null`: the memory branch has no
+ * directory to name, and a `null` there is a value the contract now says cannot exist.
+ */
 export function captureOptions(
-  overrides: Partial<CypressCaptureOptions> = {},
+  overrides: CaptureOverrides = {},
 ): CypressCaptureOptions {
-  return { mode: "memory", outputDirectory: null, ...overrides };
+  return overrides.mode === "file"
+    ? { mode: "file", outputDirectory: overrides.outputDirectory }
+    : { mode: "memory" };
 }
 
 /** A first attempt with no predecessor, which is what most tests describe. */
@@ -324,14 +343,20 @@ export function makeAdapter(
  * The code is a parameter rather than a default because an assertion about *which* reason was
  * reported is the point of most refusal tests; a fixture that always said "not installed" would
  * quietly make them all pass.
+ *
+ * The hint has a usable default and stays overridable. It is required by the contract, and a fixture
+ * that supplied `""` would satisfy the type while giving a reader nothing — the failure mode the
+ * field was added to prevent.
  */
 export function blockingIssue(
   code: CypressAdapterIssue["code"] = "cypress-binary-missing",
+  hint = "Reinstall Cypress so its executable is present, then run the command again.",
 ): CypressAdapterIssue {
   return {
     code,
     severity: "blocking",
     path: "installation.executable",
     message: "Cypress is installed but its executable could not be resolved.",
+    hint,
   };
 }

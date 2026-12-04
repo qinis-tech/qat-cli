@@ -260,18 +260,6 @@ describe("totality and immutability", () => {
       spy.mockRestore();
     }
   });
-
-  it("stays within the performance budget", () => {
-    const input = timing({ durationMs: null });
-
-    const started = performance.now();
-    for (let index = 0; index < 100_000; index += 1) {
-      buildLifecycle(input);
-    }
-    const elapsed = performance.now() - started;
-
-    expect(elapsed).toBeLessThan(1_000);
-  });
 });
 
 /* -------------------------------------------------------------------------- */

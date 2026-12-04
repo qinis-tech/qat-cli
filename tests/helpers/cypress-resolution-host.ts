@@ -21,6 +21,11 @@
  *    Skipping that step makes every manifest arrive at the version reader as a string, so every
  *    package reports an unknown version — and a suite full of `null` versions still passes,
  *    because it agrees with itself.
+ *
+ * A fifth property was added when entry validation began reading a file's *size* and a bounded
+ * *header*: **a size is derived from content, never written by hand.** A fixture that stated a size
+ * could disagree with the content beside it, and the test would then be asserting the fixture rather
+ * than the code.
  */
 import { join, normalize } from "node:path";
 
@@ -92,16 +97,37 @@ export interface FakeHostCalls {
   readonly readJson: string[];
   readonly stat: string[];
   readonly realPath: string[];
+  readonly readHead: string[];
   readonly findOnPath: string[];
 }
+
+/**
+ * Size reported for a path whose content the fixture does not model.
+ *
+ * One kilobyte: large enough that a size floor does not refuse a file that plainly exists, small
+ * enough to read as synthetic. A fixture that cares about a size puts the content in `files`,
+ * where the number is derived and cannot contradict what it wrote.
+ */
+const UNMODELLED_SIZE = 1024;
 
 /** Joins path segments, so expectations stay platform-correct without string literals. */
 export function at(...segments: readonly string[]): string {
   return join(...segments);
 }
 
+/**
+ * Canonicalises a path for map lookup.
+ *
+ * Strips a trailing separator, because `normalize` preserves one: `/a/b/` and `/a/b` are one
+ * directory, and a fixture keyed by the first must be found by a lookup of the second.
+ */
 function key(path: string): string {
-  return normalize(path);
+  const normalised = normalize(path);
+  const trailing = normalised.endsWith("/") || normalised.endsWith("\\");
+
+  return normalised.length > 1 && trailing
+    ? normalised.slice(0, -1)
+    : normalised;
 }
 
 /** Parses file content the way the real host does, mapping a failure onto the read result. */
@@ -117,11 +143,30 @@ function parseContent(content: string): CypressJsonRead {
 }
 
 /**
+ * The text a fixture would put on disk for an entry.
+ *
+ * `null` for the unreadable marker, which models a file that exists but whose bytes cannot be
+ * obtained — the one case where a size and a content genuinely differ.
+ */
+function textOf(entry: FakeManifest): string | null {
+  if (entry === UNREADABLE) return null;
+  return typeof entry === "string" ? entry : JSON.stringify(entry);
+}
+
+function byteLength(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+/**
  * Builds a host over a literal tree.
  *
  * `platform` is a parameter rather than the ambient value for the reason the resolver's own
  * containment check accepts one: the Windows branch of a case-insensitive comparison and the
  * Windows branch of shim resolution are otherwise only testable on Windows.
+ *
+ * `tree` has no default. A bare `{}` in the parameter list says nothing about which collection is
+ * meant to be empty, and it is the one place a reader would have to consult `FakeTree` to interpret
+ * a literal. Call sites state the shape they mean.
  *
  * Nothing is `async`: none of these operations awaits anything, and a method that returns a
  * resolved promise says so more accurately than a method that is declared asynchronous and
@@ -129,7 +174,7 @@ function parseContent(content: string): CypressJsonRead {
  */
 export function fakeHost(
   workspaceRoot: string,
-  tree: FakeTree = {},
+  tree: FakeTree,
   platform: NodeJS.Platform = "linux",
 ): { readonly host: CypressResolutionHost; readonly calls: FakeHostCalls } {
   const files = new Map<string, FakeManifest>(
@@ -152,6 +197,7 @@ export function fakeHost(
     readJson: [],
     stat: [],
     realPath: [],
+    readHead: [],
     findOnPath: [],
   };
 
@@ -180,14 +226,47 @@ export function fakeHost(
     stat(path): Promise<CypressHostStat | null> {
       calls.stat.push(path);
       const normalised = key(path);
-      if (executables.has(normalised))
-        return Promise.resolve({ kind: "file", executable: true });
-      if (directories.has(normalised))
-        return Promise.resolve({ kind: "directory", executable: false });
-      if (files.has(normalised))
-        return Promise.resolve({ kind: "file", executable: false });
-      if (realPaths.has(normalised))
-        return Promise.resolve({ kind: "symlink", executable: false });
+
+      const entry = files.get(normalised);
+      if (entry !== undefined) {
+        const text = textOf(entry);
+        return Promise.resolve({
+          kind: "file",
+          executable: executables.has(normalised),
+          // Derived from the content the fixture wrote, except for the unreadable marker, which
+          // models a file whose bytes exist but cannot be obtained.
+          size: text === null ? UNMODELLED_SIZE : byteLength(text),
+        });
+      }
+
+      if (executables.has(normalised)) {
+        return Promise.resolve({
+          kind: "file",
+          executable: true,
+          size: UNMODELLED_SIZE,
+        });
+      }
+
+      if (directories.has(normalised)) {
+        // A directory's byte count is an implementation detail of the filesystem, not a fact any
+        // caller of this host should reason about.
+        return Promise.resolve({
+          kind: "directory",
+          executable: false,
+          size: 0,
+        });
+      }
+
+      if (realPaths.has(normalised)) {
+        // Reported as not executable, exactly as before: the real host follows the link to answer
+        // that question, and a fixture that needs the answer lists the target in `executables`.
+        return Promise.resolve({
+          kind: "symlink",
+          executable: false,
+          size: UNMODELLED_SIZE,
+        });
+      }
+
       return Promise.resolve(null);
     },
 
@@ -196,6 +275,25 @@ export function fakeHost(
       // A path with no recorded target resolves to itself, which is what a real filesystem
       // does for anything that is not a link.
       return Promise.resolve(realPaths.get(key(path)) ?? path);
+    },
+
+    readHead(path, maxBytes): Promise<string | null> {
+      calls.readHead.push(path);
+
+      // One hop, which is what the real host does at the file-descriptor level: opening a link
+      // reads the file it points at.
+      const target = realPaths.get(key(path)) ?? path;
+      const entry = files.get(key(target));
+
+      // No modelled content means there are no bytes to inspect — an executables-only path, a
+      // directory, or a path that does not exist. `null` is the honest answer, and the validator
+      // reports it as unreadable rather than inventing a header.
+      if (entry === undefined) return Promise.resolve(null);
+
+      const text = textOf(entry);
+      if (text === null) return Promise.resolve(null);
+
+      return Promise.resolve(text.slice(0, Math.max(0, maxBytes)));
     },
 
     findOnPath(executable): Promise<string | null> {

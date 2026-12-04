@@ -11,7 +11,10 @@
  */
 import { describe, expect, it } from "vitest";
 
-import { firstAttempt } from "../../../helpers/cypress-adapter.js";
+import {
+  blockingIssue,
+  firstAttempt,
+} from "../../../helpers/cypress-adapter.js";
 
 import type { ExecutionOptions } from "~/core/domain/execution.js";
 import { ResolvedSecrets } from "~/core/domain/secret-values.js";
@@ -93,21 +96,20 @@ function failure(
   };
 }
 
-/** A refusal carrying one blocking issue, as a caller would have received it. */
+/**
+ * A refusal carrying one blocking issue, as a caller would have received it.
+ *
+ * The issue comes from the shared helper rather than being written here. A hand-built literal is
+ * how this fixture fell behind the contract once already: when `CypressAdapterIssue` gained a
+ * required `hint`, the literal stopped compiling while the helper kept working, and the fix belongs
+ * in the helper rather than in every fixture that remembered the shape at the time it was written.
+ */
 function refusal(overrides: Partial<CypressRefusal> = {}): CypressRefusal {
   return {
     kind: "refused",
     failure: failure(),
     frameworkVersion: "13.6.0",
-    issues: [
-      {
-        code: "cypress-binary-missing",
-        severity: "blocking",
-        path: "installation.executable",
-        message:
-          "Cypress is installed but its executable could not be resolved.",
-      },
-    ],
+    issues: [blockingIssue("cypress-binary-missing")],
     ...overrides,
   };
 }
@@ -217,6 +219,16 @@ describe("a refusal recorded as an attempt", () => {
       name: "ProcessExecutionError",
       code: "ENOENT",
     });
+  });
+
+  it("carries a hint with the failure, because a stored code alone is not actionable", () => {
+    const attempt = attemptOf();
+
+    // The hint comes from the catalogue, so a row rendered months later has a remedy beside it
+    // without anyone reconstructing one — and without a path or an argument being stored to make
+    // the sentence concrete.
+    expect(attempt.failure?.hint).not.toBeNull();
+    expect(attempt.failure?.hint).not.toBe("");
   });
 
   it("carries the retry position it was given", () => {

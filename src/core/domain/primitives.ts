@@ -59,3 +59,26 @@ export type EvidenceId = string;
  * path or a filename without being checked.
  */
 export type EnvironmentId = string;
+
+/**
+ * Absolute filesystem path, normalised by whoever resolves it.
+ *
+ * A representation primitive, like the timestamps above: it names a value that
+ * crosses module boundaries so no module has to invent its own spelling of it. It
+ * implies no capability — nothing here may read, write or stat a path.
+ *
+ * Deliberately *absolute*: a relative path is only meaningful next to a working
+ * directory, and the working directory changes between the caller, the tool and the
+ * spawned process. Resolving once, at the boundary, removes that whole class of bug.
+ *
+ * Deliberately *not* branded, unlike a stricter codebase might prefer: every path
+ * producer in this tool is a `node:path` call, and branding would force a cast at
+ * each one without catching anything a single `path.isAbsolute` check at the boundary
+ * does not already catch. If that changes, brand it here and every consumer breaks
+ * loudly, which is the right way to find them.
+ *
+ * Platform note for consumers: this is *not* necessarily POSIX. On Windows it is
+ * `C:\…`. Never test a path with `startsWith('/')` — use `path.isAbsolute` and
+ * `path.resolve`.
+ */
+export type AbsolutePath = string;
