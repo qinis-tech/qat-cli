@@ -73,13 +73,25 @@ export {
 // legitimate intermediate state for a gatherer that reports what it saw before
 // deciding what it means. `DetectionVerdict` is a const object as well as a type, so a
 // consumer can switch on members instead of on string literals that drift.
+//
+// `DetectionInstallation` and `DetectionPackageEvidence` are exported because they are
+// *fields* of the evidence: a consumer that reads `installation.found` or narrows on
+// `packages.declaration` has to be able to name those shapes, and neither is the same
+// thing as the resolver's or the discovery module's own types.
+//
+// `installationSourceOf` is deliberately *not* here. It translates a snapshot into the
+// domain's vocabulary, and its two consumers — the diagnosis and discovery — are both
+// inside `src/project/**`, where the sibling rule applies: import
+// `./installation.js` directly rather than routing through this file.
 export {
   DetectionVerdict,
   type CypressDetection,
   type CypressLayout,
   type DetectedProject,
   type DetectionEvidence,
+  type DetectionInstallation,
   type DetectionOptions,
+  type DetectionPackageEvidence,
   type UndetectedProject,
 } from "./contracts.js";
 

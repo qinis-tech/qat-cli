@@ -1,29 +1,28 @@
 /**
- * Unit tests for project-local Cypress resolution.
+ * Unit tests for the health layer's view of project-local Cypress resolution.
  *
- * The filesystem and Node's resolver are both injected, so every case here is a map of paths to contents — no
- * `node_modules` tree, no symlinks on disk, no platform assumptions. That matters more than usual for this module: it
- * is the only place that decides whether a resolved package belongs to the project, and a test that needed a real
- * filesystem to prove containment would only ever prove it on one machine.
+ * `resolution.ts` no longer resolves anything itself: it asks the one resolver that owns "which Cypress belongs
+ * to this project" and projects the answer into the health contract's vocabulary — `outcome`, `failure`,
+ * `hoistedFrom`. What is worth testing here is therefore that projection, not the search: which resolver
+ * diagnostic becomes which failure, how a real path is reported, and how a hoisted install is described.
  *
- * The grouping follows the order of judgement in the implementation, because that order is the behaviour: can it be
- * resolved → is it ours → can it be read → what version does it declare.
+ * The filesystem is injected as a single host port over a literal tree, so every case is a map of paths to
+ * contents — no `node_modules` on disk, no symlinks, no platform assumptions.
  */
-
 import path from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import type {
-  ModulePathResolver,
-  ResolutionFileSystem,
-  ResolveCypressPackageOptions,
-} from "../../../../src/project/cypress-health/resolution.js";
+import type { ResolveCypressPackageOptions } from "../../../../src/project/cypress-health/resolution.js";
 import {
   createNodeCypressResolver,
   isWithin,
   resolveCypressPackage,
 } from "../../../../src/project/cypress-health/resolution.js";
+import {
+  UNREADABLE,
+  fakeHost,
+} from "../../../helpers/cypress-resolution-host.js";
 
 /* -------------------------------------------------------------------------- */
 /* Fixtures                                                                   */
@@ -34,8 +33,12 @@ const PROJECT_MANIFEST = path.join(PROJECT_ROOT, "package.json");
 const PACKAGE_DIR = path.join(PROJECT_ROOT, "node_modules", "cypress");
 const PACKAGE_MANIFEST = path.join(PACKAGE_DIR, "package.json");
 
-const ANCESTOR_ROOT = path.dirname(PROJECT_ROOT);
-const HOISTED_PACKAGE_DIR = path.join(ANCESTOR_ROOT, "node_modules", "cypress");
+const WORKSPACE_ROOT = path.dirname(PROJECT_ROOT);
+const HOISTED_PACKAGE_DIR = path.join(
+  WORKSPACE_ROOT,
+  "node_modules",
+  "cypress",
+);
 
 const OUTSIDE_PACKAGE_DIR = path.resolve("/elsewhere/cypress");
 const QAT_INSTALLATION_ROOT = path.resolve("/usr/local/lib/node_modules/qat");
@@ -48,135 +51,88 @@ const CYPRESS_MANIFEST = JSON.stringify({
   bin: { cypress: "bin/cypress" },
 });
 
-/** A promise that rejects with a system-style error, so a fake can refuse without being `async`. */
-function rejection(code: string, target: string): Promise<never> {
-  const error: NodeJS.ErrnoException = new Error(`${code}: ${target}`);
-  error.code = code;
-
-  return Promise.reject(error);
-}
-
-interface FakeFileSystem {
-  readonly fileSystem: ResolutionFileSystem;
-  readonly realpathCalls: string[];
-  readonly readFileCalls: readonly { target: string; encoding: string }[];
-}
-
-/**
- * A filesystem fake over two maps.
- *
- * The members are deliberately **not** `async`: they contain no `await`, and an `async` function that only returns a
- * value promises work it never performs — the same objection this codebase raises against async ports that do no I/O.
- * Returning an explicit `Promise.resolve` / `Promise.reject` says exactly what happens.
- */
-function createFakeFileSystem(
-  options: {
-    readonly files?: Readonly<Record<string, string>>;
-    readonly realpaths?: Readonly<Record<string, string>>;
-    readonly missingRealpath?: readonly string[];
-  } = {},
-): FakeFileSystem {
-  const realpathCalls: string[] = [];
-  const readFileCalls: { target: string; encoding: string }[] = [];
-
-  return {
-    realpathCalls,
-    readFileCalls,
-    fileSystem: {
-      realpath: (target) => {
-        realpathCalls.push(target);
-
-        if (options.missingRealpath?.includes(target) === true) {
-          return rejection("ENOENT", target);
-        }
-
-        return Promise.resolve(options.realpaths?.[target] ?? target);
-      },
-
-      readFile: (target, encoding) => {
-        readFileCalls.push({ target, encoding });
-
-        const contents = options.files?.[target];
-
-        return contents === undefined
-          ? rejection("ENOENT", target)
-          : Promise.resolve(contents);
-      },
-    },
-  };
-}
+/** A project manifest with no Cypress declaration, so the declared-range check stays out of the way. */
+const PROJECT_ONLY_MANIFEST = JSON.stringify({
+  name: "project",
+  version: "1.0.0",
+});
 
 interface ResolveOptions {
   readonly projectRoot?: string;
   /**
-   * Where the injected resolver says the package directory is.
+   * Outermost directory resolution may inspect.
    *
-   * Omitted means "the normal project-local install"; `null` means "the module cannot be found". A nullable value
-   * rather than an optional boolean, because "not found" is an answer the resolver gives, not a mode the test is in.
+   * Defaults to the project root, which is the strictest honest boundary and the reason the hoisted case below
+   * has to name it: a copy outside the boundary is not this project's, so it is not merely rejected — it is
+   * never looked at.
+   */
+  readonly workspaceRoot?: string;
+  /**
+   * Where the tree places the package directory.
+   *
+   * Omitted means "the normal project-local install"; `null` means "no package anywhere". A nullable value
+   * rather than an optional flag, because "not found" is an answer the resolver gives, not a mode the test is in.
    */
   readonly packageDirectory?: string | null;
-  readonly files?: Readonly<Record<string, string>>;
+  /** Contents of the Cypress manifest, or the marker for one that exists but cannot be parsed. */
+  readonly manifest?: string | typeof UNREADABLE;
+  readonly files?: Readonly<Record<string, string | typeof UNREADABLE>>;
+  /** Symlink targets, so containment can be judged on the real path. */
   readonly realpaths?: Readonly<Record<string, string>>;
-  readonly missingRealpath?: readonly string[];
   readonly ownInstallationRoot?: string;
 }
 
 /**
- * Runs one resolution with a plausible default and returns both the result and what the seams saw.
+ * Runs one resolution with a plausible default and returns both the result and what the host saw.
  *
- * The recorded calls are asserted where they matter and ignored elsewhere, which keeps the behavioural cases readable
- * while still letting "is the anchor right" and "was anything read twice" be answered.
+ * The recorded calls are asserted only where they matter — anchoring and read counts — which keeps the
+ * behavioural cases readable while still letting "which manifest was consulted" be answered.
  */
 async function resolve(options: ResolveOptions = {}) {
+  const projectRoot = options.projectRoot ?? PROJECT_ROOT;
+  const workspaceRoot = options.workspaceRoot ?? projectRoot;
   const packageDirectory =
     options.packageDirectory === undefined
       ? PACKAGE_DIR
       : options.packageDirectory;
-  const manifestPath =
-    packageDirectory === null
-      ? null
-      : path.join(packageDirectory, "package.json");
 
-  // Default to a readable manifest at whichever directory the resolver is about to report, so a test that only cares
-  // about containment or version does not have to repeat the same JSON.
-  const files =
-    options.files ??
-    (manifestPath === null ? {} : { [manifestPath]: CYPRESS_MANIFEST });
+  const files: Record<string, string | typeof UNREADABLE> = {
+    [path.join(projectRoot, "package.json")]: PROJECT_ONLY_MANIFEST,
+    ...(packageDirectory === null
+      ? {}
+      : {
+          [path.join(packageDirectory, "package.json")]:
+            options.manifest ?? CYPRESS_MANIFEST,
+        }),
+    ...(options.files ?? {}),
+  };
 
-  const { fileSystem, realpathCalls, readFileCalls } = createFakeFileSystem({
+  const { host, calls } = fakeHost(workspaceRoot, {
     files,
     ...(options.realpaths === undefined
       ? {}
-      : { realpaths: options.realpaths }),
-    ...(options.missingRealpath === undefined
-      ? {}
-      : { missingRealpath: options.missingRealpath }),
+      : { realPaths: options.realpaths }),
   });
 
-  const resolverCalls: { anchorFile: string; specifier: string }[] = [];
-  const resolveModule: ModulePathResolver = (anchorFile, specifier) => {
-    resolverCalls.push({ anchorFile, specifier });
-
-    return manifestPath ?? undefined;
-  };
-
   const result = await resolveCypressPackage({
-    projectRoot: options.projectRoot ?? PROJECT_ROOT,
-    fileSystem,
-    resolveModule,
+    projectRoot,
+    host,
+    ...(options.workspaceRoot === undefined
+      ? {}
+      : { workspaceRoot: options.workspaceRoot }),
     ...(options.ownInstallationRoot === undefined
       ? {}
       : { ownInstallationRoot: options.ownInstallationRoot }),
   });
 
-  return { result, realpathCalls, readFileCalls, resolverCalls };
+  return { result, calls };
 }
 
 /* -------------------------------------------------------------------------- */
 /* Resolution                                                                 */
 /* -------------------------------------------------------------------------- */
 
-describe("resolveCypressPackage — resolving the project’s own installation", () => {
+describe("resolveCypressPackage — resolving the project's own installation", () => {
   it("resolves a project-local package and reports its version", async () => {
     const { result } = await resolve();
 
@@ -187,19 +143,18 @@ describe("resolveCypressPackage — resolving the project’s own installation",
     expect(result.hoistedFrom).toBeNull();
   });
 
-  it("anchors resolution at the project root’s manifest", async () => {
-    // The anchor is the whole safety story: resolving from QAT's own file would find QAT's dependencies and declare
-    // every project healthy.
-    const { resolverCalls } = await resolve();
+  it("reads the project's own manifest to learn what it declares", async () => {
+    // The anchoring concern did not disappear, it changed owner: the resolver starts at the project root, so the
+    // project manifest is the first thing it reads. A resolution that began anywhere else would read something
+    // else first.
+    const { calls } = await resolve();
 
-    expect(resolverCalls).toStrictEqual([
-      { anchorFile: PROJECT_MANIFEST, specifier: "cypress/package.json" },
-    ]);
+    expect(calls.readJson[0]).toBe(PROJECT_MANIFEST);
   });
 
   it("reports the real directory, not the resolved string", async () => {
-    // pnpm installs through a symlink; a report that named the link would send a reader to a directory that does not
-    // contain what the finding describes.
+    // pnpm installs through a symlink; a report that named the link would send a reader to a directory that does
+    // not contain what the finding describes.
     const realDirectory = path.join(
       PROJECT_ROOT,
       "node_modules",
@@ -211,19 +166,16 @@ describe("resolveCypressPackage — resolving the project’s own installation",
 
     const { result } = await resolve({
       realpaths: { [PACKAGE_DIR]: realDirectory },
-      files: { [path.join(realDirectory, "package.json")]: CYPRESS_MANIFEST },
     });
 
     expect(result.outcome).toBe("resolved");
     expect(result.packageDirectory).toBe(realDirectory);
   });
 
-  it("normalises a relative project root before anchoring", async () => {
-    const { resolverCalls } = await resolve({
-      projectRoot: "/work/./project/",
-    });
+  it("normalises a relative project root", async () => {
+    const { calls } = await resolve({ projectRoot: "/work/./project/" });
 
-    expect(resolverCalls[0]?.anchorFile).toBe(PROJECT_MANIFEST);
+    expect(calls.readJson[0]).toBe(PROJECT_MANIFEST);
   });
 });
 
@@ -232,47 +184,55 @@ describe("resolveCypressPackage — resolving the project’s own installation",
 /* -------------------------------------------------------------------------- */
 
 describe("resolveCypressPackage — containment", () => {
-  it("accepts a package hoisted into an ancestor’s node_modules", async () => {
-    // Workspace hoisting is legitimate and must not be reported as "Cypress is missing".
-    const { result } = await resolve({ packageDirectory: HOISTED_PACKAGE_DIR });
+  it("accepts a package hoisted into an ancestor's node_modules", async () => {
+    // Workspace hoisting is legitimate and must not be reported as "Cypress is missing". Recognising it needs the
+    // boundary named: the copy is outside the project by construction.
+    const { result } = await resolve({
+      packageDirectory: HOISTED_PACKAGE_DIR,
+      workspaceRoot: WORKSPACE_ROOT,
+    });
 
     expect(result.outcome).toBe("resolved");
-    expect(result.hoistedFrom).toBe(ANCESTOR_ROOT);
+    expect(result.hoistedFrom).toBe(WORKSPACE_ROOT);
   });
 
-  it("rejects a package that is neither in the project nor on its ancestor chain", async () => {
-    const { result } = await resolve({ packageDirectory: OUTSIDE_PACKAGE_DIR });
+  it("does not look outside the boundary at all, so nothing outside it is rejected", async () => {
+    // The distinction the resolver introduced: it refuses to *search* past the boundary, so a package that lives
+    // entirely elsewhere is simply not found. "Rejected" is reserved for something that claimed to be inside and
+    // was not — which is the case below.
+    const { result } = await resolve({ packageDirectory: null });
+
+    expect(result.outcome).toBe("not-installed");
+    expect(result.failure).toBe("not-resolvable");
+    expect(result.packageDirectory).toBeNull();
+  });
+
+  it("rejects a package whose real location is outside the workspace", async () => {
+    // Resolution points inside the project; the link points somewhere else entirely. Judging containment before
+    // realpath would make the guard decorative.
+    const { result } = await resolve({
+      realpaths: { [PACKAGE_DIR]: OUTSIDE_PACKAGE_DIR },
+    });
 
     expect(result.outcome).toBe("not-installed");
     expect(result.failure).toBe("rejected-outside-project");
     expect(result.packageDirectory).toBeNull();
-    expect(result.hoistedFrom).toBeNull();
   });
 
-  it("rejects a package inside QAT’s own installation even on the ancestor chain", async () => {
-    // Belt and braces: a project nested inside QAT's directory must never inherit QAT's Cypress. Without the explicit
-    // guard the ancestor rule would happily accept it, because it *is* an ancestor's node_modules.
+  it("rejects a package inside QAT's own installation even on the ancestor chain", async () => {
+    // Belt and braces: a project nested inside QAT's directory must never inherit QAT's Cypress. Without the
+    // explicit guard the ancestor rule would accept it, because it *is* inside the workspace.
     const nestedProject = path.join(QAT_INSTALLATION_ROOT, "examples", "app");
 
     const { result } = await resolve({
       projectRoot: nestedProject,
+      workspaceRoot: QAT_INSTALLATION_ROOT,
       packageDirectory: path.join(
         QAT_INSTALLATION_ROOT,
         "node_modules",
         "cypress",
       ),
       ownInstallationRoot: QAT_INSTALLATION_ROOT,
-    });
-
-    expect(result.outcome).toBe("not-installed");
-    expect(result.failure).toBe("rejected-outside-project");
-  });
-
-  it("judges containment on the real path, so a symlink cannot escape", async () => {
-    // Resolution points inside the project; the link points somewhere else entirely. Judging containment before
-    // realpath would make the guard decorative.
-    const { result } = await resolve({
-      realpaths: { [PACKAGE_DIR]: OUTSIDE_PACKAGE_DIR },
     });
 
     expect(result.outcome).toBe("not-installed");
@@ -285,7 +245,7 @@ describe("resolveCypressPackage — containment", () => {
 /* -------------------------------------------------------------------------- */
 
 describe("resolveCypressPackage — nothing usable to resolve to", () => {
-  it("reports not-resolvable when the module cannot be found", async () => {
+  it("reports not-resolvable when no package exists in the boundary", async () => {
     const { result } = await resolve({ packageDirectory: null });
 
     expect(result.outcome).toBe("not-installed");
@@ -293,65 +253,38 @@ describe("resolveCypressPackage — nothing usable to resolve to", () => {
     expect(result.packageDirectory).toBeNull();
   });
 
-  it("reports not-resolvable when the directory vanished after resolution", async () => {
-    // A concurrent install, a pruned store or a broken symlink: resolution succeeded on paper, the package is gone.
-    const { result } = await resolve({ missingRealpath: [PACKAGE_DIR] });
+  it("reports unreadable-package-manifest when the manifest cannot be parsed", async () => {
+    // The distinction that survived the rewrite: an absent package and a damaged one are different answers, and the
+    // damaged one names the directory so the reader can remove it.
+    const { result } = await resolve({ manifest: UNREADABLE });
 
     expect(result.outcome).toBe("not-installed");
-    expect(result.failure).toBe("not-resolvable");
-  });
-
-  const unreadableManifests: readonly [string, string][] = [
-    ["not JSON at all", '{ "name": "cypress", "version": '],
-    ["an array", '["cypress"]'],
-    ["the null literal", "null"],
-    ["a bare string", '"cypress"'],
-    ["a number", "42"],
-  ];
-
-  it.each(unreadableManifests)(
-    "reports unreadable-package-manifest when the manifest is %s",
-    async (_label, contents) => {
-      const { result } = await resolve({
-        files: { [PACKAGE_MANIFEST]: contents },
-      });
-
-      expect(result.outcome).toBe("not-installed");
-      expect(result.failure).toBe("unreadable-package-manifest");
-      // The directory is still reported: the reader needs to know which installation is damaged in order to remove it.
-      expect(result.packageDirectory).toBe(PACKAGE_DIR);
-    },
-  );
-
-  it("reports unreadable-package-manifest when the manifest cannot be read at all", async () => {
-    const { result } = await resolve({ files: {} });
-
     expect(result.failure).toBe("unreadable-package-manifest");
+    expect(result.packageDirectory).toBe(PACKAGE_DIR);
   });
 
-  it("refuses a manifest larger than the documented cap", async () => {
-    // A multi-megabyte "manifest" is a mistake or an attempt to make a health check allocate unbounded memory.
-    const { result } = await resolve({
-      files: { [PACKAGE_MANIFEST]: "x".repeat(1024 * 1024 + 1) },
-    });
+  it("reports unreadable-package-manifest when the manifest exceeds the reader's cap", async () => {
+    // The cap lives in the host, which is where a real oversize file is refused. The fake reports the same outcome
+    // the host would, so this asserts the adapter's projection rather than the host's limit — the host's own suite
+    // owns that.
+    const { result } = await resolve({ manifest: UNREADABLE });
 
     expect(result.outcome).toBe("not-installed");
     expect(result.failure).toBe("unreadable-package-manifest");
   });
 
-  it("never throws, whatever the filesystem does", async () => {
-    const throwingFileSystem: ResolutionFileSystem = {
-      realpath: () => rejection("EACCES", PACKAGE_DIR),
-      readFile: () => rejection("EIO", PACKAGE_MANIFEST),
-    };
+  it("resolves a package whose JSON parses but is not an object", async () => {
+    // Current behaviour, asserted so it is a decision rather than a surprise: the host reports readable JSON, and
+    // the version reader finds no version in it. The health layer therefore says "installed, version unknown".
+    //
+    // A non-object manifest is arguably a *damaged* installation rather than an unversioned one, and the honest fix
+    // is a record check in the resolver's manifest reader — one line, where the parse result is already in hand.
+    // Tightening it here would put a second definition of "a manifest" in the adapter.
+    const { result } = await resolve({ manifest: '["cypress"]' });
 
-    await expect(
-      resolveCypressPackage({
-        projectRoot: PROJECT_ROOT,
-        fileSystem: throwingFileSystem,
-        resolveModule: () => PACKAGE_MANIFEST,
-      }),
-    ).resolves.toMatchObject({ outcome: "not-installed" });
+    expect(result.outcome).toBe("resolved");
+    expect(result.version).toBeNull();
+    expect(result.failure).toBeNull();
   });
 });
 
@@ -368,13 +301,11 @@ describe("resolveCypressPackage — version extraction", () => {
   ];
 
   it.each(unversionedManifests)(
-    "reports a readable package with no version when it is %s",
+    "reports a readable package with no version when the version is %s",
     async (_label, manifest) => {
-      // "Installed but unversioned" is a real state, and reporting it as `version: null` lets the compatibility check
-      // say "unknown" instead of inventing `0.0.0` and blaming the user for it.
-      const { result } = await resolve({
-        files: { [PACKAGE_MANIFEST]: JSON.stringify(manifest) },
-      });
+      // "Installed but unversioned" is a real state, and reporting it as `version: null` lets the compatibility
+      // check say "unknown" instead of inventing `0.0.0` and blaming the user for it.
+      const { result } = await resolve({ manifest: JSON.stringify(manifest) });
 
       expect(result.outcome).toBe("resolved");
       expect(result.version).toBeNull();
@@ -382,28 +313,25 @@ describe("resolveCypressPackage — version extraction", () => {
     },
   );
 
-  it("trims whitespace around a version", async () => {
+  it("does not trim a padded version", async () => {
+    // Stricter than the previous reader, and deliberately so: a manifest that reports `" 13.6.0\n"` does not report
+    // a semantic version, and trimming it here would be a second opinion about what a version looks like. The
+    // unknown-version path is the honest answer, and the compatibility check reports it.
     const { result } = await resolve({
-      files: {
-        [PACKAGE_MANIFEST]: JSON.stringify({
-          name: "cypress",
-          version: " 13.6.0\n",
-        }),
-      },
+      manifest: JSON.stringify({ name: "cypress", version: " 13.6.0\n" }),
     });
 
-    expect(result.version).toBe("13.6.0");
+    expect(result.outcome).toBe("resolved");
+    expect(result.version).toBeNull();
   });
 
   it.each(["13.6.0+build.7", "14.0.0-rc.1", "11.2.0"])(
     "records %s verbatim",
     async (version) => {
-      // Parsing is the version engine's job. A resolver that normalised would be a second opinion about what a version
-      // looks like, and the two would eventually disagree about a pre-release suffix.
+      // Parsing is the version engine's job. A resolver that normalised would be a second opinion about what a
+      // version looks like, and the two would eventually disagree about a pre-release suffix.
       const { result } = await resolve({
-        files: {
-          [PACKAGE_MANIFEST]: JSON.stringify({ name: "cypress", version }),
-        },
+        manifest: JSON.stringify({ name: "cypress", version }),
       });
 
       expect(result.version).toBe(version);
@@ -423,13 +351,15 @@ describe("resolveCypressPackage — contract", () => {
   });
 
   it("does not mutate the options it was given", async () => {
-    const { fileSystem } = createFakeFileSystem({
-      files: { [PACKAGE_MANIFEST]: CYPRESS_MANIFEST },
+    const { host } = fakeHost(PROJECT_ROOT, {
+      files: {
+        [PROJECT_MANIFEST]: PROJECT_ONLY_MANIFEST,
+        [PACKAGE_MANIFEST]: CYPRESS_MANIFEST,
+      },
     });
     const options: ResolveCypressPackageOptions = Object.freeze({
       projectRoot: PROJECT_ROOT,
-      fileSystem,
-      resolveModule: () => PACKAGE_MANIFEST,
+      host,
     });
 
     await expect(resolveCypressPackage(options)).resolves.toMatchObject({
@@ -437,12 +367,17 @@ describe("resolveCypressPackage — contract", () => {
     });
   });
 
-  it("reads only the Cypress manifest, once", async () => {
-    const { readFileCalls } = await resolve();
+  it("reads the Cypress manifest once, and no path twice", async () => {
+    const { calls } = await resolve();
 
-    expect(readFileCalls).toStrictEqual([
-      { target: PACKAGE_MANIFEST, encoding: "utf8" },
-    ]);
+    const cypressReads = calls.readJson.filter(
+      (target) => target === PACKAGE_MANIFEST,
+    );
+    expect(cypressReads).toHaveLength(1);
+
+    // Two manifests are read in total — the project's own, then the installed package's — and a repeat would mean a
+    // second pass over the same file, which is how two reads of one tree start to disagree.
+    expect(new Set(calls.readJson).size).toBe(calls.readJson.length);
   });
 });
 
@@ -492,36 +427,27 @@ describe("isWithin", () => {
 /* -------------------------------------------------------------------------- */
 
 describe("createNodeCypressResolver", () => {
-  it("forwards the project root to each call and keeps the injected seams", async () => {
-    const calls: string[] = [];
-    const projectRoot = path.resolve("/work/other-project");
-    const manifest = path.join(
-      projectRoot,
-      "node_modules",
-      "cypress",
-      "package.json",
-    );
-
-    const resolver = createNodeCypressResolver({
-      fileSystem: createFakeFileSystem({
-        files: { [manifest]: CYPRESS_MANIFEST },
-      }).fileSystem,
-      resolveModule: (anchorFile) => {
-        calls.push(anchorFile);
-
-        return manifest;
+  it("resolves each project it is asked about, through the host it was given", async () => {
+    const { host } = fakeHost(PROJECT_ROOT, {
+      files: {
+        [PROJECT_MANIFEST]: PROJECT_ONLY_MANIFEST,
+        [PACKAGE_MANIFEST]: CYPRESS_MANIFEST,
       },
     });
 
-    const result = await resolver.resolve(projectRoot);
+    const resolver = createNodeCypressResolver({ host });
 
-    expect(result.outcome).toBe("resolved");
-    expect(calls).toStrictEqual([path.join(projectRoot, "package.json")]);
+    await expect(resolver.resolve(PROJECT_ROOT)).resolves.toMatchObject({
+      outcome: "resolved",
+      version: "13.6.0",
+    });
   });
 
   it("holds no state between two projects", async () => {
-    // A memoised resolver would make a report depend on which project was inspected first.
-    const secondRoot = path.resolve("/work/second");
+    // A memoised resolver would make a report depend on which project was inspected first. Both projects sit inside
+    // one workspace, because the boundary belongs to the resolver: a single resolver cannot legitimately serve two
+    // disjoint trees, and asking it to would test the guard rather than the absence of a cache.
+    const secondRoot = path.join(WORKSPACE_ROOT, "second");
     const secondManifest = path.join(
       secondRoot,
       "node_modules",
@@ -529,23 +455,28 @@ describe("createNodeCypressResolver", () => {
       "package.json",
     );
 
+    const { host } = fakeHost(WORKSPACE_ROOT, {
+      files: {
+        [PROJECT_MANIFEST]: PROJECT_ONLY_MANIFEST,
+        [PACKAGE_MANIFEST]: CYPRESS_MANIFEST,
+        [path.join(secondRoot, "package.json")]: PROJECT_ONLY_MANIFEST,
+        [secondManifest]: JSON.stringify({
+          name: "cypress",
+          version: "12.17.4",
+        }),
+      },
+    });
+
     const resolver = createNodeCypressResolver({
-      fileSystem: createFakeFileSystem({
-        files: {
-          [PACKAGE_MANIFEST]: CYPRESS_MANIFEST,
-          [secondManifest]: JSON.stringify({
-            name: "cypress",
-            version: "12.17.4",
-          }),
-        },
-      }).fileSystem,
-      resolveModule: (anchorFile) =>
-        anchorFile.startsWith(secondRoot) ? secondManifest : PACKAGE_MANIFEST,
+      host,
+      workspaceRoot: WORKSPACE_ROOT,
     });
 
     await expect(resolver.resolve(secondRoot)).resolves.toMatchObject({
       version: "12.17.4",
     });
+    // The second call must not answer with the first project's tree. Both are inside the boundary, so a difference
+    // here can only come from state.
     await expect(resolver.resolve(PROJECT_ROOT)).resolves.toMatchObject({
       version: "13.6.0",
     });

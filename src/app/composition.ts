@@ -30,9 +30,9 @@
  * | Port member | Implementation | Adaptation |
  * | --- | --- | --- |
  * | `resolveWorkingDirectory(candidates)` | `resolveWorkingDirectory(candidates, processDirectory?)` | Narrowed — the second argument is a test seam |
- * | `diagnose(root)` | `diagnoseProject(root, options?)` | Narrowed — the search depth is a test seam |
- * | `assess(root)` | `assessProject(root, options?)`, then the resolved configuration | Narrowed *and* composed, behind a memo |
- * | `discover(root)` | `discoverProject({ cwd: root })` | Reshaped — the function takes options |
+ * | `diagnose(root)` | `diagnoseProject(root, projectLayerOptions)` | Narrowed, and told the workspace boundary |
+ * | `assess(root)` | `assessProject(root, projectLayerOptions)`, then the resolved configuration | Narrowed *and* composed, behind a memo |
+ * | `discover(root)` | `discoverProject({ cwd: root, ...projectLayerOptions })` | Reshaped — the function takes options |
  * | `configuration.resolve(root, loaded)` | `resolveConfiguration({ loaded, projectRoot })` | Reshaped, and the result translated into the port's own vocabulary |
  * | `configuration.inspect(root)` | `inspectConfiguration(root, deps)`, then `toPortInspection` | **Composed and translated** — one memoised read, six states re-expressed in core's vocabulary |
  * | `initialisation.initialise(root)` | `createInitialisationService({ assess, readConfiguration, createFile })` | Composed — three existing operations, assigned directly |
@@ -125,6 +125,33 @@
  * substituted verdict would let a build claim support for a release nobody qualified, which is the support-promise
  * version of storing `succeeded` for a run that exited non-zero.
  *
+ * ## Where installation resolution is composed
+ *
+ * One member, beside the adapter and for the same reason. It answers "which Cypress belongs to this project" and it is
+ * the only place that answers it: detection records the answer, the health checks judge it, and the adapter turns it
+ * into installation evidence.
+ *
+ * Three things are bound here rather than duplicated. `workspaceRoot` is an input the caller resolved — a value, not a
+ * substitution. `executables` is the one seam for where a tool lives, so resolution's single PATH lookup goes through
+ * it and no second PATH seam exists. `cypressCompatibility` is the one support claim, translated into the resolver's
+ * vocabulary so the window cannot disagree with the adapter's.
+ *
+ * What is *not* bound is a second resolver, a second support window or a second filesystem. Any of those would let two
+ * modules describe one project differently, and the disagreement would surface as a product bug rather than as a test
+ * failure.
+ *
+ * ## Where the workspace boundary reaches the project layer
+ *
+ * `projectLayerOptions` is the answer, and it is deliberately narrow: **only** the boundary the caller named. Every
+ * project-layer entry point below — the memoised assessment, the assessment against outcomes, `diagnose`, `discover`
+ * and the initialisation workflow — is called with it, because a boundary passed to some of them and not others is how
+ * the doctor came to report a hoisted install as missing while the run command found it.
+ *
+ * The `process.cwd()` default used for the resolver is deliberately not forwarded. Detection already defaults its own
+ * boundary to the project root, which is always correct if narrow; substituting the process directory would refuse
+ * every project that is not beneath it. When the caller names nothing, the tree answers instead: detection derives the
+ * boundary from the nearest ancestor that declares the project as a workspace member.
+ *
  * ## Where the wider type comes from, and why not from core
  *
  * `Application` lives in `core/application/ports` so a command depends on the contract rather than on the thing that
@@ -212,7 +239,7 @@
  *   that proves it was loaded: a source path and a marker. The version gate and the schema judge the **document** and
  *   refuse the bundle — a schema handed `{ source, document }` reports every required field as missing, and a gate handed
  *   one reads `undefined` and skips itself. Both failures are silent, both produce a plausible-looking report, and the
- *   only defence is that the projection is a declared dependency (`documentOf`) rather than an assumption about the
+ *   only defence is that the projection is a declared dependency `documentOf`) rather than an assumption about the
  *   loader's shape. It is supplied here because this is the only layer that knows the loader.
  * - **The locator is one name at one place.** `CONFIG_FILE_NAME`, imported rather than restated.
  * - **The states are re-expressed at the seam.** The facade speaks the configuration module's vocabulary — errno-style
@@ -243,7 +270,8 @@
  * The same rule reaches the framework adapter: `cypressProcess` is the only seam for process execution and
  * `cypressCompatibility` the only one for the support policy. There is deliberately no option for the adapter itself,
  * because an adapter that could be replaced wholesale would let a test replace the very pipeline — interpret, plan, run —
- * that the run command is supposed to exercise.
+ * that the run command is supposed to exercise. Installation resolution follows the same rule: it has no option of its
+ * own, and it borrows `workspaceRoot`, `executables` and `cypressCompatibility` rather than adding three more.
  */
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -356,9 +384,14 @@ import { createInitialisationService } from "../init/index.js";
 import { InMemoryExecutionRepository } from "../persistence/index.js";
 import {
   assessProject,
+  createCypressResolver,
+  createNodeCypressResolutionHost,
   diagnoseProject,
   discoverProject,
   resolveWorkingDirectory,
+  type CypressCompatibilityPolicy,
+  type CypressResolutionHost,
+  type CypressResolver,
 } from "../project/index.js";
 import { createPathLocator } from "../project/package-manager/index.js";
 import { readOwnManifest } from "../shared/utils/package-manifest.js";
@@ -420,8 +453,8 @@ const SYSTEM_CLOCK: Clock = Object.freeze({
 /**
  * What the assembly returns.
  *
- * The core contract plus the framework adapter: additive, so every command typed against `Application` is unaffected and
- * only the run workflow — which arrives with the orchestrator — needs the wider type.
+ * The core contract plus the two framework-facing members: additive, so every command typed against `Application` is
+ * unaffected and only the run workflow — which arrives with the orchestrator — needs the wider type.
  *
  * Declared here rather than in `core/application/ports`, because core may not import the execution module, and declared
  * next to the only function that returns it, because a type with one producer and one future consumer has no better home.
@@ -430,6 +463,14 @@ const SYSTEM_CLOCK: Clock = Object.freeze({
  */
 export type AssembledApplication = Application & {
   readonly cypress: CypressAdapter;
+  /**
+   * Installation resolution, in the project layer's vocabulary.
+   *
+   * Additive like `cypress`, and exposed for the same reason: the input that shapes it — `workspaceRoot` — is an option
+   * on `createApplication`, and an input nothing reads is a setting that looks wired and is not. The run command will ask
+   * this once per invocation and hand the answer to the adapter, so neither layer re-detects the package.
+   */
+  readonly cypressResolution: CypressResolver;
 };
 
 /**
@@ -552,9 +593,9 @@ export function createApplication(
   /**
    * The Cypress support policy: the shipped declaration, or the caller's override.
    *
-   * Resolved once and named, so the requirement below and the adapter cannot disagree about which range they are
-   * applying — the one mistake a policy seam makes easy to introduce, and the reason the declaration is frozen where it
-   * is defined.
+   * Resolved once and named, so the requirement below, the adapter and installation resolution cannot disagree about which
+   * range they are applying — the one mistake a policy seam makes easy to introduce, and the reason the declaration is
+   * frozen where it is defined.
    */
   const cypressCompatibility: CypressAdapterCompatibility =
     options.cypressCompatibility ?? CYPRESS_ADAPTER_COMPATIBILITY;
@@ -600,6 +641,98 @@ export function createApplication(
   });
 
   /**
+   * The boundary dependency resolution reads inside.
+   *
+   * An input, not a seam: the caller resolved the working directory and knows whether it is a workspace root, a package
+   * inside one, or neither. `process.cwd()` is the default because it is the strictest honest boundary — nothing outside
+   * the process's own directory can be shown to belong to it — and because a refusal is more useful than a fake that
+   * would have hidden a caller's bug.
+   *
+   * Read once here so that the host and the resolver are told the same value. Two `??` expressions at two call sites is
+   * how a default becomes two defaults.
+   */
+  const workspaceRoot = options.workspaceRoot ?? process.cwd();
+
+  /**
+   * The options every project-layer call is made with.
+   *
+   * Only the boundary the caller named — never the `process.cwd()` default above. Detection already defaults its own
+   * boundary to the project root, which is always correct if narrow; handing it the process directory would refuse every
+   * project that is not beneath it. When the caller names nothing, detection derives the boundary from the nearest
+   * ancestor that declares the project as a workspace member.
+   *
+   * Forwarded to *every* entry point that reads a tree. A boundary given to some and not others is how the doctor came to
+   * report a hoisted install as missing while the run command found it: the same project, described twice, by two calls
+   * that differed in one argument nobody had noticed was optional.
+   */
+  const projectLayerOptions = Object.freeze(
+    options.workspaceRoot === undefined
+      ? {}
+      : { workspaceRoot: options.workspaceRoot },
+  );
+
+  /**
+   * The support window, in the resolver's vocabulary.
+   *
+   * The adapter and the resolver must answer "is this version supported?" identically, or a build could resolve a
+   * version as supported and then refuse to drive it — two answers to one question, neither obviously wrong. So the
+   * policy is *derived* here from the one already in force rather than restated: same range, same engine, same verdict
+   * function.
+   *
+   * `minimum` and `maximumExclusive` are display strings used only to word a diagnostic. The effective policy is a
+   * single range expression, so the window is quoted as that expression rather than split into invented bounds — a
+   * range reduced to two numbers here would be a second parsing of something the version engine already owns. A policy
+   * that declares nothing supports nothing, which is why the predicate answers `false` rather than `true` in that
+   * branch.
+   */
+  const resolutionCompatibility: CypressCompatibilityPolicy = Object.freeze({
+    minimum: cypressCompatibility.supportedRange ?? "unspecified",
+    maximumExclusive: cypressCompatibility.supportedRange ?? "unspecified",
+    isSupported: (version: string) =>
+      cypressRequirement !== undefined &&
+      isSatisfied(evaluateVersionRequirement(cypressRequirement, version)),
+  });
+
+  /**
+   * Whether an installed version satisfies a range a *project* declared.
+   *
+   * The same engine, reached through the framework builder, so a declaration read from a project manifest is compared by
+   * the code that ships rather than by arithmetic written here. An unparseable range answers `false`: "we cannot tell"
+   * must not read as "acceptable".
+   */
+  const satisfiesDeclaredRange = (version: string, range: string): boolean => {
+    const requirement = cypressRuntimeRequirement(range);
+    return (
+      requirement !== undefined &&
+      isSatisfied(evaluateVersionRequirement(requirement, version))
+    );
+  };
+
+  /**
+   * Which Cypress belongs to a project.
+   *
+   * One member, for the reason `doctor` is one member: interpreting the installation, planning an invocation, running it
+   * and recording the attempt are stages of a workflow, and publishing them separately would invite a caller to perform
+   * three of them and report on a run that never happened.
+   *
+   * The host is built once, here, so the boundary is a property of the application rather than of a call. `files` is
+   * deliberately not threaded in: the resolver's port asks for manifest reads and stats that the read-only inspector does
+   * not expose yet, and adapting them by guesswork would be a second reading of the tree that could disagree with the
+   * first. Unit tests exercise the resolver through its own `host` injection point, which is where a literal tree
+   * belongs; this seam is for the machine.
+   */
+  const cypressResolution: CypressResolver = createCypressResolver({
+    workspaceRoot,
+    compatibility: resolutionCompatibility,
+    satisfiesRange: satisfiesDeclaredRange,
+    host: createResolutionHost({
+      workspaceRoot,
+      environment: environmentSource,
+      executables,
+    }),
+  });
+
+  /**
    * One inspection per project root, for the lifetime of this application.
    *
    * The *promise* is cached rather than the eventual value: two callers starting at once share the same in-flight read
@@ -619,22 +752,18 @@ export function createApplication(
       // needs the guarantee. Re-branding such a value to "make it valid" would make this factory a second place able to
       // declare a document loaded, which is exactly what the marker prevents.
       const resolution = resolveConfiguration({ loaded, projectRoot });
-
       if (!resolution.ok) {
         return { ok: false, findings: resolution.issues.map(toFinding) };
       }
-
       return {
         ok: true,
         configuration: toPortConfiguration(resolution.resolved),
         findings: resolution.issues.map(toFinding),
       };
     },
-
     inspect: (projectRoot) => {
       const cached = inspections.get(projectRoot);
       if (cached !== undefined) return cached;
-
       const pending = inspectConfiguration<
         LoadedDocument,
         ResolvedConfiguration
@@ -647,7 +776,6 @@ export function createApplication(
         locator: {
           locate: (root) => ({ path: join(root, CONFIG_FILE_NAME) }),
         },
-
         /**
          * Translated: the loader returns an outcome union, not an exception; the facade classifies instead. Each member
          * becomes a `ConfigurationLoadFailure` so the reason the loader already knew survives the crossing.
@@ -659,27 +787,21 @@ export function createApplication(
         loader: {
           load: async (path) => {
             const outcome = await loadConfiguration(path);
-
             switch (outcome.kind) {
               case ConfigurationLoad.Loaded:
                 return { value: outcome.config };
-
               case ConfigurationLoad.NotFound:
                 throw new ConfigurationLoadFailure("ENOENT");
-
               case ConfigurationLoad.Empty:
                 throw new ConfigurationLoadFailure("EMPTY");
-
               case ConfigurationLoad.TooLarge:
                 throw new ConfigurationLoadFailure("TOO_LARGE");
-
               case ConfigurationLoad.Malformed:
                 throw new ConfigurationLoadFailure(
                   "MALFORMED",
                   outcome.location.line,
                   outcome.location.column,
                 );
-
               case ConfigurationLoad.Invalid:
                 // Not reachable in practice: the facade validates after loading. Handled explicitly rather than
                 // defaulted so a loader that ever validates early fails visibly here instead of masquerading as a syntax
@@ -688,7 +810,6 @@ export function createApplication(
             }
           },
         },
-
         /**
          * The projection, and the one line this assembly exists to get right.
          *
@@ -698,7 +819,6 @@ export function createApplication(
          * than a habit, and it is supplied here because this is the only layer that knows the loader's shape.
          */
         documentOf: (loaded) => loaded.document,
-
         /**
          * Translated again, in the other direction: validation publishes a discriminated verdict, the facade speaks
          * `ConfigIssue`.
@@ -718,13 +838,10 @@ export function createApplication(
         verifier: {
           verify: (document) => {
             const result = validateConfiguration(document);
-
             if (result.valid) return { issues: [] };
-
             return { issues: result.diagnostics.map(toIssue) };
           },
         },
-
         /**
          * Reshaped, and reused: the same call the `resolve` member above makes, so a caller that inspects and a caller
          * that resolves cannot arrive at different anchors for the same file. The parameter is the **bundle**, which is
@@ -734,7 +851,6 @@ export function createApplication(
         resolver: {
           resolve: (loaded) => {
             const resolution = resolveConfiguration({ loaded, projectRoot });
-
             if (!resolution.ok) {
               // A failure here is an internal inconsistency, not a user condition: the document already passed
               // validation, so failing now is a defect in this program. Throwing keeps it visible rather than reporting
@@ -743,11 +859,9 @@ export function createApplication(
                 "Configuration resolved after validation failed.",
               );
             }
-
             return resolution.resolved;
           },
         },
-
         // Wrapped, not replaced: the schema module owns the version, this array is the gate's vocabulary. A legacy version
         // joining the set is a change to this line's *contents*, not to any signature.
         supportedVersions: [SUPPORTED_CONFIG_VERSION],
@@ -759,9 +873,7 @@ export function createApplication(
           inspections.delete(projectRoot);
           throw error;
         });
-
       inspections.set(projectRoot, pending);
-
       return pending;
     },
   };
@@ -780,7 +892,6 @@ export function createApplication(
     assessment: ProjectAssessment,
   ): Promise<ProjectAssessment> {
     const inspection = await configuration.inspect(root);
-
     // No cast: `toPortInspection` already put the payload in the port's vocabulary, so the valid branch hands back exactly
     // what an assessment carries.
     return inspection.state === "valid"
@@ -802,22 +913,22 @@ export function createApplication(
    * What this memo *cannot* serve is an assessment judged against a run's outcomes: the outcome set is not part of the key,
    * and adding it would make the memo a cache of one entry per check combination. That case is served by
    * `assessmentAgainst` below.
+   *
+   * The boundary is part of the *application*, not the key, which is why it is passed here rather than accepted per call:
+   * one application describes one workspace, and a memo keyed by root alone would be wrong the moment it did not.
    */
   const assessments = new Map<string, Promise<ProjectAssessment>>();
 
   function assessmentFor(root: string): Promise<ProjectAssessment> {
     const cached = assessments.get(root);
     if (cached !== undefined) return cached;
-
-    const pending = assessProject(root)
+    const pending = assessProject(root, projectLayerOptions)
       .then((assessment) => withConfiguration(root, assessment))
       .catch((error: unknown) => {
         assessments.delete(root);
         throw error;
       });
-
     assessments.set(root, pending);
-
     return pending;
   }
 
@@ -848,8 +959,8 @@ export function createApplication(
     root: string,
     outcomes: readonly CheckOutcome[],
   ): Promise<ProjectAssessment> {
-    return assessProject(root, { outcomes }).then((assessment) =>
-      withConfiguration(root, assessment),
+    return assessProject(root, { ...projectLayerOptions, outcomes }).then(
+      (assessment) => withConfiguration(root, assessment),
     );
   }
 
@@ -858,17 +969,15 @@ export function createApplication(
     // accepts a process directory for tests; nothing outside a test has any business supplying one.
     resolveWorkingDirectory: (candidates) =>
       resolveWorkingDirectory(candidates),
-
     // The second parameter is the search depth, a test seam rather than something a command should tune — exposing it
-    // would make a constant into a decision each command has to make.
-    diagnose: (root) => diagnoseProject(root),
-
+    // would make a constant into a decision each command has to make. The boundary, by contrast, *is* forwarded: a report
+    // about a project has to be a report about the same project the assessment read.
+    diagnose: (root) => diagnoseProject(root, projectLayerOptions),
     // Bound beside `diagnose` because the two answer different questions, and a command that only wants a report should
     // not be charged for a verdict it will not read. Through the memo, so every caller describes one read of one tree.
     assess: (root) => assessmentFor(root),
-
-    // The port takes a directory; the function takes options.
-    discover: (root) => discoverProject({ cwd: root }),
+    // The port takes a directory; the function takes options — including the boundary, for the same reason as `diagnose`.
+    discover: (root) => discoverProject({ cwd: root, ...projectLayerOptions }),
   };
 
   /**
@@ -880,13 +989,17 @@ export function createApplication(
    * `replaceFileWithBackup` demands a hash of the content it replaces, so it cannot be bound here at all: replacement is
    * not withheld from initialisation by discipline, it does not fit.
    *
-   * `assess` is bound to `assessProject` rather than to `assessmentFor`. That is deliberate and it has a cost worth
-   * naming: `qat init` does its own read of the tree, so the memo's claim that every caller shares one read holds for
-   * `discovery.assess` and `doctor` only. A one-shot command paying for one read is cheaper than giving the initialisation
-   * workflow a dependency on a cache it can never reuse.
+   * `assess` is bound to `assessProject` rather than to `assessmentFor`, and wrapped only to carry the boundary. That is
+   * deliberate and it has a cost worth naming: `qat init` does its own read of the tree, so the memo's claim that every
+   * caller shares one read holds for `discovery.assess` and `doctor` only. A one-shot command paying for one read is
+   * cheaper than giving the initialisation workflow a dependency on a cache it can never reuse.
+   *
+   * The wrapper is one parameter wide, so it satisfies the service's two-parameter type by ignoring the second. That is
+   * the narrowest possible adaptation: the boundary comes from the application, and a per-call override would be a second
+   * definition of the same workspace.
    */
   const initialisation = createInitialisationService({
-    assess: assessProject,
+    assess: (root: string) => assessProject(root, projectLayerOptions),
     readConfiguration: loadConfiguration,
     createFile: writeNewFile,
   });
@@ -927,7 +1040,7 @@ export function createApplication(
    *
    *     collectors: {
    *       output: (root) => collectOutputFacts(root, { configuration, files, writeProbe }),
-   *       cypress: (root) => collectCypressFacts(root, { executables, files }),
+   *       cypress: (root) => collectCypressFacts(root, { executables, files, cypressResolution }),
    *     }
    *
    * Annotated rather than inlined at the call, so a member missing from this object — or a collector whose type drifted —
@@ -977,7 +1090,6 @@ export function createApplication(
   const doctor: DoctorService = {
     async run(request) {
       const shape = await assessmentFor(request.root);
-
       // Annotated for the same reason `factSources` is: if the gatherer's promise resolves to an unresolved type, the
       // failure is reported here rather than at the call into `runChecks`, which would say only that it received one.
       const facts: CheckFacts = await gatherDoctorFacts(
@@ -985,7 +1097,6 @@ export function createApplication(
         request.root,
         shape,
       );
-
       const report = runChecks(facts, {
         categories: request.categories,
         clock: checkClock,
@@ -994,23 +1105,18 @@ export function createApplication(
         // two, and a caller with no cancellation concept should not have to invent a controller to say so.
         ...(request.signal === undefined ? {} : { signal: request.signal }),
       });
-
       const summary = summarise(report.outcomes);
-
       // The assessment, from the same tree read *plus* what the checks learned. This is the line whose absence produced a
       // report claiming `ready` while the exit status said 2.
       const assessment = await assessmentAgainst(request.root, report.outcomes);
-
       // The verdict, from the gate that has already reconciled both bodies of evidence. `deriveVerdict` deliberately does
       // not read the outcome list: doing so was a second opinion about half the evidence, and it disagreed with the gate
       // precisely when a blocking condition existed in the assessment and not in an outcome.
       const readiness = assessment.gates[QatOperation.Execute].readiness;
       const verdict = deriveVerdict({ readiness, strict: request.strict });
-
       // The guard still earns its place — it catches a caller that assigns a verdict rather than deriving one. It no
       // longer invents a rival answer and then complains that the other half of the evidence disagrees.
       assertVerdictConsistent({ verdict, readiness, strict: request.strict });
-
       return {
         assessment,
         report,
@@ -1031,7 +1137,6 @@ export function createApplication(
     configuration,
     initialisation,
     doctor,
-
     // The framework adapter, additive to the core contract. Nothing consumes it yet — the run command and the
     // orchestrator arrive together — but it is exposed now because the two seams that configure it are options on this
     // function, and an option nothing reads is a setting that looks wired and is not.
@@ -1039,7 +1144,13 @@ export function createApplication(
     // `execution` joins here when orchestration lands: one member in core's vocabulary, with the builder, the framework
     // invocation and the recorder behind it, so the CLI never names an adapter at all.
     cypress,
-
+    // Installation resolution, resolved through the same seams that feed everything else: the machine's PATH and
+    // environment, on the boundary the caller named. A second resolution path would let detection, the health checks and
+    // a run each answer "which Cypress" differently, which is the disagreement this member exists to prevent.
+    //
+    // Nothing here re-resolves a package: `detectCypress` and `resolveCypressInstallation` share the resolver's
+    // machinery, and this member is what a future collector and a future run command both call.
+    cypressResolution,
     // Compatibility and inspection evidence, exposed rather than combined: the probe answers "what is running", the
     // requirement answers "what is required", the reader answers "is this variable usable", the locator answers "where is
     // the tool", the inspector answers "what is actually on disk", and the write probe answers "can this directory be
@@ -1058,11 +1169,9 @@ export function createApplication(
     executables,
     files,
     writeProbe,
-
     async dispose(): Promise<void> {
       if (disposed) return;
       disposed = true;
-
       // Reverse construction order. The logger goes last, so anything the repository would want to report on the way down
       // still has somewhere to go. `finally` rather than a bare sequence: a shutdown that throws from `close()` must still
       // flush, because the buffered line explaining *why* close failed is the one worth keeping.
@@ -1118,13 +1227,13 @@ function toCapture(text: string): CypressStreamCapture {
 /**
  * One measurement, from the utility's result.
  *
- * `signal` is `null` because a signal death never reaches this function: the utility throws
- * instead, and the adapter records the refusal.
+ * `signal` is `null` because a signal death never reaches this function: the utility throws instead, and the adapter
+ * records the refusal.
  *
- * The two instants are supplied by the caller rather than taken here, because they bound the call
- * itself. The utility reports a monotonic duration and no wall-clock labels, and a finished attempt
- * cannot be recorded without a completion instant — so the stamps come from the assembly's clock,
- * which is the one place in the program that is allowed to read one.
+ * The two instants are supplied by the caller rather than taken here, because they bound the call itself. The utility
+ * reports a monotonic duration and no wall-clock labels, and a finished attempt cannot be recorded without a completion
+ * instant — so the stamps come from the assembly's clock, which is the one place in the program that is allowed to read
+ * one.
  */
 function toMeasurement(
   result: ProcessResult,
@@ -1149,15 +1258,14 @@ function toMeasurement(
 /**
  * Adapts the approved process utility to the adapter's invoker shape.
  *
- * The only place in the program where process execution is named — and the only place that can
- * honestly say *when* it ran. The clock is a parameter rather than an import for the same reason
- * everything else here is: a test that supplies a clock then controls what the record says about
- * time, instead of asserting around whatever the runner's clock happened to do.
+ * The only place in the program where process execution is named — and the only place that can honestly say *when* it
+ * ran. The clock is a parameter rather than an import for the same reason everything else here is: a test that supplies a
+ * clock then controls what the record says about time, instead of asserting around whatever the runner's clock happened
+ * to do.
  */
 function createProcessInvoker(clock: Clock): CypressProcessInvoker {
   return async (request) => {
     const startedAt = clock.now();
-
     try {
       return toMeasurement(
         await runProcess({
@@ -1191,10 +1299,51 @@ function createProcessInvoker(clock: Clock): CypressProcessInvoker {
           error: { name: "ProcessExecutionError", code: "ENOENT" },
         };
       }
-
       throw error;
     }
   };
+}
+
+/* ------------------------------------------------------------------------- *
+ * The filesystem surface resolution reads through
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Builds the host that installation resolution reads through.
+ *
+ * Composition is the layer allowed to name an implementation, so the real host is constructed here — once, around a
+ * boundary and an environment snapshot taken at assembly — and then repaired in exactly one place.
+ *
+ * The repair is PATH. Resolution performs a single lookup, and its only purpose is to name a globally installed Cypress
+ * in a diagnostic as deliberately ignored. That fact is already substitutable through `executables`, so a test that fakes
+ * a PATH drives the ignored-global branch of a real resolution instead of asserting about the runner's machine.
+ *
+ * The locator's richer answer — found, absent, present but not executable — collapses to a path or nothing, because that
+ * is the whole question the resolver asks. Executability is judged by the host, on the file it was handed, which keeps
+ * "is this runnable" in the module that owns the file rather than in the seam that only knows where it lives.
+ *
+ * What is *not* repaired is the filesystem. The read-only inspector does not yet expose the manifest reads and stats the
+ * resolver's port asks for, and inventing an adapter over members it does not have would be a second reading of the tree
+ * that could disagree with the first. Unit tests supply a host directly, which is where a literal tree belongs; this seam
+ * is for the machine, and it is honest about being the real one.
+ */
+function createResolutionHost(input: {
+  readonly workspaceRoot: string;
+  readonly environment: EnvironmentSource;
+  readonly executables: ExecutableLocator;
+}): CypressResolutionHost {
+  const host = createNodeCypressResolutionHost(
+    input.workspaceRoot,
+    input.environment,
+  );
+
+  return Object.freeze({
+    ...host,
+    findOnPath: async (executable: string) => {
+      const located = await input.executables.locateExecutable(executable);
+      return typeof located === "string" ? located : null;
+    },
+  });
 }
 
 /* ------------------------------------------------------------------------- *
@@ -1219,14 +1368,12 @@ function toPortInspection(
   switch (inspection.state) {
     case "missing":
       return { state: "missing", searchedAt: inspection.searchedAt };
-
     case "inaccessible":
       return {
         state: "inaccessible",
         path: inspection.path,
         code: toAccessCode(inspection.code),
       };
-
     case "malformed":
       return {
         state: "malformed",
@@ -1236,7 +1383,6 @@ function toPortInspection(
           ? {}
           : { column: inspection.column }),
       };
-
     case "version-unsupported":
       return {
         state: "version-unsupported",
@@ -1244,7 +1390,6 @@ function toPortInspection(
         declared: inspection.declared,
         supported: inspection.supported,
       };
-
     case "schema-invalid":
       return {
         state: "schema-invalid",
@@ -1252,7 +1397,6 @@ function toPortInspection(
         version: inspection.version,
         issues: inspection.issues.map(toIssueFinding),
       };
-
     case "valid":
       return {
         state: "valid",
@@ -1326,7 +1470,6 @@ function toPortConfiguration(
   resolved: ResolvedConfiguration,
 ): PortConfiguration {
   const { paths } = resolved;
-
   return {
     reportsDirectory: paths.reportsDirectory,
     evidenceDirectory: paths.evidenceDirectory,
@@ -1358,7 +1501,6 @@ function resolveLevel(
       },
     );
   }
-
   return resolveLogLevel({ flag, environment: environment["QAT_LOG_LEVEL"] });
 }
 

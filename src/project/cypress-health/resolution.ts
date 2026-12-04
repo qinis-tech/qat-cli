@@ -1,123 +1,60 @@
 /**
- * Project-local resolution of the Cypress package.
+ * Project-local resolution of the Cypress package, as a health-check fact.
  *
  * This module establishes exactly one of the six Cypress facts — *is the declared
- * package actually installed?* — and it establishes it the only way that gives a
- * trustworthy answer: by resolving the package **from the project root**, using
- * Node's own resolution algorithm, and then proving that what came back really
- * belongs to this project.
+ * package actually installed, and where?* — and it does so by delegating to the one
+ * resolver that owns that question. It no longer walks the filesystem itself: a second
+ * implementation of "which Cypress belongs to this project" would eventually disagree
+ * with the first, and the disagreement would surface as a doctor that reports healthy
+ * while a run refuses to start.
  *
- * Two failure modes make this file necessary rather than a one-line `require.resolve`:
+ * What remains here is genuinely local to the health layer:
  *
- *  1. **False health.** If QAT resolved Cypress from its own installation, or from
- *     the first `cypress` on `PATH`, every broken project on a machine that happens
- *     to have Cypress installed would report as healthy. That is the worst possible
- *     diagnostic outcome: a green result that hides a broken build.
- *  2. **Executing project code.** Cypress's package entry point does real work on
- *     load. A health check must not import it. This module resolves the *path* to
- *     `cypress/package.json` and reads that file as data — nothing is imported,
- *     evaluated or executed.
+ *  • the mapping from a resolution to the health contract's `outcome`/`failure` shape;
+ *  • `hoistedFrom`, the one detail the shared resolution does not carry, because it is
+ *    report furniture rather than a resolution decision;
+ *  • the self-resolution guard, which only this layer knows about: QAT's own
+ *    installation is a safety boundary, not a project fact.
  *
- * What "project-local" means here, precisely:
- *
- *  • resolution is anchored at `<projectRoot>/package.json`, so the search starts in
- *    the project and walks up exactly as Node and npm/pnpm/yarn do;
- *  • the resolved location is accepted when it is inside the project root (covers
- *    plain installs and pnpm's in-project `.pnpm` store after realpath);
- *  • it is also accepted when it sits in an **ancestor's `node_modules`**, which is
- *    what workspace hoisting looks like and must not be reported as "missing";
- *  • it is rejected when it points into QAT's own installation (self-resolution), or
- *    anywhere else — a sibling directory, a global prefix, a stray cache.
- *
- * Rejections are returned, never thrown. "Not installed" is an expected answer that
- * the diagnostic exists to report, not an error condition to propagate.
+ * Two properties are preserved from the previous implementation because they were
+ * right: nothing is imported or executed (the manifest is read as data), and every
+ * rejection is returned rather than thrown — "not installed" is an expected answer the
+ * diagnostic exists to report.
  */
-
-import { readFile, realpath } from "node:fs/promises";
-import { createRequire } from "node:module";
 import path from "node:path";
 
+import {
+  createNodeCypressResolutionHost,
+  isPathInside,
+  MAX_ANCESTOR_DEPTH,
+  resolveCypressInstallation,
+  type CypressCompatibilityPolicy,
+  type CypressResolution as InstallationResolution,
+  type CypressResolutionDiagnosticCode,
+  type CypressResolutionHost,
+} from "../cypress-resolution/index.js";
+
 import type {
-  CypressResolution,
+  CypressResolution as HealthCypressResolution,
   CypressResolutionFailure,
 } from "./contracts.js";
-import { CYPRESS_PACKAGE_NAME } from "./declaration.js";
-
-/** The specifier resolved to locate the package manifest. */
-const MANIFEST_SPECIFIER = `${CYPRESS_PACKAGE_NAME}/package.json`;
-
-/** Basename of the manifest we read inside the resolved package directory. */
-const MANIFEST_BASENAME = "package.json";
 
 /**
- * Upper bound on the manifest we will parse.
+ * A policy that accepts anything.
  *
- * A package manifest is a few kilobytes. A multi-megabyte "manifest" is either a
- * mistake or an attempt to make a health check allocate unbounded memory, and neither
- * deserves to be parsed. The check is on characters rather than bytes, which is close
- * enough for a guard whose job is to stop pathological input, not to measure it
- * precisely.
+ * Whether a version is *supported* is a different fact, judged by the compatibility
+ * check with its own evidence and its own remediation text. Asking resolution to judge
+ * it here as well would produce two messages for one problem, so this layer keeps the
+ * question open on purpose.
  */
-const MAX_MANIFEST_BYTES = 1024 * 1024;
+const PERMISSIVE_COMPATIBILITY: CypressCompatibilityPolicy = Object.freeze({
+  minimum: "0.0.0",
+  maximumExclusive: "9999.0.0",
+  isSupported: () => true,
+});
 
-/**
- * Depth guard for the ancestor walk. Deep paths exist; pathological paths that never
- * terminate should not hang a diagnostic.
- */
-const MAX_ANCESTOR_DEPTH = 32;
-
-/* -------------------------------------------------------------------------- */
-/* Injectable boundaries                                                       */
-/* -------------------------------------------------------------------------- */
-
-/**
- * The filesystem operations resolution needs, and nothing more.
- *
- * Narrowed to two calls deliberately: a smaller port is easier to fake in tests,
- * easier to reason about for security review ("this module cannot write"), and
- * impossible to extend accidentally into something that mutates the project.
- * `realpath` is part of the port precisely because containment must be judged on real
- * paths, not on strings a symlink can dress up.
- */
-export interface ResolutionFileSystem {
-  readonly realpath: (target: string) => Promise<string>;
-  readonly readFile: (target: string, encoding: "utf8") => Promise<string>;
-}
-
-/**
- * Node's module resolution, injected so tests can drive resolution outcomes without
- * building a real `node_modules` tree.
- *
- * The default implementation uses `createRequire`, which runs Node's genuine
- * algorithm — hoisting, pnpm's symlinked store, workspaces — without loading the
- * resolved module.
- */
-export type ModulePathResolver = (
-  anchorFile: string,
-  specifier: string,
-) => string | undefined;
-
-const defaultFileSystem: ResolutionFileSystem = {
-  realpath: (target) => realpath(target),
-  readFile: (target, encoding) => readFile(target, encoding),
-};
-
-/**
- * Resolves `<anchorFile>`-relative module paths with Node's real algorithm.
- *
- * The anchor matters: `createRequire(anchor)` searches from the *anchor's* directory
- * upwards. Anchoring at `<projectRoot>/package.json` is what makes the result
- * project-local; anchoring at QAT's own file would resolve QAT's dependencies and
- * silently declare every project healthy.
- */
-const defaultModuleResolver: ModulePathResolver = (anchorFile, specifier) => {
-  try {
-    return createRequire(anchorFile).resolve(specifier);
-  } catch {
-    // A resolution miss is an expected outcome, not an exception to escalate.
-    return undefined;
-  }
-};
+/** Declared-range drift is likewise judged by the dependency fact, not here. */
+const ACCEPT_ANY_RANGE = (): boolean => true;
 
 /* -------------------------------------------------------------------------- */
 /* Public shapes                                                               */
@@ -127,27 +64,35 @@ const defaultModuleResolver: ModulePathResolver = (anchorFile, specifier) => {
  * The contract result, plus the one detail the contract cannot carry.
  *
  * `hoistedFrom` records the ancestor whose `node_modules` provided the package, or
- * `null` when it came from the project itself. It widens `CypressResolution`
- * structurally, so it can be consumed as either — the port contract stays small while
- * evidence stays informative.
+ * `null` when it came from the project itself. It widens the contract structurally, so
+ * it can be consumed as either: the port stays small while evidence stays informative.
  */
-export interface CypressResolutionDetail extends CypressResolution {
+export interface CypressResolutionDetail extends HealthCypressResolution {
   readonly hoistedFrom: string | null;
 }
 
 export interface ResolveCypressPackageOptions {
   readonly projectRoot: string;
   /**
+   * Outermost directory the search may inspect.
+   *
+   * Omitted means "the project itself", which is the strictest honest boundary. Passing
+   * the workspace root is what enables hoisted installations to be recognised as
+   * belonging to the project; the composition root owns that decision, because it is
+   * the only place that knows what the workspace is.
+   */
+  readonly workspaceRoot?: string;
+  /**
    * Absolute root of QAT's own installation.
    *
    * Supplied by the composition root, which already knows where QAT is installed for
-   * version reporting. When omitted the explicit self-resolution guard is skipped,
-   * but the ancestor-walk guard still applies — QAT's installation is normally
-   * nowhere near the project's ancestor chain.
+   * version reporting. Resolution is anchored at the project and cannot normally reach
+   * it, but a project nested inside QAT's own directory must never inherit QAT's
+   * Cypress and call itself healthy.
    */
   readonly ownInstallationRoot?: string;
-  readonly fileSystem?: ResolutionFileSystem;
-  readonly resolveModule?: ModulePathResolver;
+  /** Injected in tests; defaults to the real filesystem through the shared host. */
+  readonly host?: CypressResolutionHost;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -158,76 +103,59 @@ export interface ResolveCypressPackageOptions {
  * Resolves the Cypress package belonging to one project.
  *
  * Order of judgement is fixed and matters:
- *   1. resolve the manifest path from the project root;
- *   2. realpath it, so symlinks cannot disguise the true location;
- *   3. reject anything inside QAT's own installation — checked *before* the ancestor
+ *   1. resolve inside the approved boundary, through the shared resolver;
+ *   2. reject anything inside QAT's own installation — checked *before* the hoisting
  *      rule, because safety must win over convenience;
- *   4. accept when inside the project root, or inside an ancestor `node_modules`;
- *   5. read the manifest as data and extract the version.
- *
- * Every rejection carries a distinct failure reason so the diagnostic can give a
- * specific correction instead of a generic "Cypress missing".
+ *   3. classify where the package lives, so the report can say "hoisted" honestly;
+ *   4. return the version as data.
  */
 export async function resolveCypressPackage(
   options: ResolveCypressPackageOptions,
 ): Promise<CypressResolutionDetail> {
-  const fileSystem = options.fileSystem ?? defaultFileSystem;
-  const resolveModule = options.resolveModule ?? defaultModuleResolver;
-
   const projectRoot = path.resolve(options.projectRoot);
-  const anchorFile = path.join(projectRoot, MANIFEST_BASENAME);
+  const workspaceRoot = path.resolve(options.workspaceRoot ?? projectRoot);
 
-  const manifestPath = resolveModule(anchorFile, MANIFEST_SPECIFIER);
-  if (manifestPath === undefined) {
-    return notInstalled("not-resolvable");
+  const host = options.host ?? createNodeCypressResolutionHost(workspaceRoot);
+
+  const resolution = await resolveCypressInstallation(projectRoot, {
+    host,
+    compatibility: PERMISSIVE_COMPATIBILITY,
+    satisfiesRange: ACCEPT_ANY_RANGE,
+  });
+
+  // No candidate at all: translate the first blocking diagnostic that describes the
+  // *package* fact. Diagnostics about the executable or the configuration belong to
+  // other facts and are judged there, not restated here.
+  //
+  // The directory travels with the refusal. "Which installation is damaged" is the first
+  // thing a reader needs and the last thing they can reconstruct from a failure name, and
+  // the resolver recorded it as evidence when it refused the file.
+  if (resolution.selected === null) {
+    return notInstalled(
+      failureForDiagnostics(resolution.diagnostics.map((entry) => entry.code)),
+      unusablePackageDirectory(resolution),
+    );
   }
 
-  const packageDirectory = path.dirname(manifestPath);
+  const packageDirectory = resolution.selected.packageRoot;
 
-  const realPackageDirectory = await realpathOrUndefined(
-    fileSystem,
-    packageDirectory,
-  );
-  if (realPackageDirectory === undefined) {
-    // Resolution succeeded on paper but the directory is gone (a concurrent install,
-    // a pruned store, a broken symlink). From the project's point of view the package
-    // is simply not usable.
-    return notInstalled("not-resolvable");
-  }
-
-  const realProjectRoot =
-    (await realpathOrUndefined(fileSystem, projectRoot)) ?? projectRoot;
-
-  if (options.ownInstallationRoot !== undefined) {
-    const realOwnRoot =
-      (await realpathOrUndefined(fileSystem, options.ownInstallationRoot)) ??
-      options.ownInstallationRoot;
-
-    if (isWithin(realPackageDirectory, realOwnRoot)) {
-      // Belt and braces. Anchoring already prevents this in practice, but a project
-      // nested inside QAT's own directory must never inherit QAT's Cypress and call
-      // itself healthy.
-      return notInstalled("rejected-outside-project");
-    }
+  if (
+    await isWithinOwnInstallation(
+      host,
+      packageDirectory,
+      options.ownInstallationRoot,
+    )
+  ) {
+    return notInstalled("rejected-outside-project", packageDirectory);
   }
 
   const hoisting = locateHoistingLocation(
-    realPackageDirectory,
-    realProjectRoot,
+    packageDirectory,
+    projectRoot,
+    host.platform,
   );
   if (hoisting.origin === "outside") {
-    return notInstalled("rejected-outside-project");
-  }
-
-  const manifest = await readManifest(
-    fileSystem,
-    path.join(realPackageDirectory, MANIFEST_BASENAME),
-  );
-  if (manifest === undefined) {
-    // The directory exists but its manifest is unreadable or not a manifest. An
-    // install command repairs this; an upgrade does not — hence a distinct reason
-    // from "not resolvable at all".
-    return notInstalled("unreadable-package-manifest", realPackageDirectory);
+    return notInstalled("rejected-outside-project", packageDirectory);
   }
 
   // Annotated before freezing so every literal is contextually typed by the contract;
@@ -235,11 +163,11 @@ export async function resolveCypressPackage(
   // immutability must not be optional.
   const resolved: CypressResolutionDetail = {
     outcome: "resolved",
-    packageDirectory: realPackageDirectory,
-    // `null` rather than a throw: a readable package with no usable version is a real
-    // state, and the compatibility check reports it as "version unknown" rather than
+    packageDirectory,
+    // `null` rather than a guess: a readable package with no usable version is a real
+    // state, and the compatibility check reports it as "version unknown" instead of
     // inventing one.
-    version: readVersion(manifest),
+    version: resolution.selected.version,
     failure: null,
     hoistedFrom: hoisting.origin === "ancestor" ? hoisting.ancestor : null,
   };
@@ -248,97 +176,87 @@ export async function resolveCypressPackage(
 }
 
 /**
- * Reads the Cypress manifest as data.
+ * Chooses the health failure that best describes why no package was resolved.
  *
- * Returns `undefined` when the file cannot be read, is unreasonably large, is not
- * valid JSON, or is not a keyed object. All four are "this installation is not
- * usable", and none of them should crash a diagnostic.
- *
- * Note what is *not* done here: the package is never imported. Importing Cypress
- * executes project-controlled code, which a health check has no business doing.
+ * A single reason is returned because the contract carries one; the full diagnostic set
+ * remains available on the resolution for anything that needs the detail.
  */
-async function readManifest(
-  fileSystem: ResolutionFileSystem,
-  manifestPath: string,
-): Promise<Record<string, unknown> | undefined> {
-  let contents: string;
+function failureForDiagnostics(
+  codes: readonly CypressResolutionDiagnosticCode[],
+): CypressResolutionFailure {
+  const has = (code: CypressResolutionDiagnosticCode) => codes.includes(code);
 
-  try {
-    contents = await fileSystem.readFile(manifestPath, "utf8");
-  } catch {
-    return undefined;
+  if (has("CYPRESS_OUTSIDE_WORKSPACE")) return "rejected-outside-project";
+  if (has("CYPRESS_PACKAGE_UNREADABLE") || has("CYPRESS_VERSION_UNREADABLE")) {
+    return "unreadable-package-manifest";
   }
-
-  if (contents.length > MAX_MANIFEST_BYTES) return undefined;
-
-  let parsed: unknown;
-
-  try {
-    parsed = JSON.parse(contents);
-  } catch {
-    return undefined;
-  }
-
-  return isRecord(parsed) ? parsed : undefined;
+  return "not-resolvable";
 }
 
 /**
- * Extracts a usable version string.
+ * The package directory a refusal is about, when the resolver recorded one.
  *
- * Cypress always ships a version, so an unusable one is anomalous — but reporting
- * "unknown version" is honest, whereas guessing `0.0.0` would produce the confidently
- * wrong message "Cypress 0.0.0 is not supported".
+ * A candidate only exists for a manifest that parsed, so an unreadable installation has no
+ * candidate to name. The diagnostic that refused it does carry the manifest path as
+ * evidence, and the health contract promises the caller a directory they can remove — so it
+ * is recovered from that evidence rather than re-derived.
+ *
+ * Reading it here, rather than re-probing the directory, keeps "what counts as an unreadable
+ * manifest" in the resolver, where the parse happened. A refusal for any other reason names
+ * nothing, because nothing about a directory explains it.
  */
-function readVersion(manifest: Record<string, unknown>): string | null {
-  const version = manifest["version"];
-  if (typeof version !== "string") return null;
+function unusablePackageDirectory(
+  resolution: InstallationResolution,
+): string | null {
+  for (const diagnostic of resolution.diagnostics) {
+    if (diagnostic.code !== "CYPRESS_PACKAGE_UNREADABLE") continue;
 
-  const trimmed = version.trim();
-  return trimmed === "" ? null : trimmed;
+    const manifestPath = diagnostic.evidence[0];
+    if (manifestPath !== undefined) return path.dirname(manifestPath);
+  }
+
+  return null;
 }
 
 /* -------------------------------------------------------------------------- */
 /* Containment                                                                 */
 /* -------------------------------------------------------------------------- */
 
-/**
- * Where the package was found, relative to the project.
- *
- * Modelled as a discriminated union rather than `string | null | 'outside'`. That
- * earlier shape is exactly the kind of union the compiler rejects — a string literal
- * inside a `string` union is overridden by it and carries no type information — and
- * the sentinel also read as a magic value at the call site. Three named cases make
- * every branch exhaustive and self-explaining.
- */
 type HoistingLocation =
   | { readonly origin: "project" }
   | { readonly origin: "ancestor"; readonly ancestor: string }
   | { readonly origin: "outside" };
 
 /**
- * Classifies where a resolved package lives.
+ * Classifies where a resolved package lives, relative to the project.
  *
- * Walking ancestors is deliberate: Node's algorithm checks `<root>/node_modules`, then
- * `<root>/../node_modules`, and so on, so a workspace-hoisted Cypress genuinely
- * belongs to the project. Anything not on that chain — a sibling directory, a global
- * prefix, a stray cache — is not this project's Cypress and is rejected.
+ * Walking ancestors is deliberate: resolution legitimately accepts a workspace-hoisted
+ * copy, and the report should say so rather than implying the project has its own.
+ * Anything not on that chain is not this project's Cypress.
+ *
+ * The depth bound is imported rather than redeclared, so the boundary this file explains
+ * and the boundary the resolver enforces can never drift apart.
  */
 function locateHoistingLocation(
   packageDirectory: string,
   projectRoot: string,
+  platform: NodeJS.Platform,
 ): HoistingLocation {
-  if (isWithin(packageDirectory, projectRoot)) return { origin: "project" };
+  if (isWithin(packageDirectory, projectRoot, platform))
+    return { origin: "project" };
 
   let current = projectRoot;
 
   for (let depth = 0; depth < MAX_ANCESTOR_DEPTH; depth += 1) {
     const parent = path.dirname(current);
 
-    // Reached the filesystem root without finding the package: it is not part of this
+    // Reached a filesystem root without matching an ancestor: not part of this
     // project's workspace.
     if (parent === current) return { origin: "outside" };
 
-    if (isWithin(packageDirectory, path.join(parent, "node_modules"))) {
+    if (
+      isWithin(packageDirectory, path.join(parent, "node_modules"), platform)
+    ) {
       return { origin: "ancestor", ancestor: parent };
     }
 
@@ -349,44 +267,43 @@ function locateHoistingLocation(
 }
 
 /**
+ * True when the package lives inside QAT's own installation.
+ *
+ * Compared on real paths: a symlink in the project's `node_modules` pointing back into
+ * the tool's dependencies would otherwise read as project-local.
+ */
+async function isWithinOwnInstallation(
+  host: CypressResolutionHost,
+  packageDirectory: string,
+  ownInstallationRoot: string | undefined,
+): Promise<boolean> {
+  if (ownInstallationRoot === undefined) return false;
+
+  const realOwnRoot =
+    (await host.realPath(ownInstallationRoot)) ?? ownInstallationRoot;
+  const realPackage =
+    (await host.realPath(packageDirectory)) ?? packageDirectory;
+
+  return isWithin(realPackage, realOwnRoot, host.platform);
+}
+
+/**
  * True when `child` is `parent` or lives beneath it.
  *
- * Compares real paths, and compares case-insensitively on Windows where the same
- * directory can arrive spelled two ways through different environment sources. Uses
- * `path.relative` rather than string prefixes, so `/app-evil` is not treated as living
- * inside `/app`.
+ * Kept as an export because callers and tests outside this module already depend on it,
+ * but no longer implemented here: it delegates to the shared containment check, so there
+ * is one answer to "is this path inside that path" in the codebase.
  *
- * The platform is a parameter with a default so the Windows branch is testable on any
- * runner, instead of only on the machine that happens to be Windows.
+ * That shared check compares real, resolved paths and uses `path.relative` rather than
+ * string prefixes, so `/app-evil` is not treated as living inside `/app`. The platform
+ * is a parameter with a default so the Windows branch is testable on any runner.
  */
 export function isWithin(
   child: string,
   parent: string,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
-  const normalise = (value: string): string => {
-    const resolved = path.resolve(value);
-    return platform === "win32" ? resolved.toLowerCase() : resolved;
-  };
-
-  const relative = path.relative(normalise(parent), normalise(child));
-
-  return (
-    relative === "" ||
-    (!relative.startsWith("..") && !path.isAbsolute(relative))
-  );
-}
-
-/**
- * Narrows an unknown value to a plain keyed object.
- *
- * Arrays are excluded: `typeof [] === 'object'` is true, but a package manifest is
- * never an array, so an array here means the file is not a manifest at all. A
- * predicate is used rather than an assertion because `object` carries no index
- * signature, so widening it to `Record<string, unknown>` is not a legal cast.
- */
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+  return isPathInside(child, parent, platform);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -396,36 +313,24 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /**
  * Builds the port the collector and checks depend on.
  *
- * The factory exists so the composition root decides *once* what "QAT's own
- * installation" means and which filesystem/resolver to use, rather than every call
- * site re-deriving it — the usual way two components end up with two different
- * definitions of the same safety boundary.
+ * The factory exists so the composition root decides *once* what the workspace boundary
+ * and QAT's own installation root are, rather than every call site re-deriving them —
+ * the usual way two components end up with two definitions of the same safety boundary.
  */
 export function createNodeCypressResolver(
   options: Omit<ResolveCypressPackageOptions, "projectRoot"> = {},
 ): {
   readonly resolve: (projectRoot: string) => Promise<CypressResolutionDetail>;
 } {
-  return {
-    resolve: (projectRoot) =>
+  return Object.freeze({
+    resolve: (projectRoot: string) =>
       resolveCypressPackage({ ...options, projectRoot }),
-  };
+  });
 }
 
 /* -------------------------------------------------------------------------- */
 /* Helpers                                                                     */
 /* -------------------------------------------------------------------------- */
-
-async function realpathOrUndefined(
-  fileSystem: ResolutionFileSystem,
-  target: string,
-): Promise<string | undefined> {
-  try {
-    return await fileSystem.realpath(target);
-  } catch {
-    return undefined;
-  }
-}
 
 /** Builds the frozen "not installed" result, so evidence shape never varies. */
 function notInstalled(

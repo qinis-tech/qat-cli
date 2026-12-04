@@ -140,4 +140,16 @@ export interface ProjectDiscoveryOptions {
 
   /** Levels to ascend when `searchParents` is true. Ignored otherwise. */
   readonly maxParentDepth?: number;
+
+  /**
+   * Outermost directory the dependency search may inspect.
+   *
+   * A hoisted install lives outside the project root by definition, so recognising one requires the caller
+   * to name the boundary it belongs to — the resolver will not walk past a boundary nobody named, which is
+   * what stopped a stray ancestor `node_modules` from becoming "the project's Cypress".
+   *
+   * Defaults to the resolved project root: the strictest honest answer, in which nothing outside the
+   * project can be shown to belong to it.
+   */
+  readonly workspaceRoot?: string;
 }

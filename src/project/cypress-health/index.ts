@@ -133,8 +133,6 @@ export {
 
 export type {
   CypressResolutionDetail,
-  ModulePathResolver,
-  ResolutionFileSystem,
   ResolveCypressPackageOptions,
 } from "./resolution.js";
 

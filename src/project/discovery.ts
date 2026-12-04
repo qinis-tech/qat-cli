@@ -15,6 +15,13 @@
  * command that wants to report what it found, including that there is nothing to find. An error is a decision to
  * stop. Collapsing them would make the diagnosis impossible to obtain without catching an exception.
  *
+ * ## Where the installation fact comes from
+ *
+ * From `detection.installation`, the resolver's snapshot — never from `detection.packages`, which carries the
+ * declaration and the manifest only. That separation is what makes `found` a reliable presence test: a package
+ * whose version could not be read is still installed, and this file distinguishes that from an absent package
+ * because the two have different messages and the same remedy.
+ *
  * ## What this file does not do
  *
  * It reads no `package.json`, no `node_modules` manifest, and no configuration filename. Package metadata lives in
@@ -51,9 +58,11 @@ import {
 import {
   detectCypress,
   DetectionVerdict,
+  type DetectionInstallation,
+  type DetectionPackageEvidence,
   type UndetectedProject,
 } from "./cypress-detection/index.js";
-import type { PackageDiscovery } from "./package-discovery/index.js";
+import { installationSourceOf } from "./cypress-detection/installation.js";
 
 /**
  * Whether a directory contains something that identifies it as a project root.
@@ -148,7 +157,7 @@ async function firstExistingDirectory(
  * @throws {InvalidProjectError} when no project root is found (`QAT2001`), the directory is not a Cypress project
  *   (`QAT2002`), its configuration is in a format QAT cannot read (`QAT2003`), or two configurations exist
  *   (`QAT2004`).
- * @throws {MissingDependencyError} when a framework is configured but not installed.
+ * @throws {MissingDependencyError} when a framework is configured but not installed, or installed but unreadable.
  */
 export async function discoverProject(
   options: ProjectDiscoveryOptions = {},
@@ -169,8 +178,14 @@ export async function discoverProject(
 
   const root = await resolveRoot(start, options);
 
+  // The boundary is forwarded, never derived. `searchParents` and `maxParentDepth` decide where the *project*
+  // is; this decides whose *dependencies* the project may claim, and conflating the two is how a monorepo
+  // member ends up reporting a sibling's copy. Absent, the resolver's own default applies: the project root.
   const detection = await detectCypress(root, {
     maxDepth: DEFAULT_MAX_PARENT_DEPTH,
+    ...(options.workspaceRoot === undefined
+      ? {}
+      : { workspaceRoot: options.workspaceRoot }),
   });
 
   // The verdict is narrowed here rather than inside the engine, because whether a non-detection is fatal depends
@@ -180,14 +195,22 @@ export async function discoverProject(
     throw detectionError(detection, root);
   }
 
-  const { packages } = detection;
-  const installation = packages.installation;
+  const { packages, installation } = detection;
 
   // Detected and not installed is a supported project with a dependency missing: one install command, and a
   // different code from every failure above. Detection deliberately does not judge this, because identifying a
   // project and being able to run it are two questions.
-  if (installation === undefined) {
-    throw missingDependencyError(packages, root, detection.configuration);
+  //
+  // An unreadable version reaches the same conclusion through the same error: the package is there, nothing can
+  // describe it, and the next step is to reinstall. The message differs, the code does not — one condition, one
+  // remedy.
+  if (!installation.found || installation.version === null) {
+    throw missingDependencyError(
+      packages,
+      installation,
+      root,
+      detection.configuration,
+    );
   }
 
   const manifest = packages.manifest;
@@ -227,12 +250,13 @@ export async function discoverProject(
     root,
     name: metadata?.name ?? basename(root),
     framework: Framework.Cypress,
-    // Assembled from the installed package rather than looked up here, so the version and its provenance come from
-    // one place.
+    // Assembled from the installation snapshot rather than looked up here, so the version and its provenance come
+    // from one place. The source is translated: the resolver says *where* it was found, the domain says *whose copy
+    // it is*.
     installation: {
       framework: Framework.Cypress,
       version: installation.version,
-      source: installation.source,
+      source: installationSourceOf(installation.source),
     },
     // Absent, not `undefined`, when the manifest does not declare the framework — a hoisted workspace install is
     // the ordinary case rather than a missing value to be repaired.
@@ -312,10 +336,11 @@ function detectionError(
  * `cypress/` directory is usually a configuration that was deleted.
  */
 function incompleteMessage(detection: UndetectedProject, root: string): string {
-  const { declaration, installation } = detection.packages;
+  const { declaration } = detection.packages;
+  const { installation } = detection;
 
-  if (installation !== undefined) {
-    return `Cypress ${installation.version} is installed in ${root}, but no configuration file was found.`;
+  if (installation.found) {
+    return `Cypress ${installation.version ?? "(unknown version)"} is installed in ${root}, but no configuration file was found.`;
   }
 
   if (declaration !== undefined) {
@@ -344,27 +369,31 @@ function configurationRemediation(
 }
 
 /**
- * The failure for a detected project with no installed framework.
+ * The failure for a detected project whose installed framework cannot be used.
  *
- * Two shapes, because they have two fixes. Declared but not installed is one install command; detected with no
- * declaration at all is a hoisted or global install that has gone missing.
+ * Three shapes, because they have three messages and one remedy. Declared but not installed is one install command;
+ * detected with no declaration at all is a copy somebody placed by hand that has gone missing; installed with an
+ * unreadable version is a broken manifest. All three end in "install or reinstall it", which is why they share a
+ * code — the message is where the difference lives, and it is the only part a reader acts on.
  */
 function missingDependencyError(
-  packages: PackageDiscovery,
+  packages: DetectionPackageEvidence,
+  installation: DetectionInstallation,
   root: string,
   configFile: string,
 ): MissingDependencyError {
   const { declaration } = packages;
 
   const message =
-    declaration === undefined
-      ? `No Cypress dependency is declared in ${root}, and Cypress is not installed.`
-      : `Cypress is declared in ${declaration.section} but is not installed.`;
+    unreadableMessage(installation, root) ?? missingMessage(declaration, root);
 
   return new MissingDependencyError(ErrorCode.dependencyMissing, message, {
     context: {
       root,
       configFile,
+      // Named so a report can distinguish the three without parsing the message, and computed by one
+      // exhaustive decision rather than a nested conditional that reads differently each time it is edited.
+      reason: dependencyReason(installation),
       ...(declaration === undefined
         ? {}
         : {
@@ -374,6 +403,47 @@ function missingDependencyError(
     },
     remediation: "Install it with the package manager this project uses.",
   });
+}
+
+/**
+ * Which of the three dependency failures this is.
+ *
+ * A closed set, so a consumer can group the failures without reading prose. `unusable` is the case this file does
+ * not otherwise name: a package was identified but the surrounding check rejected it for a reason recorded
+ * elsewhere — the message still points at reinstalling, because that is the one action common to all three.
+ */
+type DependencyFailureReason =
+  "not-installed" | "unusable" | "version-unreadable";
+
+function dependencyReason(
+  installation: DetectionInstallation,
+): DependencyFailureReason {
+  if (!installation.found) return "not-installed";
+  return installation.version === null ? "version-unreadable" : "unusable";
+}
+
+/** The message for an installed package whose version cannot be read, or `undefined`. */
+function unreadableMessage(
+  installation: DetectionInstallation,
+  root: string,
+): string | undefined {
+  if (!installation.found || installation.version !== null) return undefined;
+
+  // `??` rather than a conditional: the fallback is the tested value, which is the whole shape the nullish
+  // operator exists for — and the reader does not have to compare two branches to see that.
+  const where = installation.packageDirectory ?? root;
+
+  return `Cypress is installed in ${where}, but its version could not be read; reinstall it.`;
+}
+
+/** The message for a package that is genuinely absent. */
+function missingMessage(
+  declaration: DetectionPackageEvidence["declaration"],
+  root: string,
+): string {
+  return declaration === undefined
+    ? `No Cypress dependency is declared in ${root}, and Cypress is not installed.`
+    : `Cypress is declared in ${declaration.section} but is not installed.`;
 }
 
 /**

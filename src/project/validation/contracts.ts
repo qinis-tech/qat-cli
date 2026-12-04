@@ -125,6 +125,15 @@ export interface AssessmentOptions {
    * must not be able to hide an unsupported interpreter behind it.
    */
   readonly outcomes?: readonly CheckOutcome[];
+
+  /**
+   * Outermost directory the dependency search may inspect.
+   *
+   * Forwarded unchanged, never derived here. Assessment is a view over a detection, and a detection performed
+   * under a different boundary is a different project — so a caller that names one for discovery must name the
+   * same one for assessment, or the report and the verdict will describe two trees.
+   */
+  readonly workspaceRoot?: string;
 }
 
 /**

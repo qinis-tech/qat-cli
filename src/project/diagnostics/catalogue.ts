@@ -76,16 +76,9 @@
  *
  * ## Why no `QAT-H` number is written down here
  *
- * This header used to say which numeric range each owner occupied — "these are H018 to H029, those are
- * H030 to H037". It was accurate on the day it was written and became wrong the first time a code was
- * inserted in the middle, which is what adding a group of checks does. The reader is then holding two
- * contradictory facts: a module that reports H031 and a paragraph insisting H031 means something else.
- *
  * A number in prose is a duplicate of an allocation that lives in the code, and there is no test that
- * can compare the two. That is the same argument this file makes about the Node floor one section
- * below — a policy restated is a policy that drifts — applied to the one place it had not been
- * applied. So owners are named by *module* and by *prefix*, which stay true as codes are added, and the
- * numbers live in exactly one place.
+ * can compare the two. Owners are therefore named by *module* and by *prefix*, which stay true as codes
+ * are added, and the numbers live in exactly one place.
  *
  * ## Severity here answers for the project, not for an operation
  *
@@ -110,6 +103,14 @@
  * These are the only two placement facts this layer keeps, and it keeps them because a directory entry
  * is all they need: "a directory exists at this name" and "a file with a configuration name exists under
  * `cypress/`" are both answers to a name probe.
+ *
+ * ## Why one branch, not two parallel orderings
+ *
+ * A prior version derived the explanation in the entry and the remedy in a helper, and kept the two
+ * branch lists in step by comment and by care. That is a duplicated decision, and it fails the way
+ * duplicated decisions fail: silently, the first time one list gains a branch the other does not. Both
+ * are now produced by a single ordered walk, so an explanation can no longer be handed a remedy that
+ * contradicts it.
  *
  * ## Why this catalogue holds no runtime entry
  *
@@ -162,7 +163,6 @@
  * rather than restating it: one constant, so the layer that finds a legacy file and the layer that
  * advises about it cannot disagree about when a legacy file stopped being usable.
  */
-
 import {
   DiagnosticCode,
   DiagnosticSeverity,
@@ -182,15 +182,10 @@ import { NODE_MODULES_DIRECTORY, PACKAGE_MANIFEST_FILE } from "../contracts.js";
  * the other a choice about support, and a single value serving both would make the next change to either
  * look like a change to the other.
  *
- * This is also why it survived the removal of the Node floor that used to sit in the checks layer. That
- * number was a support policy restated from `engines.node`; this one is not restated from anything,
- * because nothing declares it.
- *
  * It is exported because the Cypress-configuration verdict's legacy advisory reads it here rather than
- * restating it. That docblock deliberately no longer says *how many* readers it has: a count is another
- * restatable claim, and the whole argument of this file is that restated facts drift. A second literal
- * there would be a second answer to "when did the format change", and the two would diverge at the next
- * Cypress major rather than immediately — which is the worst time to discover it.
+ * restating it. A second literal there would be a second answer to "when did the format change", and the
+ * two would diverge at the next Cypress major rather than immediately — which is the worst time to
+ * discover it.
  */
 export const MINIMUM_CYPRESS_MAJOR = 10;
 
@@ -277,6 +272,20 @@ function listOf(values: readonly string[]): string {
 }
 
 /**
+ * Attaches a path to a message when one is known.
+ *
+ * Written as a helper rather than a conditional spread at each call site so the branch that has no path
+ * stays a single object literal, and so an empty-list edge cannot slip an `undefined` into a field the
+ * serialised finding expects to be a string or absent.
+ */
+function withPath(
+  text: DiagnosticText,
+  path: string | undefined,
+): DiagnosticText {
+  return path === undefined ? text : { ...text, path };
+}
+
+/**
  * Whether anything in the tree says "Cypress".
  *
  * The question `FrameworkNotDetected` is actually asking, and the one that separates it from
@@ -285,9 +294,7 @@ function listOf(values: readonly string[]): string {
  * belongs here.
  *
  * Written as a predicate over the facts rather than as a second `describe` branch, because the two codes
- * are selected upstream by detection and this catalogue only renders whichever it is handed. Keeping the
- * predicate here means the answer is derived from the same facts the entries read, rather than from a
- * caller's assumption about which code it should pass.
+ * are selected upstream by detection and this catalogue only renders whichever it is handed.
  */
 function hasCypressEvidence(facts: DiagnosticFacts): boolean {
   return (
@@ -302,44 +309,86 @@ function hasCypressEvidence(facts: DiagnosticFacts): boolean {
 }
 
 /**
- * What to suggest when there is no *usable* configuration.
+ * Describes "Cypress is here, its configuration file is not".
  *
- * Ordered by specificity, and in the **same order as the explanations that call it** — because a remedy
- * and its explanation are one message, and a reader told "Cypress 13.6.0 is installed but there is no
- * configuration file" and then advised "you are probably one directory too high" has been handed two
- * incompatible diagnoses of the same project.
+ * One ordered walk produces the explanation, the remedy and the path together. The order is by
+ * specificity, and every branch below states something the probe actually observed — which is what keeps
+ * the sentence truthful when detection hands this code over for a tree that has no Cypress evidence at
+ * all.
+ *
+ * The order matters twice, and that is exactly why it exists in one place:
  *
  * 1. A directory on the path — creating a file cannot succeed, so say what is actually in the way.
  * 2. A configuration one directory away — the file exists, so sending the reader to write another one
  *    creates a second project instead of finding the first.
- * 3. Cypress evidence in *this* directory — the fix is a file here, not a different working directory.
- * 4. A declared workspace — the reader is almost certainly one level too high.
- * 5. Nothing known — the honest general instruction.
+ * 3. Cypress installed here — the fix is a file in this directory.
+ * 4. Cypress declared here — the same fix, but the sentence names the section to explain why it is not
+ *    running yet.
+ * 5. A `cypress/` directory with no configuration — the fix is a file, and saying which fact was seen
+ *    stops the reader wondering whether the directory was even noticed.
+ * 6. No evidence — either the reader is one directory too high, or there is genuinely nothing here.
  *
  * The file is named in every branch because the alternative reading is now live: "create a configuration
  * file" in a project that already has `qat.config.json` sounds like advice to create a second one of
  * those, which would satisfy the instruction and change nothing about the condition being reported.
  */
-function configurationRemedy(facts: DiagnosticFacts): string {
+function describeMissingConfiguration(facts: DiagnosticFacts): DiagnosticText {
   if (facts.occupiedConfigurationPaths.length > 0) {
-    return `Rename or remove the directory at ${listOf(facts.occupiedConfigurationPaths)}, then create ${CONFIG_FILE_EXAMPLE}.`;
+    return withPath(
+      {
+        explanation: `A directory occupies ${listOf(facts.occupiedConfigurationPaths)} in ${facts.root}, so no Cypress configuration file can be found there.`,
+        remediation: `Rename or remove the directory at ${listOf(facts.occupiedConfigurationPaths)}, then create ${CONFIG_FILE_EXAMPLE}.`,
+      },
+      facts.occupiedConfigurationPaths[0],
+    );
   }
 
   if (facts.misplacedConfigurations.length > 0) {
-    return `Move ${listOf(facts.misplacedConfigurations)} to the project root and rename it to cypress.config.ts.`;
+    return withPath(
+      {
+        explanation: `A Cypress configuration exists in ${facts.root}, but not where Cypress looks: ${listOf(facts.misplacedConfigurations)}.`,
+        // "Keep its format": a legacy `cypress.json` moved to the root is correct as-is, and advising a
+        // rename to `.ts` would send the reader through a migration they did not ask for.
+        remediation: `Move ${listOf(facts.misplacedConfigurations)} to the project root, keeping the format that release of Cypress reads.`,
+      },
+      facts.misplacedConfigurations[0],
+    );
   }
 
-  // Cypress is evidenced *here*. The next step is a file in this directory, and telling the reader to
-  // run somewhere else would contradict the explanation they were just given.
-  if (hasCypressEvidence(facts)) {
-    return `Create ${CONFIG_FILE_EXAMPLE} in ${facts.root}.`;
+  if (facts.installationVersion !== undefined) {
+    return {
+      explanation: `Cypress ${facts.installationVersion} is installed in ${facts.root}, but no Cypress configuration file was found.`,
+      remediation: `Create ${CONFIG_FILE_EXAMPLE} in ${facts.root}.`,
+    };
   }
 
-  if (facts.workspaces.length > 0) {
-    return `This looks like a workspace root (${listOf(facts.workspaces)}). Run the command from the package directory that contains the Cypress project.`;
+  if (facts.declaration !== undefined) {
+    return {
+      explanation: `Cypress is declared in ${facts.declaration.section}, but there is no Cypress configuration file in ${facts.root}.`,
+      remediation: `Create ${CONFIG_FILE_EXAMPLE} in ${facts.root}.`,
+    };
   }
 
-  return `Create ${CONFIG_FILE_EXAMPLE} for Cypress, or run this in the right directory.`;
+  if (facts.hasCypressDirectory) {
+    return {
+      explanation: `A cypress directory was found in ${facts.root}, but no Cypress configuration file.`,
+      remediation: `Create ${CONFIG_FILE_EXAMPLE} in ${facts.root}.`,
+    };
+  }
+
+  // Reached only when detection selected this code with no Cypress evidence at all. That is a defect in
+  // the caller rather than a condition of the project, so the sentence stays truthful and general instead
+  // of claiming a situation the facts do not describe — but it is phrased to remain correct if a future
+  // caller does exactly this.
+  return {
+    explanation: hasCypressEvidence(facts)
+      ? `A Cypress project was found in ${facts.root}, but no Cypress configuration file.`
+      : `No Cypress configuration file was found in ${facts.root}.`,
+    remediation:
+      facts.workspaces.length === 0
+        ? `Create ${CONFIG_FILE_EXAMPLE} for Cypress, or run this in the right directory.`
+        : `This looks like a workspace root (${listOf(facts.workspaces)}). Run the command from the package directory that contains the Cypress project.`,
+  };
 }
 
 export const GUIDANCE: Readonly<Record<DiagnosticCode, Guidance>> = {
@@ -370,60 +419,9 @@ export const GUIDANCE: Readonly<Record<DiagnosticCode, Guidance>> = {
 
   [DiagnosticCode.ConfigurationMissing]: {
     severity: DiagnosticSeverity.Error,
-
-    describe: (facts) => {
-      // Most specific first. The two placement branches exist because a file probe answers "is there a
-      // regular file with this name", so a directory on the path and a configuration inside `cypress/`
-      // both arrive here as "missing" — and both make the generic remedy actively wrong.
-      if (facts.occupiedConfigurationPaths.length > 0) {
-        return {
-          explanation: `A directory occupies ${listOf(facts.occupiedConfigurationPaths)} in ${facts.root}, so no Cypress configuration file can be found there.`,
-          remediation: configurationRemedy(facts),
-        };
-      }
-
-      if (facts.misplacedConfigurations.length > 0) {
-        return {
-          explanation: `A Cypress configuration exists in ${facts.root}, but not where Cypress looks: ${listOf(facts.misplacedConfigurations)}.`,
-          remediation: configurationRemedy(facts),
-        };
-      }
-
-      // Then the four causes that have four different next steps: one file to create, the same file plus
-      // an install, a configuration that was deleted, or a directory that never had one. The last branch
-      // exists so the message never claims a `cypress` directory was found when the facts do not say so.
-      if (facts.installationVersion !== undefined) {
-        return {
-          explanation: `Cypress ${facts.installationVersion} is installed in ${facts.root}, but no Cypress configuration file was found.`,
-          remediation: configurationRemedy(facts),
-        };
-      }
-
-      if (facts.declaration !== undefined) {
-        return {
-          explanation: `Cypress is declared in ${facts.declaration.section}, but there is no Cypress configuration file in ${facts.root}.`,
-          remediation: configurationRemedy(facts),
-        };
-      }
-
-      if (facts.hasCypressDirectory) {
-        return {
-          explanation: `A cypress directory was found in ${facts.root}, but no Cypress configuration file.`,
-          remediation: configurationRemedy(facts),
-        };
-      }
-
-      // Reached only when detection selected this code with no Cypress evidence at all. That is a defect
-      // in the caller rather than a condition of the project, so the sentence stays truthful and general
-      // instead of claiming a situation the facts do not describe — but it is phrased to remain correct
-      // if a future caller does exactly this.
-      return {
-        explanation: hasCypressEvidence(facts)
-          ? `A Cypress project was found in ${facts.root}, but no Cypress configuration file.`
-          : `No Cypress configuration file was found in ${facts.root}.`,
-        remediation: configurationRemedy(facts),
-      };
-    },
+    // The whole message comes from one ordered walk, so the remedy can never describe a different
+    // situation from the explanation printed above it.
+    describe: describeMissingConfiguration,
   },
 
   [DiagnosticCode.ConfigurationAmbiguous]: {
@@ -456,9 +454,9 @@ export const GUIDANCE: Readonly<Record<DiagnosticCode, Guidance>> = {
           ? `${facts.root} uses a Cypress configuration format this build cannot use.`
           : `${facts.root} uses ${listOf(facts.unsupportedConfigurations)}, which this build cannot use as a Cypress configuration.`;
 
-      // Joined from parts rather than concatenated with hand-placed spaces. The previous version spliced
-      // this clause directly after "…and later load." and produced "load.This project has…" because the
-      // leading space the comment promised was never in the value.
+      // Joined from parts rather than concatenated with hand-placed spaces. An earlier version spliced a
+      // clause directly after "…and later load." and produced "load.This project has…" because the leading
+      // space the comment promised was never in the value.
       const remediation = [
         `Move the settings into cypress.config.ts, which Cypress ${MINIMUM_CYPRESS_MAJOR} and later load.`,
         facts.installationVersion === undefined
@@ -469,15 +467,12 @@ export const GUIDANCE: Readonly<Record<DiagnosticCode, Guidance>> = {
         .filter((part) => part !== "")
         .join(" ");
 
-      return {
-        explanation,
-        remediation,
+      return withPath(
+        { explanation, remediation },
         // The first one, because a project with two unusable configurations has bigger problems than this
         // message.
-        ...(facts.unsupportedConfigurations[0] === undefined
-          ? {}
-          : { path: facts.unsupportedConfigurations[0] }),
-      };
+        facts.unsupportedConfigurations[0],
+      );
     },
   },
 
@@ -517,7 +512,9 @@ export const GUIDANCE: Readonly<Record<DiagnosticCode, Guidance>> = {
       // unknown — a message that omitted it would read as though the configuration were the problem on its
       // own.
       explanation: `Cypress ${facts.installationVersion ?? "unknown"} is installed, but ${facts.configurations[0] ?? "the configuration"} uses the format introduced in Cypress ${MINIMUM_CYPRESS_MAJOR}.`,
-      remediation: `Upgrade Cypress to ${MINIMUM_CYPRESS_MAJOR} or later, or restore a cypress.json configuration.`,
+      // Both halves matter: the upgrade is the forward fix, and the legacy file is the escape hatch for a
+      // project that must stay pinned below the format change.
+      remediation: `Upgrade Cypress to ${MINIMUM_CYPRESS_MAJOR} or later, or restore a cypress.json configuration that this release reads.`,
       ...(facts.configurations[0] === undefined
         ? {}
         : { path: facts.configurations[0] }),

@@ -478,7 +478,10 @@ describe("edges and boundaries", () => {
       CYPRESS_MANIFEST,
     );
 
-    const context = await discoverProject({ cwd: root });
+    // The boundary is named because it cannot be guessed. A hoisted copy is outside the member by
+    // construction, and the resolver's refusal to walk past an unnamed boundary is the property that keeps a
+    // sibling checkout or a global install from being mistaken for this project's dependency.
+    const context = await discoverProject({ cwd: root, workspaceRoot: base });
 
     expect(context.installation.source).toBe("workspace");
     // The member does not declare the framework itself, which is the ordinary hoisted shape.

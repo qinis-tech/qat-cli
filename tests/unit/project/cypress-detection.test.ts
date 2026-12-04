@@ -21,6 +21,14 @@ import {
  * The list below is the specification of what this tool reads. Deriving it from `CYPRESS_CONFIG_FILES` would make
  * the parameterised case pass for whatever the source happens to contain — including nothing — so a format removed
  * from the implementation would take its own test with it.
+ *
+ * ## Declaration and installation are read from different fields
+ *
+ * `packages` carries what the project *declared* and the manifest it came from. `installation` is the resolver's
+ * snapshot and answers what is actually on disk, with an explicit `found` flag so an installed-but-unreadable
+ * package is not confused with an absent one. Reading `packages.installation` is a property access on a type that
+ * has no such member, and at runtime it is simply `undefined` — which is how a suite can go green on a contract
+ * change until an assertion finally notices.
  */
 const CONFIGURATION_FILES = [
   "cypress.config.ts",
@@ -161,9 +169,12 @@ describe("a supported Cypress project", () => {
     const detection = await detectCypress(root);
 
     // Identified, and not runnable. Detection reports the first fact; the missing dependency is the caller's
-    // problem and a different code.
+    // problem and a different code. `found` rather than a truthiness test, because "no package" and "a package
+    // whose version cannot be read" are different states and only one of them is fixable by installing.
     expect(detection.verdict).toBe(DetectionVerdict.Detected);
-    expect(detection.packages.installation).toBeUndefined();
+    expect(detection.installation.found).toBe(false);
+    expect(detection.installation.version).toBeNull();
+    expect(detection.installation.packageDirectory).toBeNull();
     expect(detection.packages.declaration).toMatchObject({
       section: "devDependencies",
     });
@@ -295,7 +306,12 @@ describe("version", () => {
 
     const detection = await detectCypress(root);
 
-    expect(detection.packages.installation?.version).toBe("13.15.0");
+    // Two facts from two owners: resolution says what is on disk, discovery says what was asked for. Reading
+    // either from the other's field is how the values drift apart while both look plausible.
+    expect(detection.installation.found).toBe(true);
+    expect(detection.installation.version).toBe("13.15.0");
+    expect(detection.installation.source).toBe("direct");
+    expect(detection.installation.candidateCount).toBe(1);
     expect(detection.packages.declaration?.range).toBe("^13.15.0");
   });
 
@@ -308,7 +324,9 @@ describe("version", () => {
     const detection = await detectCypress(root);
 
     // A range is what was asked for; a version is what was delivered. Nothing has reported the second.
-    expect(detection.packages.installation).toBeUndefined();
+    expect(detection.installation.found).toBe(false);
+    expect(detection.installation.version).toBeNull();
+    expect(detection.packages.declaration?.range).toBe("^13.15.0");
   });
 });
 
@@ -337,9 +355,12 @@ describe("absence", () => {
       "node_modules/cypress/package.json": CYPRESS_MANIFEST,
     });
 
-    await expect(detectCypress(root)).resolves.toMatchObject({
-      verdict: DetectionVerdict.Incomplete,
-    });
+    const detection = await detectCypress(root);
+
+    expect(detection.verdict).toBe(DetectionVerdict.Incomplete);
+    // The evidence that makes it "incomplete" rather than "absent" is the installation, and it is the resolver's
+    // answer rather than a presence test on a field.
+    expect(detection.installation.found).toBe(true);
   });
 });
 
@@ -432,7 +453,7 @@ describe("unsupported formats", () => {
 });
 
 describe("boundaries", () => {
-  it("finds a hoisted install exactly at the depth boundary and not one level further", async () => {
+  it("finds a hoisted install exactly at the workspace boundary and not one level further", async () => {
     const base = await makeTree({
       "node_modules/cypress/package.json": CYPRESS_MANIFEST,
       "a/b/package.json": manifest(),
@@ -441,15 +462,23 @@ describe("boundaries", () => {
 
     const nested = join(base, "a", "b");
 
-    await expect(detectCypress(nested, { maxDepth: 2 })).resolves.toMatchObject(
-      {
-        verdict: DetectionVerdict.Detected,
-      },
-    );
+    // Hoisting is a boundary question, not a depth question: the resolver inspects module directories from the
+    // project up to the approved workspace root, so naming that root is what makes the ancestor's copy this
+    // project's own.
+    const hoisted = await detectCypress(nested, { workspaceRoot: base });
 
-    // Detected either way, because the configuration is local; the difference is whether the install was found.
-    const short = await detectCypress(nested, { maxDepth: 1 });
-    expect(short.packages.installation).toBeUndefined();
+    expect(hoisted.verdict).toBe(DetectionVerdict.Detected);
+    expect(hoisted.installation.found).toBe(true);
+    // The boundary itself rather than an intermediate level: `a` has no module directory, so the copy that
+    // answered is the one at the workspace root.
+    expect(hoisted.installation.source).toBe("workspace");
+
+    // The default boundary is the project root, which is the strictest honest answer: a copy outside it is not
+    // this project's, so resolution does not find one and detection says so.
+    const local = await detectCypress(nested);
+
+    expect(local.verdict).toBe(DetectionVerdict.Detected);
+    expect(local.installation.found).toBe(false);
   });
 
   it("finds a misplaced configuration only at the fixed depth it probes", async () => {
@@ -482,7 +511,8 @@ describe("non-functional behaviour", () => {
 
   it("does not require an executable Cypress to be present", async () => {
     // The installed manifest declares no `bin` and no binary exists, so anything that ran Cypress would fail.
-    // Detection succeeds, which is the observable form of "it did not launch it".
+    // Detection succeeds and still records the installation, which is the observable form of "it did not launch
+    // it" — and of "a missing executable does not make a present package absent".
     const root = await makeTree(
       cypressProject({
         "node_modules/cypress/package.json": JSON.stringify({
@@ -492,15 +522,17 @@ describe("non-functional behaviour", () => {
       }),
     );
 
-    await expect(detectCypress(root)).resolves.toMatchObject({
-      verdict: DetectionVerdict.Detected,
-    });
+    const detection = await detectCypress(root);
+
+    expect(detection.verdict).toBe(DetectionVerdict.Detected);
+    expect(detection.installation.found).toBe(true);
+    expect(detection.installation.version).toBe("13.15.0");
   });
 
   it("is deterministic: two calls produce deeply equal results", async () => {
     const root = await makeTree(cypressProject());
 
-    // Eight probes per call now, run concurrently — `Promise.all` preserves input order, so the evidence and the
+    // Four readings per call, run concurrently — `Promise.all` preserves input order, so the evidence and the
     // verdict are identical however the filesystem completes them.
     expect(await detectCypress(root)).toStrictEqual(await detectCypress(root));
   });

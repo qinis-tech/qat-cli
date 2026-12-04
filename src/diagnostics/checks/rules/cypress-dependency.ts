@@ -27,6 +27,13 @@
  * a version number repeated in a check, a README and a CI matrix is three numbers after the first release
  * that forgets two of them.
  *
+ * ## What "outside this project" means now
+ *
+ * A copy hoisted to an ancestor's module directory *inside the approved workspace* is this project's
+ * dependency and is accepted. What is refused is a copy from QAT's own installation, from a global prefix,
+ * or from anywhere outside the workspace. The wording below states that distinction explicitly, because
+ * telling a monorepo user to install a second copy would be worse than saying nothing.
+ *
  * ## Evidence
  *
  * Built from an allowlist, never by spreading raw observation. A finding may reach a shared CI log, a JSON
@@ -34,7 +41,6 @@
  * Absolute paths in particular never appear: where the package was found is available from the collector
  * for verbose logs, and a home directory does not belong in a report.
  */
-
 import type {
   CheckCategory,
   CheckFinding,
@@ -328,6 +334,9 @@ interface DependencyGuidance {
  * Renderers take `DependencyFacts` so a message can quote what was actually observed — the field it was declared
  * in, the specifier, the installed version. A renderer that ignored its facts produced sentences with empty
  * placeholders, which is how "declared in ( )" reached users.
+ *
+ * Commands inside these strings are escaped deliberately: an unescaped backtick closes the surrounding
+ * template and the file stops parsing, which is a worse outcome than a badly worded suggestion.
  */
 function createDependencyGuidance(
   options: CypressDependencyCheckOptions,
@@ -369,25 +378,32 @@ function createDependencyGuidance(
     }),
 
     CYPRESS_INSTALLED_BUT_UNDECLARED: (facts) => ({
-      explanation: `Cypress ${facts.installedVersion ?? "(unknown version)"} is installed in node_modules but package.json does not declare it. The project works on this machine and will not reproduce on a clean checkout.`,
+      // "in this project" rather than "in node_modules": with a symlinked store or a hoisted workspace the
+      // package may live somewhere a reader would not think to look, and the location is not the point.
+      explanation: `Cypress ${facts.installedVersion ?? "(unknown version)"} is installed in this project but package.json does not declare it. The project works on this machine and will not reproduce on a clean checkout.`,
       remediation: `Record the dependency so a clean install reproduces it:
   npm install --save-dev ${CYPRESS_PACKAGE_NAME}@${facts.installedVersion ?? installTarget}`,
     }),
 
-    // The subtle failure: something answered, but it was not this project's Cypress.
+    // The subtle failure: something answered, but it was not this project's Cypress. The distinction matters,
+    // because a hoisted copy inside the approved workspace *is* accepted — telling a monorepo user to install a
+    // second copy would create the duplicate this check exists to prevent.
     CYPRESS_RESOLUTION_REJECTED_OUTSIDE_PROJECT: () => ({
       explanation:
-        "The Cypress package resolved from outside this project. A globally installed or workspace-hoisted Cypress was found, and QAT will not treat it as this project's dependency.",
-      remediation: `Install Cypress locally for this project:
+        "The Cypress package that answered resolves outside this project's workspace, so QAT will not treat it as this project's dependency. A copy hoisted to a shared directory inside the workspace is accepted; one from a global prefix, a sibling checkout or the tool's own installation is not.",
+      remediation: `Install Cypress as a dependency of this project:
   npm install --save-dev ${CYPRESS_PACKAGE_NAME}@${installTarget}
-If you believe a global install is being picked up, check with \`npm ls -g ${CYPRESS_PACKAGE_NAME}\`.${policyPointer}`,
+If you suspect a global installation is being picked up, list global packages with \`npm ls -g ${CYPRESS_PACKAGE_NAME}\`.${policyPointer}`,
     }),
 
+    // Non-destructive by design: the diagnostic has established only that a manifest is unreadable, not that the
+    // directory is safe to remove, and the removal command differs per platform and per package manager.
     CYPRESS_MANIFEST_UNREADABLE: () => ({
       explanation:
         "A Cypress package directory exists but its package.json could not be read, so this installation is damaged.",
-      remediation: `Reinstall the package:
-  rm -rf node_modules/${CYPRESS_PACKAGE_NAME} && npm install`,
+      remediation: `Reinstall the package so its manifest is written again:
+  npm install
+If that reports the package as already installed, remove the ${CYPRESS_PACKAGE_NAME} directory from your package manager's module directory and install again.${policyPointer}`,
     }),
   };
 

@@ -556,13 +556,19 @@ describe("edge and corner cases", () => {
       "packages/app/cypress.config.ts": "",
     });
 
-    const diagnosis = await diagnoseProject(join(base, "packages", "app"));
+    // The boundary has to be named. Hoisting is a statement about where the package lives *relative to
+    // the approved workspace*, and detection's default — the project root — cannot see outside the
+    // member. Naming it here is also what makes the assertion below meaningful rather than accidental.
+    const diagnosis = await diagnoseProject(join(base, "packages", "app"), {
+      workspaceRoot: base,
+    });
 
     // Hoisting is the normal shape for a member and `installation.source` already says so. A warning here would make
     // the most common monorepo layout the noisiest one.
     expect(diagnosis.framework.installation).toMatchObject({
       source: "workspace",
     });
+    // No `DependencyUndeclared`: the install is real, it is simply not this member's own copy.
     expect(diagnosis.findings).toStrictEqual([]);
   });
 

@@ -26,6 +26,18 @@
  *
  * Building the gates is therefore the last step and the only step that knows about operations at all — one place
  * to read when the question is "what stops what".
+ *
+ * ## Every detection option is forwarded, never rebuilt
+ *
+ * `assessProject` takes the caller's options and passes the detection half of them through unchanged. An earlier
+ * version enumerated the one field it happened to need — `{ maxDepth }` — which silently dropped
+ * `workspaceRoot`, so a monorepo member was assessed as though its dependencies ended at its own directory and
+ * reported a missing dependency it did not have.
+ *
+ * The failure was invisible in every way that matters: the option existed, the type accepted it, and the
+ * docblock on `AssessmentOptions` promised the forwarding. A literal that lists fields is how a promise like
+ * that gets broken without anyone editing the promise, and the only durable answer is not to write such a
+ * literal at a seam.
  */
 import {
   CheckStatus,
@@ -49,7 +61,10 @@ import {
 } from "../../core/application/validation.js";
 import { DEFAULT_MAX_PARENT_DEPTH } from "../contracts.js";
 import { detectCypress } from "../cypress-detection/index.js";
-import type { CypressDetection } from "../cypress-detection/index.js";
+import type {
+  CypressDetection,
+  DetectionOptions,
+} from "../cypress-detection/index.js";
 import {
   diagnosisFrom,
   unreadableProjectDiagnosis,
@@ -66,6 +81,36 @@ import { classifyLayout } from "./layout-policy.js";
 import { REQUIREMENTS } from "./rules.js";
 
 /**
+ * The detection options implied by a caller's assessment options.
+ *
+ * The seam between assessment and detection, and the reason it is a function rather than an object literal at
+ * the call site: a literal that lists fields compiles just as well when a field is missing, which is precisely
+ * how `workspaceRoot` was lost here once and in two sibling call sites before that.
+ *
+ * Only two fields cross, and each crosses for a reason:
+ *
+ * - `maxDepth` — how far discovery climbs for a hoisted package or an ancestor root.
+ * - `workspaceRoot` — whose dependencies the project may claim at all.
+ *
+ * `outcomes` deliberately does not cross: it is a fact the *checks* established, and detection is a reading of
+ * the tree that must not be influenced by what a test run later learned.
+ *
+ * If a shared helper for this exists (`detectionOptions`), this is the one place to replace — every caller
+ * benefits and none has to be audited again.
+ */
+function detectionOptionsFor(options: AssessmentOptions): DetectionOptions {
+  return {
+    maxDepth: options.maxDepth ?? DEFAULT_MAX_PARENT_DEPTH,
+    // Conditional spread rather than `workspaceRoot: options.workspaceRoot`: under
+    // `exactOptionalPropertyTypes` an explicit `undefined` is not the absent key that detection's
+    // "default to the project root" branch is written against.
+    ...(options.workspaceRoot === undefined
+      ? {}
+      : { workspaceRoot: options.workspaceRoot }),
+  };
+}
+
+/**
  * Assesses a detection result.
  *
  * Pure and synchronous. Given the same result it returns the same assessment, which is what lets a rule be
@@ -75,6 +120,10 @@ import { REQUIREMENTS } from "./rules.js";
  * is exactly the seam that must have one definition. A caller that will derive a verdict passes the wider
  * `VerdictAssessmentOptions`, which is assignable to this and makes the required field impossible to forget at
  * the call site that needs it.
+ *
+ * Detection options are accepted here and ignored: the tree has already been read, and re-reading it would be the
+ * second reading this layer exists to avoid. They are part of the same type so a caller has one object to build,
+ * not because this function has any use for them.
  */
 export function assessDetection(
   detection: CypressDetection,
@@ -127,10 +176,11 @@ export async function assessProject(
   root: string,
   options: AssessmentOptions = {},
 ): Promise<ProjectAssessment> {
-  const maxDepth = options.maxDepth ?? DEFAULT_MAX_PARENT_DEPTH;
-
   try {
-    return assessDetection(await detectCypress(root, { maxDepth }), options);
+    return assessDetection(
+      await detectCypress(root, detectionOptionsFor(options)),
+      options,
+    );
   } catch (error) {
     // Nothing was gather-able, so no requirement can be evaluated. The diagnosis is the whole answer, and its
     // findings are the only ones there are.

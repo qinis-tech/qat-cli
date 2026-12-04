@@ -31,7 +31,6 @@
  * assessment decided for *that* condition. The finding is the more specific statement, so a runner
  * deciding whether to block should prefer it when present — see the note on `CheckFinding.severity`.
  */
-
 import type {
   CheckCategory,
   CheckFinding,
@@ -391,14 +390,26 @@ Pre-releases are worth exercising deliberately, but not as a project default.${p
     // Reached when a version could not be read or could not be evaluated. Both mean the question was not
     // answered, so the message asks for evidence rather than asserting a compatibility problem nobody
     // observed.
-    CYPRESS_VERSION_UNKNOWN: (facts) => ({
-      explanation:
-        facts.detected === null
-          ? `QAT could not read a usable Cypress version from the installed package, so compatibility${facts.supportedRange === null ? "" : ` with ${facts.supportedRange}`} could not be checked.`
-          : `QAT could not evaluate Cypress ${facts.detected}${facts.supportedRange === null ? "" : ` against ${facts.supportedRange}`}${facts.supportedOrigin === null ? "" : ` (${facts.supportedOrigin})`}.`,
-      remediation: `Confirm the installed package is intact, then re-run \`qat doctor\`:
+    //
+    // The sentence is assembled from named fragments rather than nested inline ternaries: three levels of
+    // conditional inside one template is how one of these strings ends up malformed and unparseable.
+    CYPRESS_VERSION_UNKNOWN: (facts) => {
+      const comparedWith =
+        facts.supportedRange === null ? "" : ` against ${facts.supportedRange}`;
+      const origin =
+        facts.supportedOrigin === null ? "" : ` (${facts.supportedOrigin})`;
+      const knownTarget =
+        facts.supportedRange === null ? "" : ` with ${facts.supportedRange}`;
+
+      return {
+        explanation:
+          facts.detected === null
+            ? `QAT could not read a usable Cypress version from the installed package, so compatibility${knownTarget} could not be checked.`
+            : `QAT could not evaluate Cypress ${facts.detected}${comparedWith}${origin}.`,
+        remediation: `Confirm the installed package is intact, then re-run \`qat doctor\`:
   npm ls ${CYPRESS_PACKAGE_NAME}${policyPointer}`,
-    }),
+      };
+    },
   };
 
   return {
@@ -436,8 +447,9 @@ Pre-releases are worth exercising deliberately, but not as a project default.${p
 /**
  * Appends the supported range to a sentence when it was gathered.
  *
- * A tiny helper rather than a nested ternary in three templates: the range arrives from evidence and can
- * legitimately be absent, and every one of these sentences has to read correctly either way.
+ * The leading space is part of the value, not an accident of the call site: every sentence this is used
+ * in ends with a word, so `supports(13.x)` — the version without it — reads as a typo in a user-facing
+ * message. Keeping the space here means three call sites cannot disagree about it.
  */
 function rangeSuffix(facts: CompatibilityFacts): string {
   return facts.supportedRange === null ? "" : ` (${facts.supportedRange})`;
