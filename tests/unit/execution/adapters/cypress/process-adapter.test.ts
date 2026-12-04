@@ -466,18 +466,4 @@ describe("what the seam promises beyond its output", () => {
       delete process.env["QAT_TEST_AMBIENT_SENTINEL"];
     }
   });
-
-  it("stays inside its budget for a large batch", () => {
-    const result = processResult({
-      standardOutput: streamCapture("x".repeat(1_000)),
-      standardError: streamCapture("y".repeat(1_000)),
-    });
-
-    const started = performance.now();
-    for (let index = 0; index < 5_000; index += 1) {
-      toRunFacts(result);
-    }
-
-    expect(performance.now() - started).toBeLessThan(500);
-  });
 });

@@ -7,7 +7,7 @@
  * assertion that was satisfied by a different position.
  *
  * Two escapes appear in this file, and both are fixture-only. `request()` casts once, because a
- * real request comes from the pipeline and this fixture supplies only the eleven fields the module
+ * real request comes from the pipeline and this fixture supplies only the fields the module
  * under test reads. `baseUrlSource` is `never`, because it is one of the fields the module never
  * reads — the environment layer produces it, and a fixture that guessed its vocabulary would be
  * asserting against its own guess. When `tests/helpers/execution-request.ts` exists, both disappear
@@ -22,7 +22,10 @@ import {
   planOptions,
 } from "../../../../helpers/cypress-adapter.js";
 
-import type { ExecutionOptions } from "~/core/domain/execution.js";
+import {
+  ExecutionMode,
+  type ExecutionOptions,
+} from "~/core/domain/execution.js";
 import { ResolvedSecrets } from "~/core/domain/secret-values.js";
 import {
   buildCypressArguments,
@@ -101,7 +104,7 @@ function request(
     projectRoot: "/tmp/qat-project",
     environment: "staging",
     resolvedEnvironment: RESOLVED_ENVIRONMENT,
-    mode: "headless",
+    mode: ExecutionMode.Headless,
     browser: { name: "chrome", channel: null },
     specSelection: {},
     options: DEFAULT_OPTIONS,
@@ -121,6 +124,17 @@ function withOptions(
   return request({ options: { ...DEFAULT_OPTIONS, ...overrides } });
 }
 
+/**
+ * Assembles the input the planner takes.
+ *
+ * `specPatterns` is offered here as a convenience, not as a field of the input: the planner reads
+ * it from `options`, and the helper only shortens the spelling. Writing it in two places would
+ * reintroduce exactly the ambiguity the single field removed — whichever location a call site
+ * forgot to populate would silently win, and the symptom would be a run against every spec.
+ *
+ * An explicit `options.specPatterns` is honoured when no shorthand is given, so a test can pass a
+ * whole plan-options object and still mean what it says.
+ */
 function input(
   overrides: {
     readonly request?: CypressExecutionRequest;
@@ -129,13 +143,14 @@ function input(
     readonly specPatterns?: readonly string[];
   } = {},
 ): CypressInvocationInput {
-  const specPatterns = overrides.specPatterns ?? [];
-
   return {
     request: overrides.request ?? request(),
     installation: overrides.installation ?? installation(),
-    options: planOptions({ ...overrides.options, specPatterns }),
-    specPatterns,
+    options: planOptions({
+      ...overrides.options,
+      specPatterns:
+        overrides.specPatterns ?? overrides.options?.specPatterns ?? [],
+    }),
   };
 }
 
@@ -204,11 +219,14 @@ describe("the argument vector", () => {
     ).toHaveLength(1);
   });
 
-  it("asks for a window only when the request is not headless", () => {
+  it("asks for a window only when the request is interactive", () => {
+    // `ExecutionMode` names intent; `--headed` is the framework's spelling of it. There is no
+    // `"headed"` member, and passing one would now reach the exhaustive switch's `assertNever`
+    // and throw — which is the reason this test uses the domain constant rather than a literal.
     expect(buildCypressArguments(input()).arguments).not.toContain("--headed");
     expect(
       buildCypressArguments(
-        input({ request: request({ mode: "headed" as never }) }),
+        input({ request: request({ mode: ExecutionMode.Interactive }) }),
       ).arguments,
     ).toContain("--headed");
   });
@@ -322,6 +340,7 @@ describe("the command-line limit", () => {
       "cypress-arguments-too-large",
     ]);
     expect(args.issues[0]?.severity).toBe("blocking");
+    expect(args.issues[0]?.hint).not.toBe("");
   });
 
   it("accepts a vector that fits", () => {
@@ -374,6 +393,7 @@ describe("the child environment", () => {
     ]);
     expect(env.issues[0]?.path).toBe("environment.PATH");
     expect(env.issues[0]?.severity).toBe("blocking");
+    expect(env.issues[0]?.hint).not.toBe("");
   });
 
   it("adds resolved variables and resolved secrets", () => {

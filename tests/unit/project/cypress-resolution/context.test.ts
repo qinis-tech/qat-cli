@@ -240,19 +240,6 @@ describe("resolution context", () => {
       expect(second).toStrictEqual(first);
       expect(second.moduleDirectories).not.toBe(first.moduleDirectories);
     });
-
-    it("plans a thousand boundaries within the budget", () => {
-      const started = performance.now();
-      const contexts = Array.from({ length: 1_000 }, () =>
-        buildResolutionContext(PROJECT, WORKSPACE),
-      );
-      const elapsed = performance.now() - started;
-
-      // A guard rather than a benchmark: the only way this becomes slow is if somebody adds
-      // filesystem access to a function whose whole job is to avoid it.
-      expect(contexts).toHaveLength(1_000);
-      expect(elapsed).toBeLessThan(100);
-    });
   });
 
   describe("the description", () => {

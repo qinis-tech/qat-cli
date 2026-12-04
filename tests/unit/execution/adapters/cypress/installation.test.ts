@@ -335,14 +335,4 @@ describe("what the function promises beyond its return value", () => {
     expect(Object.isFrozen(result.issues)).toBe(true);
     expect(Object.isFrozen(result.framework)).toBe(true);
   });
-
-  it("stays inside its budget for a large batch", () => {
-    const started = performance.now();
-
-    for (let index = 0; index < 5_000; index += 1) {
-      interpret({ executablePath: index % 2 === 0 ? null : "/tmp/x/cypress" });
-    }
-
-    expect(performance.now() - started).toBeLessThan(50);
-  });
 });

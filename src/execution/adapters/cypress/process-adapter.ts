@@ -50,6 +50,11 @@ import type { ExecutionOutputReference } from "../../domain/result.js";
  * The environment is the *whole* environment the child receives — not a patch to be merged
  * with the parent's. That is deliberate: merging would reintroduce everything
  * `buildCypressEnvironment` worked to exclude.
+ *
+ * Note that capture is flattened here into `capture` plus `outputDirectory`, while the
+ * contract models it as a union. That asymmetry is the point of a seam: the union makes an
+ * illegal combination unrepresentable in our own code, and the utility keeps whatever shape
+ * it already has. The narrowing happens exactly once, in `toProcessRequest`.
  */
 export interface CypressProcessRequest {
   readonly command: string;
@@ -60,7 +65,7 @@ export interface CypressProcessRequest {
   readonly terminationGraceMs: number;
   readonly cancellation: AbortSignal;
   readonly capture: "memory" | "file";
-  /** Absolute; supplied by the planner when `capture` is `file`. */
+  /** Absolute; non-null exactly when `capture` is `file`. */
   readonly outputDirectory: string | null;
 }
 
@@ -134,11 +139,23 @@ export interface CypressProcessInput {
 }
 
 /**
+ * Reads the output directory from the capture policy.
+ *
+ * The capture policy is a union so that "file capture with nowhere to write" cannot be
+ * constructed. Flattening it for the utility means narrowing it exactly here, once — and
+ * `null` is the honest value for a memory capture, rather than an empty string that the
+ * utility would have to interpret.
+ */
+function outputDirectoryOf(capture: CypressCaptureOptions): string | null {
+  return capture.mode === "file" ? capture.outputDirectory : null;
+}
+
+/**
  * Translates a plan into the utility's request.
  *
- * A pure field mapping with no decisions of its own, which is why it is exported and tested
- * directly: a mistake here is a run that behaves differently from the plan an auditor saw,
- * and that is worth an assertion rather than a comment.
+ * A pure field mapping with no decisions of its own beyond the capture narrowing, which is
+ * why it is exported and tested directly: a mistake here is a run that behaves differently
+ * from the plan an auditor saw, and that is worth an assertion rather than a comment.
  */
 export function toProcessRequest(
   input: CypressProcessInput,
@@ -154,7 +171,7 @@ export function toProcessRequest(
     terminationGraceMs: plan.timeout.terminationGraceMs,
     cancellation,
     capture: capture.mode,
-    outputDirectory: capture.outputDirectory,
+    outputDirectory: outputDirectoryOf(capture),
   };
 }
 
@@ -163,31 +180,52 @@ export function toProcessRequest(
 /* -------------------------------------------------------------------------- */
 
 /**
+ * Classifies what happened to one captured stream.
+ *
+ * A named function rather than a nested conditional: three outcomes deserve three lines, and
+ * the order matters — a file capture also has no text, so location is tested first. Written
+ * as a chain of guards, each outcome is a single readable statement, and a fourth outcome
+ * would be one more line rather than one more level of nesting.
+ */
+function captureKindOf(
+  captured: CypressStreamCapture,
+): ExecutionOutputReference["capture"] {
+  if (captured.location !== null) return "file";
+  if (captured.text !== null) return "captured";
+  return "discarded";
+}
+
+/**
+ * Reduces a capture to a digest, when one can honestly be produced.
+ *
+ * Three cases: the utility already hashed it, nothing was kept so there is nothing to hash,
+ * or the text is in hand and can be hashed cheaply. No digest is invented for a file-backed
+ * capture — reading the file back here would turn a translation into file I/O, and a
+ * fabricated digest is worse than an absent one.
+ */
+function digestOf(captured: CypressStreamCapture): string | null {
+  if (captured.digest !== null) return captured.digest;
+  if (captured.text === null) return null;
+  return sha256Hex(captured.text);
+}
+
+/**
  * Reduces one captured stream to a reference.
  *
- * Three outcomes, three representations, because they are three different facts: written to
- * a file, held in memory long enough to be hashed, or deliberately not kept. A captured
- * stream that was truncated says so, since a reference that silently described half a stream
- * would make a digest comparison meaningless.
- *
- * The digest is taken over the captured bytes. When the utility could not keep the text, no
- * digest is invented: reading the file back here would turn a cheap translation into file
- * I/O, and a fabricated digest is worse than an absent one.
+ * Three representations, because they are three different facts: written to a file, held in
+ * memory long enough to be hashed, or deliberately not kept. A captured stream that was
+ * truncated says so, since a reference that silently described half a stream would make a
+ * digest comparison meaningless.
  */
 export function toOutputReference(
   stream: "stdout" | "stderr",
   captured: CypressStreamCapture,
 ): ExecutionOutputReference {
-  const kept = captured.text !== null;
-
   return Object.freeze({
     stream,
-    capture:
-      captured.location !== null ? "file" : kept ? "captured" : "discarded",
+    capture: captureKindOf(captured),
     bytes: captured.bytes,
-    digest:
-      captured.digest ??
-      (captured.text === null ? null : sha256Hex(captured.text)),
+    digest: digestOf(captured),
     location: captured.location,
     truncated: captured.truncated,
   });
@@ -223,6 +261,24 @@ function reportedFailureCode(
 /* -------------------------------------------------------------------------- */
 
 /**
+ * The subset of the observation this module fills in, named structurally so the two types
+ * cannot drift: if the observation grows a fact that belongs to the process, the omission
+ * shows up as a missing key here rather than as a `null` nobody noticed.
+ */
+interface ExecutionObservationFields {
+  readonly started: boolean;
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  readonly timedOut: boolean;
+  readonly interruptRequested: boolean;
+  readonly timing: ExecutionTiming;
+  readonly standardOutput: ExecutionOutputReference | null;
+  readonly standardError: ExecutionOutputReference | null;
+  readonly cause: ExecutionFailureCause | null;
+  readonly reportedFailureCode: ExecutionFailureCode | null;
+}
+
+/**
  * The observation facts this seam is responsible for.
  *
  * Deliberately narrower than `ExecutionObservation`: framework identity, the framework
@@ -244,21 +300,14 @@ export type CypressRunFacts = Pick<
 >;
 
 /**
- * The subset of the observation this module fills in, named structurally so the two types
- * cannot drift: if the observation grows a fact that belongs to the process, the omission
- * shows up as a missing key here rather than as a `null` nobody noticed.
+ * Reduces a platform error to a class name and an errno.
+ *
+ * The message is dropped rather than copied: platform messages embed the command line, and
+ * the command line of a run is exactly where a URL or a token would be.
  */
-interface ExecutionObservationFields {
-  readonly started: boolean;
-  readonly exitCode: number | null;
-  readonly signal: string | null;
-  readonly timedOut: boolean;
-  readonly interruptRequested: boolean;
-  readonly timing: ExecutionTiming;
-  readonly standardOutput: ExecutionOutputReference | null;
-  readonly standardError: ExecutionOutputReference | null;
-  readonly cause: ExecutionFailureCause | null;
-  readonly reportedFailureCode: ExecutionFailureCode | null;
+function causeOf(result: CypressProcessResult): ExecutionFailureCause | null {
+  if (result.error === null) return null;
+  return { name: result.error.name, code: result.error.code };
 }
 
 /**
@@ -282,10 +331,7 @@ export function toRunFacts(result: CypressProcessResult): CypressRunFacts {
     },
     standardOutput: toOutputReference("stdout", result.standardOutput),
     standardError: toOutputReference("stderr", result.standardError),
-    cause:
-      result.error === null
-        ? null
-        : { name: result.error.name, code: result.error.code },
+    cause: causeOf(result),
     reportedFailureCode: reportedFailureCode(result),
   };
 }

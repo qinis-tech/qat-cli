@@ -52,6 +52,7 @@ export const CYPRESS_RESOLUTION_DIAGNOSTIC_CODES = [
   "CYPRESS_OUTSIDE_WORKSPACE",
   "CYPRESS_EXECUTABLE_MISSING",
   "CYPRESS_EXECUTABLE_NOT_EXECUTABLE",
+  "CYPRESS_EXECUTABLE_OUTSIDE_PACKAGE",
   "CYPRESS_UNSUPPORTED_LAYOUT",
   "CYPRESS_GLOBAL_ONLY_INSTALLATION",
   "CYPRESS_RESOLUTION_BOUNDED",
@@ -129,9 +130,29 @@ export interface CypressPackageCandidate {
    * Carried because the executable resolver would otherwise re-read a manifest this layer has already parsed —
    * one file read twice, for a field that was in hand. It also removes a second place that knows the shape of a
    * `bin` declaration.
+   *
+   * `null` covers three situations that need no distinction at this level: no `bin` field, a `bin` map without a
+   * `cypress` key, and a malformed declaration. The executable resolver reports all three as "no declared entry",
+   * because the remedy is the same for each.
    */
   readonly binEntry: string | null;
 }
+
+/** The kinds of entry point resolution can hand back. */
+export const CYPRESS_EXECUTABLE_KINDS = ["shim", "bin-entry"] as const;
+
+export type CypressExecutableKind = (typeof CYPRESS_EXECUTABLE_KINDS)[number];
+
+/**
+ * The platform suffixes a shim may carry.
+ *
+ * Existence only. Which of these is *tried first* is a resolution concern and lives
+ * with the search, because the order differs by platform and changes for reasons this
+ * contract should not have an opinion about.
+ */
+export const CYPRESS_SHIM_VARIANTS = [".cmd", ".exe", ".ps1", ""] as const;
+
+export type CypressShimVariant = (typeof CYPRESS_SHIM_VARIANTS)[number];
 
 /**
  * The entry point that will actually be launched.
@@ -140,11 +161,16 @@ export interface CypressPackageCandidate {
  * is what a user runs. `bin-entry` is the package's own declared entry point, used
  * only when the shim has been pruned. `variant` records the platform suffix that
  * matched, so Windows behaviour is auditable rather than assumed.
+ *
+ * Note what this is *not*: it is a file, not a way to start one. Whether that file is
+ * interpreted by a runtime or executed directly is a separate projection, decided later
+ * and recorded elsewhere, so that a change of launch strategy never alters the meaning of
+ * a resolution that was already stored or reported.
  */
 export interface CypressExecutable {
   readonly path: AbsolutePath;
-  readonly kind: "shim" | "bin-entry";
-  readonly variant: "" | ".cmd" | ".exe" | ".ps1";
+  readonly kind: CypressExecutableKind;
+  readonly variant: CypressShimVariant;
 }
 
 /**
@@ -170,6 +196,13 @@ export interface CypressResolution {
   /** Every candidate found, nearest first. Always includes `selected` when set. */
   readonly candidates: readonly CypressPackageCandidate[];
   readonly executable: CypressExecutable | null;
+  /**
+   * Whether the located file carries an execute permission.
+   *
+   * Recorded because it is real information about the installation, and because it is
+   * the one fact a direct-execution strategy would need. It is *not* a precondition for
+   * a run: see `isCypressResolved`.
+   */
   readonly executableIsExecutable: boolean;
   readonly diagnostics: readonly CypressResolutionDiagnostic[];
 }
@@ -189,16 +222,22 @@ export interface CypressCompatibilityPolicy {
 }
 
 /**
- * True when there is nothing left to do: a package was found, an executable was
+ * True when there is nothing left to do: a package was found, an entry point was
  * located, and nothing blocking remains. The only predicate callers should use
  * before starting a run.
+ *
+ * `executableIsExecutable` is deliberately not part of the test. The entry point is
+ * interpreted by a runtime, which needs no execute bit — so requiring one would report a
+ * healthy installation on a `noexec` mount, or an unchecked-out `bin-entry`, as unusable.
+ * The bit is still carried on the resolution for the one case that needs it: a policy that
+ * permits direct shim execution. If that ever becomes the default, this predicate must
+ * change with it, and this comment is the reminder.
  */
 export function isCypressResolved(resolution: CypressResolution): boolean {
   return (
     resolution.detected &&
     resolution.selected !== null &&
     resolution.executable !== null &&
-    resolution.executableIsExecutable &&
     !resolution.diagnostics.some((entry) => entry.severity === "blocking")
   );
 }

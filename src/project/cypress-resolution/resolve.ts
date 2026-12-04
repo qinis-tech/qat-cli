@@ -10,11 +10,19 @@
  * The boundary comes from the host, not from the caller. There is exactly one approved
  * workspace root in a process, and letting a parameter restate it would be the first
  * step towards two of them.
+ *
+ * Each step that owns a decision lives in its own function below. The composition that
+ * remains is deliberately short enough to check against the numbered comments: if a step
+ * is added to the list, it becomes an obvious missing line rather than another nesting
+ * level in an already deep branch.
  */
 import { join } from "node:path";
 
 import { selectCandidate } from "./ambiguity.js";
-import { buildResolutionContext } from "./context.js";
+import {
+  buildResolutionContext,
+  type CypressResolutionContext,
+} from "./context.js";
 import type {
   AbsolutePath,
   CypressCompatibilityPolicy,
@@ -100,11 +108,176 @@ function assemble(input: {
   });
 }
 
+/** Step 1's whole content: the only refusal that is decided before any search happens. */
+function outsideWorkspaceDiagnostic(
+  context: CypressResolutionContext,
+  workspaceRoot: AbsolutePath,
+): CypressResolutionDiagnostic {
+  return diagnostic(
+    "CYPRESS_OUTSIDE_WORKSPACE",
+    "blocking",
+    "The project root is outside the approved workspace root, so its dependencies cannot be resolved.",
+    "Pass a project root that lives inside the workspace this tool was started from.",
+    [context.projectRoot, workspaceRoot],
+  );
+}
+
+/**
+ * Step 2: what the project asked for.
+ *
+ * A missing manifest is a warning rather than a refusal — packages can still be resolved
+ * from disk, and the undeclared-range diagnostic explains the rest. The status is tested
+ * with an equality check so the union narrows and `value` is available in the same branch,
+ * and the manifest path is returned because step 5 needs it for evidence.
+ *
+ * No cast on the joined path: `AbsolutePath` is a documented alias for `string`, so
+ * `join` already produces it. If the alias is ever branded, this is the line that needs
+ * the cast back, and the compiler will point at every other site with it.
+ */
+async function resolveManifest(
+  host: CypressResolutionHost,
+  projectRoot: AbsolutePath,
+): Promise<{
+  readonly manifestPath: AbsolutePath;
+  readonly declared: DeclaredRange | null;
+  readonly manifestReadable: boolean;
+  readonly diagnostics: readonly CypressResolutionDiagnostic[];
+}> {
+  const manifestPath = join(projectRoot, "package.json");
+  const manifest = await host.readJson(manifestPath);
+
+  if (manifest.status === "ok") {
+    return {
+      manifestPath,
+      declared: readDeclaredRange(manifest.value),
+      manifestReadable: true,
+      diagnostics: Object.freeze([]),
+    };
+  }
+
+  return {
+    manifestPath,
+    declared: null,
+    manifestReadable: false,
+    diagnostics: Object.freeze([
+      diagnostic(
+        "CYPRESS_PROJECT_MANIFEST_UNREADABLE",
+        "warning",
+        "The project manifest could not be read, so no declared Cypress range is known.",
+        "Check that the project root contains a readable package manifest.",
+        [manifestPath],
+      ),
+    ]),
+  };
+}
+
+/**
+ * Step 3: a walk that stopped early may have missed a candidate.
+ *
+ * Returned as an optional diagnostic rather than pushed conditionally, so the caller has
+ * one shape to concatenate instead of a branch that mutates a shared array.
+ */
+function boundedDiagnostic(
+  context: CypressResolutionContext,
+): CypressResolutionDiagnostic | null {
+  if (!context.bounded) return null;
+
+  return diagnostic(
+    "CYPRESS_RESOLUTION_BOUNDED",
+    "warning",
+    "The dependency search stopped at its depth limit before reaching the workspace root.",
+    "Run the tool from a directory closer to the workspace root.",
+    [context.projectRoot, context.workspaceRoot],
+  );
+}
+
+/**
+ * Step 5: nothing was found.
+ *
+ * Two things have to be said, in this order: which kind of nothing this is (declared but
+ * uninstalled, or simply absent), and what was deliberately ignored. The second matters
+ * because silence would read as "not installed" even when a global copy is sitting on the
+ * search path and being passed over on purpose.
+ */
+async function missingInstallationDiagnostics(input: {
+  readonly host: CypressResolutionHost;
+  readonly declared: DeclaredRange | null;
+  readonly manifestPath: AbsolutePath;
+  readonly context: CypressResolutionContext;
+}): Promise<readonly CypressResolutionDiagnostic[]> {
+  const searchedDirectories = input.context.moduleDirectories.map(
+    (directory) => directory.path,
+  );
+
+  const installation =
+    input.declared === null
+      ? diagnostic(
+          "CYPRESS_NOT_INSTALLED",
+          "blocking",
+          "Cypress is not installed in this project.",
+          "Install the project dependencies from the project root.",
+          [input.manifestPath, ...searchedDirectories],
+        )
+      : diagnostic(
+          "CYPRESS_DECLARED_NOT_INSTALLED",
+          "blocking",
+          "Cypress is declared in the project manifest but is not installed.",
+          "Install the project dependencies from the project root.",
+          [input.manifestPath, ...searchedDirectories],
+        );
+
+  const globalCandidate = await input.host.findOnPath(
+    input.host.platform === "win32" ? "cypress.cmd" : "cypress",
+  );
+
+  if (globalCandidate === null) return Object.freeze([installation]);
+
+  return Object.freeze([
+    installation,
+    diagnostic(
+      "CYPRESS_GLOBAL_ONLY_INSTALLATION",
+      "warning",
+      "A Cypress installation was found outside this project and was deliberately not used.",
+      "Install Cypress in the project; a global installation is never substituted for a project-local one.",
+      [globalCandidate],
+    ),
+  ]);
+}
+
+/**
+ * Step 7's whole content: is the winner inside the window this build supports?
+ *
+ * Separate from step 6 because it answers a different question. Step 6 asks whether the
+ * installed version matches what the *project* declared; this asks whether it matches what
+ * this *tool* supports. One is a lockfile problem, the other a support problem, and their
+ * remedies never overlap.
+ */
+function unsupportedVersionDiagnostic(
+  compatibility: CypressCompatibilityPolicy,
+  selected: CypressPackageCandidate,
+): CypressResolutionDiagnostic | null {
+  const version = selected.version;
+
+  if (version === null) return null;
+  if (compatibility.isSupported(version)) return null;
+
+  return diagnostic(
+    "CYPRESS_VERSION_UNSUPPORTED",
+    "blocking",
+    "The resolved Cypress version is outside the range this build supports.",
+    `Use a Cypress version from ${compatibility.minimum} up to, but not including, ${compatibility.maximumExclusive}.`,
+    [version, selected.packageRoot],
+  );
+}
+
 /**
  * Resolves the Cypress installation that belongs to a project.
  *
  * Never consults anything outside the approved workspace, never executes a package to
  * learn its version, and never substitutes a globally installed copy.
+ *
+ * The eight steps below run in a fixed order and only ever append to the diagnostic list,
+ * so the first explanation a reader meets is the first one that was true.
  */
 export async function resolveCypressInstallation(
   projectRoot: AbsolutePath,
@@ -126,163 +299,80 @@ export async function resolveCypressInstallation(
       projectRoot: context.projectRoot,
       workspaceRoot,
       layout: "none",
-      diagnostics: [
-        diagnostic(
-          "CYPRESS_OUTSIDE_WORKSPACE",
-          "blocking",
-          "The project root is outside the approved workspace root, so its dependencies cannot be resolved.",
-          "Pass a project root that lives inside the workspace this tool was started from.",
-          [context.projectRoot, workspaceRoot],
-        ),
-      ],
+      diagnostics: [outsideWorkspaceDiagnostic(context, workspaceRoot)],
     });
   }
 
-  const diagnostics: CypressResolutionDiagnostic[] = [];
+  // 2. What the project asked for, and whether it could be asked at all.
+  const manifest = await resolveManifest(host, context.projectRoot);
 
-  // 2. The project manifest supplies what was asked for. A missing manifest is a
-  //    warning rather than a refusal: packages can still be resolved from disk, and
-  //    the undeclared-range diagnostic will explain the rest. The status is tested
-  //    directly so the union narrows and `value` is available in the same branch.
-  const manifestPath = join(context.projectRoot, "package.json");
-  const manifest = await host.readJson(manifestPath);
-
-  let declared: DeclaredRange | null = null;
-  if (manifest.status === "ok") {
-    declared = readDeclaredRange(manifest.value);
-  } else {
-    diagnostics.push(
-      diagnostic(
-        "CYPRESS_PROJECT_MANIFEST_UNREADABLE",
-        "warning",
-        "The project manifest could not be read, so no declared Cypress range is known.",
-        "Check that the project root contains a readable package manifest.",
-        [manifestPath],
-      ),
-    );
-  }
-
-  const manifestReadable = manifest.status === "ok";
-
-  // 3. A walk that stopped early may have missed a candidate; say so rather than
-  //    presenting an incomplete search as a complete one.
-  if (context.bounded) {
-    diagnostics.push(
-      diagnostic(
-        "CYPRESS_RESOLUTION_BOUNDED",
-        "warning",
-        "The dependency search stopped at its depth limit before reaching the workspace root.",
-        "Run the tool from a directory closer to the workspace root.",
-        [context.projectRoot, workspaceRoot],
-      ),
-    );
-  }
+  // 3. Whether the search that follows is complete.
+  const bounded = boundedDiagnostic(context);
 
   // 4. Everything reachable on disk, nearest first.
   const discovery = await discoverCandidates({
     host,
     context,
-    declaredRange: declared,
+    declaredRange: manifest.declared,
     satisfiesRange,
   });
-  diagnostics.push(...discovery.diagnostics);
 
-  // 5. Nothing found. Say which kind of nothing, then name what was deliberately
-  //    ignored — silence would look like "not installed" even when a global copy exists.
-  if (discovery.candidates.length === 0) {
-    const searchedDirectories = context.moduleDirectories.map(
-      (directory) => directory.path,
-    );
-
-    diagnostics.push(
-      declared !== null
-        ? diagnostic(
-            "CYPRESS_DECLARED_NOT_INSTALLED",
-            "blocking",
-            "Cypress is declared in the project manifest but is not installed.",
-            "Install the project dependencies from the project root.",
-            [manifestPath, ...searchedDirectories],
-          )
-        : diagnostic(
-            "CYPRESS_NOT_INSTALLED",
-            "blocking",
-            "Cypress is not installed in this project.",
-            "Install the project dependencies from the project root.",
-            [manifestPath, ...searchedDirectories],
-          ),
-    );
-
-    const globalCandidate = await host.findOnPath(
-      host.platform === "win32" ? "cypress.cmd" : "cypress",
-    );
-
-    if (globalCandidate !== null) {
-      diagnostics.push(
-        diagnostic(
-          "CYPRESS_GLOBAL_ONLY_INSTALLATION",
-          "warning",
-          "A Cypress installation was found outside this project and was deliberately not used.",
-          "Install Cypress in the project; a global installation is never substituted for a project-local one.",
-          [globalCandidate],
-        ),
-      );
-    }
-
-    return assemble({
-      projectRoot: context.projectRoot,
-      workspaceRoot,
-      layout: discovery.layout,
-      declared,
-      manifestReadable,
-      diagnostics,
-    });
-  }
-
-  // 6. Choose. Ambiguity and range drift are explained by the selection itself.
-  const selection = selectCandidate(discovery.candidates, declared);
-  diagnostics.push(...selection.diagnostics);
-
-  const selected = selection.selected;
-
-  // 7. Two separate version questions: does it match what the project asked for (step
-  //    6), and is it inside the window this build supports (here)? Different problems,
-  //    different remedies, so they never share a diagnostic.
-  if (selected !== null) {
-    const version = selected.version;
-
-    if (version !== null && !compatibility.isSupported(version)) {
-      diagnostics.push(
-        diagnostic(
-          "CYPRESS_VERSION_UNSUPPORTED",
-          "blocking",
-          "The resolved Cypress version is outside the range this build supports.",
-          `Use a Cypress version from ${compatibility.minimum} up to, but not including, ${compatibility.maximumExclusive}.`,
-          [version, selected.packageRoot],
-        ),
-      );
-    }
-  }
-
-  // 8. The executable, only for the candidate that won. Resolving one for a copy that
-  //    is about to be refused would produce evidence nobody can act on.
-  const executableResolution =
-    selected === null ? null : await resolveExecutable(host, selected);
-
-  if (executableResolution !== null) {
-    diagnostics.push(...executableResolution.diagnostics);
-  }
-
-  return assemble({
+  const shared = {
     projectRoot: context.projectRoot,
     workspaceRoot,
     layout: discovery.layout,
-    declared,
-    manifestReadable,
+    declared: manifest.declared,
+    manifestReadable: manifest.manifestReadable,
+  } as const;
+
+  // Everything established so far, in the order it was established. Each later stage
+  // appends to a copy of this rather than mutating it, so the sequence is visible in one
+  // place even though the pieces are produced in four.
+  const established = Object.freeze([
+    ...manifest.diagnostics,
+    ...(bounded === null ? [] : [bounded]),
+    ...discovery.diagnostics,
+  ]);
+
+  // 5. Nothing found. Which kind of nothing, plus what was deliberately ignored.
+  if (discovery.candidates.length === 0) {
+    const missing = await missingInstallationDiagnostics({
+      host,
+      declared: manifest.declared,
+      manifestPath: manifest.manifestPath,
+      context,
+    });
+
+    return assemble({ ...shared, diagnostics: [...established, ...missing] });
+  }
+
+  // 6. Choose. Ambiguity and range drift are explained by the selection itself.
+  const selection = selectCandidate(discovery.candidates, manifest.declared);
+  const selected = selection.selected;
+
+  // 7. The supported-window question, asked only about the candidate that won.
+  const unsupported =
+    selected === null
+      ? null
+      : unsupportedVersionDiagnostic(compatibility, selected);
+
+  // 8. The executable, also only for the winner. Resolving one for a copy that is about
+  //    to be refused would produce evidence nobody can act on.
+  const executableResolution =
+    selected === null ? null : await resolveExecutable(host, selected);
+
+  return assemble({
+    ...shared,
     selected,
     candidates: discovery.candidates,
     executable: executableResolution?.executable ?? null,
     executableIsExecutable:
       executableResolution?.executableIsExecutable ?? false,
-    diagnostics,
+    diagnostics: [
+      ...established,
+      ...selection.diagnostics,
+      ...(unsupported === null ? [] : [unsupported]),
+      ...(executableResolution?.diagnostics ?? []),
+    ],
   });
 }

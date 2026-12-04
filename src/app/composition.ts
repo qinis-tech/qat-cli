@@ -239,7 +239,7 @@
  *   that proves it was loaded: a source path and a marker. The version gate and the schema judge the **document** and
  *   refuse the bundle — a schema handed `{ source, document }` reports every required field as missing, and a gate handed
  *   one reads `undefined` and skips itself. Both failures are silent, both produce a plausible-looking report, and the
- *   only defence is that the projection is a declared dependency `documentOf`) rather than an assumption about the
+ *   only defence is that the projection is a declared dependency (`documentOf`) rather than an assumption about the
  *   loader's shape. It is supplied here because this is the only layer that knows the loader.
  * - **The locator is one name at one place.** `CONFIG_FILE_NAME`, imported rather than restated.
  * - **The states are re-expressed at the seam.** The facade speaks the configuration module's vocabulary — errno-style
@@ -615,6 +615,23 @@ export function createApplication(
   );
 
   /**
+   * The support verdict, computed in exactly one place.
+   *
+   * Two callers must answer "is this version supported?" identically: the adapter's predicate, which decides whether a
+   * resolved package may be driven, and the resolver's, which decides whether a resolved package is reported as supported.
+   * A version accepted by one and refused by the other is a build that resolves a package it will not drive — two answers
+   * to one question, neither obviously wrong. One function is the only way to guarantee they cannot diverge; two identical
+   * closures is the way to guarantee they eventually do.
+   *
+   * The engine does the arithmetic. `evaluateVersionRequirement` parses the declared range and `isSatisfied` reads the
+   * verdict, so nothing here and nothing in the adapter compares two versions by hand — which is what makes a substituted
+   * *range* a safe seam while a substituted *predicate* would not be.
+   */
+  const isSupportedCypressVersion = (version: string): boolean =>
+    cypressRequirement !== undefined &&
+    isSatisfied(evaluateVersionRequirement(cypressRequirement, version));
+
+  /**
    * The framework adapter.
    *
    * Built here because this file is the only layer allowed to name an implementation: the approved process utility is
@@ -625,18 +642,16 @@ export function createApplication(
    * rather than two: a record whose duration came from one reading and whose instants came from another would describe a
    * run that cannot be reproduced.
    *
-   * `isSupportedVersion` closes over the requirement the same policy produced, and reads a verdict rather than comparing
-   * anything itself. That is deliberate: a substituted verdict would let a build claim support for a release nobody
-   * qualified, which is why the option above replaces a *range* and never a predicate.
+   * `isSupportedVersion` is the shared verdict above rather than a second copy of it. That is deliberate in the same way
+   * the option seam is: a substituted verdict would let a build claim support for a release nobody qualified, which is why
+   * the option above replaces a *range* and never a predicate.
    *
    * `interpret` and `plan` are pure and read nothing from this function; only `run` reaches the invoker, and only through
    * the injected value. Nothing here is awaited, so this stays a synchronous assembly.
    */
   const cypress: CypressAdapter = createCypressAdapter({
     invoke: options.cypressProcess ?? createProcessInvoker(clock),
-    isSupportedVersion: (version) =>
-      cypressRequirement !== undefined &&
-      isSatisfied(evaluateVersionRequirement(cypressRequirement, version)),
+    isSupportedVersion: isSupportedCypressVersion,
     compatibility: cypressCompatibility,
   });
 
@@ -676,8 +691,8 @@ export function createApplication(
    *
    * The adapter and the resolver must answer "is this version supported?" identically, or a build could resolve a
    * version as supported and then refuse to drive it — two answers to one question, neither obviously wrong. So the
-   * policy is *derived* here from the one already in force rather than restated: same range, same engine, same verdict
-   * function.
+   * policy is *derived* here from the one already in force rather than restated: same range, same engine, and — after the
+   * extraction above — literally the same verdict function, not a second closure that happens to match.
    *
    * `minimum` and `maximumExclusive` are display strings used only to word a diagnostic. The effective policy is a
    * single range expression, so the window is quoted as that expression rather than split into invented bounds — a
@@ -688,9 +703,7 @@ export function createApplication(
   const resolutionCompatibility: CypressCompatibilityPolicy = Object.freeze({
     minimum: cypressCompatibility.supportedRange ?? "unspecified",
     maximumExclusive: cypressCompatibility.supportedRange ?? "unspecified",
-    isSupported: (version: string) =>
-      cypressRequirement !== undefined &&
-      isSatisfied(evaluateVersionRequirement(cypressRequirement, version)),
+    isSupported: isSupportedCypressVersion,
   });
 
   /**
@@ -699,6 +712,10 @@ export function createApplication(
    * The same engine, reached through the framework builder, so a declaration read from a project manifest is compared by
    * the code that ships rather than by arithmetic written here. An unparseable range answers `false`: "we cannot tell"
    * must not read as "acceptable".
+   *
+   * Separate from `isSupportedCypressVersion` because the range is different, not because the comparison is: one asks
+   * whether this build supports a version, the other whether an installation matches what a project asked for. Two
+   * questions, one engine.
    */
   const satisfiesDeclaredRange = (version: string, range: string): boolean => {
     const requirement = cypressRuntimeRequirement(range);
@@ -752,18 +769,22 @@ export function createApplication(
       // needs the guarantee. Re-branding such a value to "make it valid" would make this factory a second place able to
       // declare a document loaded, which is exactly what the marker prevents.
       const resolution = resolveConfiguration({ loaded, projectRoot });
+
       if (!resolution.ok) {
         return { ok: false, findings: resolution.issues.map(toFinding) };
       }
+
       return {
         ok: true,
         configuration: toPortConfiguration(resolution.resolved),
         findings: resolution.issues.map(toFinding),
       };
     },
+
     inspect: (projectRoot) => {
       const cached = inspections.get(projectRoot);
       if (cached !== undefined) return cached;
+
       const pending = inspectConfiguration<
         LoadedDocument,
         ResolvedConfiguration
@@ -787,6 +808,7 @@ export function createApplication(
         loader: {
           load: async (path) => {
             const outcome = await loadConfiguration(path);
+
             switch (outcome.kind) {
               case ConfigurationLoad.Loaded:
                 return { value: outcome.config };
@@ -851,6 +873,7 @@ export function createApplication(
         resolver: {
           resolve: (loaded) => {
             const resolution = resolveConfiguration({ loaded, projectRoot });
+
             if (!resolution.ok) {
               // A failure here is an internal inconsistency, not a user condition: the document already passed
               // validation, so failing now is a defect in this program. Throwing keeps it visible rather than reporting
@@ -859,6 +882,7 @@ export function createApplication(
                 "Configuration resolved after validation failed.",
               );
             }
+
             return resolution.resolved;
           },
         },
@@ -873,6 +897,7 @@ export function createApplication(
           inspections.delete(projectRoot);
           throw error;
         });
+
       inspections.set(projectRoot, pending);
       return pending;
     },
@@ -892,6 +917,7 @@ export function createApplication(
     assessment: ProjectAssessment,
   ): Promise<ProjectAssessment> {
     const inspection = await configuration.inspect(root);
+
     // No cast: `toPortInspection` already put the payload in the port's vocabulary, so the valid branch hands back exactly
     // what an assessment carries.
     return inspection.state === "valid"
@@ -922,12 +948,14 @@ export function createApplication(
   function assessmentFor(root: string): Promise<ProjectAssessment> {
     const cached = assessments.get(root);
     if (cached !== undefined) return cached;
+
     const pending = assessProject(root, projectLayerOptions)
       .then((assessment) => withConfiguration(root, assessment))
       .catch((error: unknown) => {
         assessments.delete(root);
         throw error;
       });
+
     assessments.set(root, pending);
     return pending;
   }
@@ -1090,6 +1118,7 @@ export function createApplication(
   const doctor: DoctorService = {
     async run(request) {
       const shape = await assessmentFor(request.root);
+
       // Annotated for the same reason `factSources` is: if the gatherer's promise resolves to an unresolved type, the
       // failure is reported here rather than at the call into `runChecks`, which would say only that it received one.
       const facts: CheckFacts = await gatherDoctorFacts(
@@ -1097,6 +1126,7 @@ export function createApplication(
         request.root,
         shape,
       );
+
       const report = runChecks(facts, {
         categories: request.categories,
         clock: checkClock,
@@ -1105,18 +1135,23 @@ export function createApplication(
         // two, and a caller with no cancellation concept should not have to invent a controller to say so.
         ...(request.signal === undefined ? {} : { signal: request.signal }),
       });
+
       const summary = summarise(report.outcomes);
+
       // The assessment, from the same tree read *plus* what the checks learned. This is the line whose absence produced a
       // report claiming `ready` while the exit status said 2.
       const assessment = await assessmentAgainst(request.root, report.outcomes);
+
       // The verdict, from the gate that has already reconciled both bodies of evidence. `deriveVerdict` deliberately does
       // not read the outcome list: doing so was a second opinion about half the evidence, and it disagreed with the gate
       // precisely when a blocking condition existed in the assessment and not in an outcome.
       const readiness = assessment.gates[QatOperation.Execute].readiness;
       const verdict = deriveVerdict({ readiness, strict: request.strict });
+
       // The guard still earns its place — it catches a caller that assigns a verdict rather than deriving one. It no
       // longer invents a rival answer and then complains that the other half of the evidence disagrees.
       assertVerdictConsistent({ verdict, readiness, strict: request.strict });
+
       return {
         assessment,
         report,
@@ -1172,6 +1207,7 @@ export function createApplication(
     async dispose(): Promise<void> {
       if (disposed) return;
       disposed = true;
+
       // Reverse construction order. The logger goes last, so anything the repository would want to report on the way down
       // still has somewhere to go. `finally` rather than a bare sequence: a shutdown that throws from `close()` must still
       // flush, because the buffered line explaining *why* close failed is the one worth keeping.
@@ -1266,6 +1302,7 @@ function toMeasurement(
 function createProcessInvoker(clock: Clock): CypressProcessInvoker {
   return async (request) => {
     const startedAt = clock.now();
+
     try {
       return toMeasurement(
         await runProcess({
@@ -1299,6 +1336,7 @@ function createProcessInvoker(clock: Clock): CypressProcessInvoker {
           error: { name: "ProcessExecutionError", code: "ENOENT" },
         };
       }
+
       throw error;
     }
   };
@@ -1325,7 +1363,8 @@ function createProcessInvoker(clock: Clock): CypressProcessInvoker {
  * What is *not* repaired is the filesystem. The read-only inspector does not yet expose the manifest reads and stats the
  * resolver's port asks for, and inventing an adapter over members it does not have would be a second reading of the tree
  * that could disagree with the first. Unit tests supply a host directly, which is where a literal tree belongs; this seam
- * is for the machine, and it is honest about being the real one.
+ * is for the machine, and it is honest about being the real one — including the file sizes and header reads the
+ * executable resolver asks it for.
  */
 function createResolutionHost(input: {
   readonly workspaceRoot: string;
@@ -1470,6 +1509,7 @@ function toPortConfiguration(
   resolved: ResolvedConfiguration,
 ): PortConfiguration {
   const { paths } = resolved;
+
   return {
     reportsDirectory: paths.reportsDirectory,
     evidenceDirectory: paths.evidenceDirectory,
@@ -1501,6 +1541,7 @@ function resolveLevel(
       },
     );
   }
+
   return resolveLogLevel({ flag, environment: environment["QAT_LOG_LEVEL"] });
 }
 

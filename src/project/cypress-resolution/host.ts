@@ -1,19 +1,19 @@
 /**
  * The filesystem and PATH surface that Cypress resolution is allowed to use.
  *
- * Narrow on purpose. Resolution needs exactly five capabilities: know the platform,
- * know the approved workspace boundary, read a manifest, inspect a path, follow a
- * symlink, and look for a binary on PATH. Nothing here can execute a file, spawn a
- * process, write to disk or read the ambient environment on a caller's behalf —
- * which makes "resolution has no side effects" a property you can verify by
- * reading this file rather than by trusting a comment.
+ * Narrow on purpose. Resolution needs a fixed set of capabilities: know the platform,
+ * know the approved workspace boundary, read and parse a manifest, inspect a path,
+ * follow a symlink, read a bounded header and look for a binary on PATH. Nothing here
+ * can execute a file, spawn a process, write to disk or read the ambient environment on
+ * a caller's behalf — which makes "resolution has no side effects" a property you can
+ * verify by reading this file rather than by trusting a comment.
  *
- * Keeping the surface explicit also means every resolution scenario can be
- * exercised against a literal in-memory tree, with no temporary directories and no
+ * Keeping the surface explicit also means every resolution scenario can be exercised
+ * against a literal in-memory tree, with no temporary directories and no
  * platform-specific fixtures.
  */
 import { constants } from "node:fs";
-import { access, lstat, readFile, realpath } from "node:fs/promises";
+import { access, lstat, open, readFile, realpath } from "node:fs/promises";
 import { delimiter, extname, join, resolve, sep } from "node:path";
 
 import type { AbsolutePath } from "./contracts.js";
@@ -29,6 +29,15 @@ import type { AbsolutePath } from "./contracts.js";
  */
 export const MANIFEST_TEXT_LIMIT = 1024 * 1024;
 
+/**
+ * Largest header a single `readHead` call may request.
+ *
+ * The validator asks for a few hundred bytes to find a shebang. Clamping means a caller
+ * cannot turn a bounded sniff into an unbounded allocation by passing a large number,
+ * which is the sort of mistake that only shows up when someone reads a vendored bundle.
+ */
+export const HEAD_TEXT_LIMIT = 64 * 1024;
+
 /** The environment shape this host accepts: any string key, possibly absent. */
 export type CypressResolutionEnvironment = Readonly<
   Record<string, string | undefined>
@@ -43,6 +52,16 @@ export interface CypressHostStat {
    * answer refers to the target — the question a caller actually has.
    */
   readonly executable: boolean;
+  /**
+   * Size in bytes, for a file its length and for a symlink the length of its target
+   * string; zero for directories and anything else.
+   *
+   * A symlink's size is deliberately not the size of what it points at. Two different
+   * questions are being asked of two different paths — "is the link well formed?" and
+   * "is the program intact?" — and reporting the same number for both would collapse
+   * them. The validator follows the link and stats the target when it wants the second.
+   */
+  readonly size: number;
 }
 
 /**
@@ -67,6 +86,16 @@ export interface CypressResolutionHost {
   stat(path: AbsolutePath): Promise<CypressHostStat | null>;
   /** Resolves symlinks and normalises the path; `null` when it cannot be resolved. */
   realPath(path: AbsolutePath): Promise<AbsolutePath | null>;
+  /**
+   * Reads at most `maxBytes` from the start of a file, decoded as UTF-8.
+   *
+   * Returns `null` when the file cannot be read. A short file is not an error and is
+   * not padded: a forty-byte entry point must come back as forty bytes rather than as a
+   * failed attempt to read five hundred. Reading a prefix is how content is judged
+   * without loading a multi-megabyte bundle, and it is the only read here that is not a
+   * whole file — which is why it is capped separately from `MANIFEST_TEXT_LIMIT`.
+   */
+  readHead(path: AbsolutePath, maxBytes: number): Promise<string | null>;
   /**
    * Locates an executable on PATH.
    *
@@ -129,6 +158,10 @@ async function isExecutableForCurrentUser(
  *
  * Extracted so `findOnPath` does not have to reach back through the object it is
  * being defined on — a self-reference that works but reads as though it might not.
+ *
+ * Directories report a size of zero even though the filesystem has a number for them:
+ * a directory's byte count is an implementation detail of the filesystem, not a fact
+ * any caller of this host should be reasoning about.
  */
 async function statPath(
   path: string,
@@ -137,10 +170,13 @@ async function statPath(
   try {
     const info = await lstat(path);
     const kind = toStatKind(info);
-    if (kind === "directory") return { kind, executable: false };
+
+    if (kind === "directory") return { kind, executable: false, size: 0 };
+
     return {
       kind,
       executable: await isExecutableForCurrentUser(path, platform),
+      size: info.size,
     };
   } catch {
     return null;
@@ -166,6 +202,40 @@ async function readManifest(path: string): Promise<CypressJsonRead> {
   } catch {
     // Malformed JSON is a corrupt installation, not an absent one.
     return { status: "unreadable" };
+  }
+}
+
+/**
+ * Reads a bounded prefix of a file.
+ *
+ * A directory opens successfully on most POSIX systems and then fails on read, while
+ * Windows refuses the open outright; both outcomes are the same answer here, because
+ * "there is no text header to inspect" is the only thing the caller can do with it.
+ * Zero and negative requests return an empty string without touching the filesystem,
+ * so a caller cannot allocate by arithmetic accident.
+ */
+async function readFileHead(
+  path: string,
+  maxBytes: number,
+): Promise<string | null> {
+  const length = Math.min(Math.max(0, Math.trunc(maxBytes)), HEAD_TEXT_LIMIT);
+  if (length === 0) return "";
+
+  let handle;
+  try {
+    handle = await open(path, "r");
+  } catch {
+    return null;
+  }
+
+  try {
+    const buffer = Buffer.alloc(length);
+    const { bytesRead } = await handle.read(buffer, 0, length, 0);
+    return buffer.subarray(0, bytesRead).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    await handle.close();
   }
 }
 
@@ -214,6 +284,10 @@ export function createNodeCypressResolutionHost(
         // treats an unresolvable path as unusable rather than guessing at it.
         return null;
       }
+    },
+
+    async readHead(path, maxBytes) {
+      return readFileHead(path, maxBytes);
     },
 
     async findOnPath(executable) {

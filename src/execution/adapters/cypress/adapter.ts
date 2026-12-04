@@ -17,6 +17,7 @@
  */
 import type {
   CypressAdapter,
+  CypressAdapterIssue,
   CypressInstallation,
   CypressInstallationEvidence,
   CypressPlanOutcome,
@@ -62,24 +63,30 @@ export interface CypressAdapterDependencies {
  * measurement. Reporting a launch failure is the only reading that does not fabricate facts —
  * and because a refusal asserts that nothing ran, a fire here *after* a successful spawn is a
  * defect in the invoker and is deliberately loud rather than politely plausible.
+ *
+ * The issue is annotated rather than inferred. A required field added to `CypressAdapterIssue`
+ * then fails at this literal, naming the missing property, instead of failing at the return
+ * value with a message about array element types — which is how the missing `hint` announced
+ * itself before this annotation existed.
  */
 function refuse(
   frameworkVersion: string | null,
   cause: ReturnType<typeof toFailureCause>,
 ): CypressRefusal {
+  const issue: CypressAdapterIssue = {
+    code: "cypress-process-unavailable",
+    severity: "blocking",
+    path: "process",
+    message:
+      "The process utility did not return a measurement, so no execution facts exist for this attempt.",
+    hint: "Re-run with diagnostic logging. If it recurs, the process utility failed to report a measurement and should be treated as a defect rather than retried.",
+  };
+
   return Object.freeze({
     kind: "refused",
     failure: createFailure("PROCESS_SPAWN_FAILED", cause),
     frameworkVersion,
-    issues: Object.freeze([
-      {
-        code: "cypress-process-unavailable" as const,
-        severity: "blocking" as const,
-        path: "process",
-        message:
-          "The process utility did not return a measurement, so no execution facts exist for this attempt.",
-      },
-    ]),
+    issues: Object.freeze([issue]),
   });
 }
 
@@ -116,23 +123,22 @@ export function createCypressAdapter(
     /**
      * Builds the invocation.
      *
-     * Spec patterns are read from the plan options rather than from the request: the request
-     * carries a framework-agnostic *selection*, and only the layer that owns that vocabulary
-     * can turn it into Cypress patterns. Passing them through options keeps this method a
-     * pure hand-off with no interpretation of its own — and a wrong guess about the selection
-     * would silently run every spec instead of the chosen ones.
+     * One object, three fields, no assembly. Spec patterns are read from `options` by the
+     * planner rather than copied onto the input here: the request carries a framework-agnostic
+     * *selection*, and only the layer that owns that vocabulary can turn it into Cypress
+     * patterns. Passing them through options keeps this method a pure hand-off — and a wrong
+     * guess about the selection would silently run every spec instead of the chosen ones.
+     *
+     * There is deliberately no `specPatterns: options.specPatterns` line. Copying one field
+     * of `options` onto the input would create a second place the same fact could come from,
+     * and the symptom of getting it wrong is a run against the whole suite.
      */
     plan(
       request,
       installation: CypressInstallation,
       options,
     ): CypressPlanOutcome {
-      return buildInvocationPlan({
-        request,
-        installation,
-        options,
-        specPatterns: options.specPatterns,
-      });
+      return buildInvocationPlan({ request, installation, options });
     },
 
     /**
