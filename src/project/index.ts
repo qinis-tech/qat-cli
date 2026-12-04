@@ -17,19 +17,26 @@
  * deliberately not folded into validation: a mismatched installer predicts a confusing `install` later, while validation
  * answers "may I run now". Two different moments, two different answers, two different severities.
  *
+ * The third question is answered by two engines, not by two layers: `detectCypress` describes the project's shape, and
+ * `resolveCypressInstallation` says which Cypress package belongs to it. Installation is not a sixth question — it is the
+ * part of "what shape is it" that needs filesystem containment rules, and it has exactly one owner so that detection, the
+ * health checks and the execution adapter cannot each answer it differently.
+ *
  * ## What is exported, and what is not
  *
  * **Lookup tables that encode *how* a scan runs stay internal.** `SPEC_DIRECTORIES` and `SUPPORT_FILES` describe the
  * mechanics of a search. Exporting one would make it look like something a caller may depend on, and the first caller to
- * read it would re-implement the scan it drives, with its own idea of the order.
+ * read it would re-implement the scan it drives, with its own idea of the order. The installation resolver is held to the
+ * same rule: its entry point, its evidence and its predicates are exported; the ancestor walk, the candidate discovery,
+ * the argument-by-argument containment helper and the compatibility-window constant are not.
  *
  * **Rule tables that encode *what the tool recognises* are exported.** `LEGACY_CONFIG_FILES`, `MISPLACED_CONFIG_FILES`,
- * `DetectionVerdict`, `ConfigurationPlacement`, `SpecsShape`, `REQUIREMENTS` and — since this layer gained the question —
- * `PACKAGE_MANAGER_POLICY` describe facts about the tool, not about a scan. A consumer that wants to say "this tool reads
- * `cypress.config.*`, including inside `cypress/`" or "QAT supports npm, pnpm and yarn but only recognises Bun" should
- * reach for the table rather than restate it; a test that wants to prove every requirement has a fixture should iterate
- * the table rather than keep its own copy. The distinction — a lookup versus a rule — is the one worth applying when
- * adding a constant here.
+ * `DetectionVerdict`, `ConfigurationPlacement`, `SpecsShape`, `REQUIREMENTS`,
+ * `CYPRESS_RESOLUTION_DIAGNOSTIC_CODES` and — since this layer gained the question — `PACKAGE_MANAGER_POLICY` describe
+ * facts about the tool, not about a scan. A consumer that wants to say "this tool reads `cypress.config.*`, including
+ * inside `cypress/`" or "QAT supports npm, pnpm and yarn but only recognises Bun" should reach for the table rather than
+ * restate it; a test that wants to prove every requirement has a fixture should iterate the table rather than keep its own
+ * copy. The distinction — a lookup versus a rule — is the one worth applying when adding a constant here.
  *
  * **The contracts are not re-exported.** `ProjectDiagnosis`, `DiagnosticCode`, `DiagnosticSeverity`, the statuses and
  * `hasBlockingErrors` are declared in `core/application/diagnostics.ts`. `ProjectAssessment`, `QatOperation`,
@@ -47,6 +54,14 @@
  * The same rule also keeps the layout constants out. `PACKAGE_MANIFEST_FILE` and `NODE_MODULES_DIRECTORY` are imported
  * from `./contracts.js` by the readers inside this layer; they are not names a consumer should build behaviour on, and
  * re-exporting them here would invite exactly the second copy this file exists to prevent.
+ *
+ * ## One name, one meaning
+ *
+ * Two modules in this layer independently produced a type called `CypressLayout`: the detection engine's conventional
+ * spec directories, and the resolver's dependency layout (`node_modules`, `pnpm`, a plug-and-play store). They are
+ * unrelated shapes. Only the detection engine's is re-exported here, because that is the one a consumer annotates; the
+ * resolver's is reachable as `CypressResolution["layout"]` and is deliberately left out rather than aliased into
+ * something like `CypressDependencyLayout`, which would invent a third name for a concept nobody has needed to name yet.
  */
 
 /**
@@ -151,6 +166,55 @@ export {
 } from "./package-manager/index.js";
 
 /**
+ * Which Cypress package belongs to this project.
+ *
+ * The one owner of the installation question. Detection records its answer, the health checks judge it, and the execution
+ * adapter turns it into installation evidence — all from this result, so none of them can disagree with another about
+ * what is installed.
+ *
+ * **The engine and its verdict are exported.** `resolveCypressInstallation` is a pure answer over an injected filesystem
+ * surface, exactly like `detectCypress`: it returns a resolution and never throws. `createCypressResolver` is the
+ * composition unit that binds the real filesystem and the approved workspace root once, so callers cannot construct two
+ * hosts with two different boundaries in one process.
+ *
+ * **The predicates travel with it**, because a consumer deciding whether to proceed must not re-derive the rule:
+ * `isCypressResolved` is the single "go / no go" question, `blockingCypressDiagnostics` is what to report when the answer
+ * is no, and `describeCypressResolution` is the one-line summary that is safe to log.
+ *
+ * **`CYPRESS_RESOLUTION_DIAGNOSTIC_CODES` is exported and the individual codes are not enumerated as constants**, because
+ * the codes live in a union and a test that wants to prove each one is reachable iterates the list. A second list of
+ * literals here would be the copy that goes stale.
+ *
+ * **The walk is not exported.** `discoverCandidates`, `buildResolutionContext`, `interpretInstallation`,
+ * `resolveExecutable`, `selectCandidate`, `isPathInside` and `MAX_ANCESTOR_DEPTH` describe how a search is performed. A
+ * caller that needs one of them is writing a second resolver, and the answer to that is a new function in the module, not
+ * a wider surface here.
+ *
+ * `CypressResolutionHost` is exported because `DetectionOptions` accepts an injected host; without the type, a caller
+ * cannot supply one without importing the module directly, which is the route this barrel exists to be.
+ */
+export {
+  blockingCypressDiagnostics,
+  createCypressResolver,
+  createNodeCypressResolutionHost,
+  CYPRESS_RESOLUTION_DIAGNOSTIC_CODES,
+  describeCypressResolution,
+  isCypressResolved,
+  resolveCypressInstallation,
+  type CypressCompatibilityPolicy,
+  type CypressDiagnosticSeverity,
+  type CypressExecutable,
+  type CypressPackageCandidate,
+  type CypressResolution,
+  type CypressResolutionDependencies,
+  type CypressResolutionDiagnostic,
+  type CypressResolutionDiagnosticCode,
+  type CypressResolutionHost,
+  type CypressResolver,
+  type CypressResolverOptions,
+} from "./cypress-resolution/index.js";
+
+/**
  * Configuration discovery and the verdict it produces.
  *
  * `detectCypress` is exported alongside `discoverPackages` because the two are the same kind of thing: an engine that
@@ -160,6 +224,10 @@ export {
  * The two configuration name lists are the *only* pair here that differ in kind: `LEGACY_CONFIG_FILES` are names this tool
  * recognises and cannot use, `MISPLACED_CONFIG_FILES` are the supported names in the place Cypress does not load them from.
  * Both are exported because a reader explaining either condition should be able to name the files from one definition.
+ *
+ * `DetectionInstallation` is exported because it is now a field of the evidence: a consumer reading
+ * `detection.installation` needs to be able to name that shape, and it is deliberately not the resolution's own type —
+ * detection records four facts, not a resolution and its diagnostics.
  */
 export {
   detectCypress,

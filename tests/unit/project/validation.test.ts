@@ -577,7 +577,12 @@ describe("warnings that do not block", () => {
       "packages/app/cypress/e2e/smoke.cy.ts": "",
     });
 
-    const assessment = await assessProject(join(base, "packages", "app"));
+    // The member cannot see the workspace's module directory unless it is told where the workspace ends. That is
+    // the resolver's central rule, and it applies to assessment exactly as it applies to discovery: an unnamed
+    // boundary means "the project only".
+    const assessment = await assessProject(join(base, "packages", "app"), {
+      workspaceRoot: base,
+    });
 
     // Hoisting is the normal shape for a member. A warning here would make the most common monorepo layout the
     // noisiest one, and the installation source already records what happened.

@@ -9,7 +9,6 @@
  * What is *not* tested here: whether the file is valid. That is the ladder's job and its own suite's; this module
  * deliberately never looks at the sample.
  */
-
 import { describe, expect, it } from "vitest";
 
 import type {
@@ -26,38 +25,45 @@ import type {
   CypressLayout,
   DetectedProject,
   DetectionEvidence,
+  DetectionInstallation,
+  DetectionPackageEvidence,
   UndetectedProject,
 } from "~/project/cypress-detection/index.js";
-import type { PackageDiscovery } from "~/project/package-discovery/index.js";
 
 const ROOT = "/projects/example";
 
 /**
- * Declares a value as a type this test does not read.
+ * An installation snapshot with nothing in it.
  *
- * The one escape hatch here, and deliberately generic: `unknown` in, `T` out, and — because the argument is an identifier
- * rather than an object literal — the annotated-literal rule stays satisfied. It is not a claim about the value's shape;
- * it is a statement that the shape is somebody else's business.
+ * `installation` is required on the evidence because detection always records one: "no package found" is a fact with a
+ * shape, not an absent field. The previous fixture let the spread supply it, which made the property optional in the
+ * inferred type and hid the requirement until the compiler was asked directly.
  *
- * Use it only for evidence a test never consults. Anything a test asserts on deserves a real fixture, because a placeholder
- * that happens to be read produces a failure with no relationship to what the test claims to prove.
+ * A test that cares about the installed version passes its own through `overrides`; nothing in this file reads this
+ * value, and the comment says so rather than leaving the next reader to check.
  */
-function opaque<T>(value: unknown): T {
-  return value as T;
-}
+const NO_INSTALLATION: DetectionInstallation = Object.freeze({
+  found: false,
+  packageDirectory: null,
+  version: null,
+  source: null,
+  candidateCount: 0,
+});
 
 /**
  * Detection evidence this projection never reads.
  *
- * `PackageDiscovery` requires a manifest, a declaration and an installation, and this module consults none of them: it reads
- * configuration names and layout evidence. Building those three fields here would couple every assertion below to a module
- * this file does not test, and would break the whole suite the day `package-discovery` changes shape — for a reason
- * unrelated to the configuration projection.
+ * The contract describes absence directly — `declaration` and `manifest` are both optional — so "no package evidence"
+ * is an empty object rather than a cast. That is not a convenience: the previous shape required a whole
+ * `PackageDiscovery`, whose `declaration` is *present but possibly undefined*, and `exactOptionalPropertyTypes` rightly
+ * refuses to assign that to an optional property. The cast that used to sit here was hiding a difference the compiler
+ * was pointing at.
  *
- * The alternative is a fixture in `tests/helpers`, which is the right home once anything in this file starts reading package
- * evidence. Until then the honest description is "present because the type requires it, read by nobody".
+ * Everything below reads configuration names and layout evidence only. If anything in this file ever starts consulting
+ * a package, it gets a real fixture: a placeholder that happens to be read produces a failure with no relationship to
+ * what the test claims to prove.
  */
-const NO_PACKAGES = opaque<PackageDiscovery>({});
+const NO_PACKAGES: DetectionPackageEvidence = Object.freeze({});
 
 /** The two states that mean "this is not a file Cypress can read". Named so the loop below needs no inline assertion. */
 const NOT_A_FILE_STATES: readonly ConfigFileState[] = [
@@ -84,6 +90,7 @@ function detected(
     configurations: [overrides.configuration],
     unsupportedConfigurations: [],
     packages: NO_PACKAGES,
+    installation: NO_INSTALLATION,
     layout: layout(),
     ...overrides,
     verdict: "detected",
@@ -99,6 +106,7 @@ function notDetected(
     configurations: [],
     unsupportedConfigurations: [],
     packages: NO_PACKAGES,
+    installation: NO_INSTALLATION,
     layout: layout(),
     ...overrides,
     verdict,

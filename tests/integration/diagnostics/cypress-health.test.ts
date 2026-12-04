@@ -2,7 +2,7 @@
  * Integration tests for the Cypress health pipeline.
  *
  * The unit tests drive each stage with literals. This suite drives the *seam between them*, over real directories: a real
- * `package.json` is read, Node's real resolver finds `node_modules/cypress`, a real cache directory is inspected, and the
+ * `package.json` is read, the real resolver locates `node_modules/cypress`, a real cache directory is inspected, and the
  * three check definitions turn the result into verdicts. Only two things are faked — the compatibility verdict, because
  * the semver engine has its own suite, and the verification process, because running a real Cypress binary is not
  * something a unit pipeline should do.
@@ -11,7 +11,6 @@
  * `version` where the assessment publishes `detected`, a resolver reporting the cache root one directory too deep, a check
  * selected for the wrong fact group — none of those show up when each stage is tested alone, and all of them show up here.
  */
-
 import {
   access,
   chmod,
@@ -272,7 +271,10 @@ async function run(fixture: Project): Promise<Run> {
   // reading whole is the mistake this line exists to make impossible: `declaration.declaration` is the fact, the rest
   // (mentions, defect, conflict) is messaging detail the guidance layer reads from the collector.
   const reading = readCypressDeclaration(await manifestOf(fixture.root));
-  const resolution = await createNodeCypressResolver().resolve(fixture.root);
+  // The real resolver, over the real tree: this is the seam whose wiring the suite exists to prove.
+  const resolution = await createNodeCypressResolver({
+    workspaceRoot: fixture.root,
+  }).resolve(fixture.root);
 
   const inspector = createCypressBinaryInspector({
     fileSystem: {
@@ -418,8 +420,13 @@ describe("Cypress health pipeline — declaration and installation", () => {
     });
 
     const run_ = await run(fixture);
+    const text = textOf(verdictOf(run_, "DEP-003"));
 
-    expect(textOf(verdictOf(run_, "DEP-003"))).toContain("^13.6.0");
+    expect(text).toContain("^13.6.0");
+    // The genuinely-absent case, and the one place "not installed" is the honest message: nothing is on disk to be
+    // damaged. This assertion used to live on the corrupt-manifest test, where it passed only because the previous
+    // resolver could not tell the two states apart.
+    expect(text).toContain("not installed");
     expect(verdictOf(run_, "DEP-004").verdict).toBe("warn");
   });
 
@@ -441,10 +448,10 @@ describe("Cypress health pipeline — declaration and installation", () => {
     expect(verdictOf(run_, "DEP-008")).toBe(PASS);
   });
 
-  it("treats a package whose manifest is unparseable as not installed", async () => {
-    // Node's resolver has to *parse* the manifest to resolve `cypress/package.json`, so an unparseable one makes the package
-    // unresolvable rather than "resolved but damaged". Asserting the real behaviour here rather than the intuitive one is the
-    // point: "damaged" is a different branch, covered below with the damage that genuinely reaches it.
+  it("treats a package whose manifest cannot be parsed as a damaged installation", async () => {
+    // Resolution reads the manifest itself, so "unreadable" and "absent" are now different answers. A corrupt manifest
+    // is the damaged branch — and it must not be reported as missing, because "not installed" sends the reader to run an
+    // install, which is the one thing that cannot repair a file that is already there and malformed.
     const fixture = await project({
       manifest: JSON.stringify({
         name: "app",
@@ -459,13 +466,20 @@ describe("Cypress health pipeline — declaration and installation", () => {
     );
 
     const run_ = await run(fixture);
+    const text = textOf(verdictOf(run_, "DEP-003"));
 
-    expect(textOf(verdictOf(run_, "DEP-003"))).toContain("not installed");
+    expect(text).toContain("damaged");
+    expect(text).not.toContain("not installed");
+
+    // The chain still respects the failure: no version was established, so the compatibility check is skipped rather
+    // than reporting a consequence as a second problem.
+    expect(verdictOf(run_, "DEP-004").verdict).toBe("warn");
+    expect(textOf(verdictOf(run_, "DEP-004"))).toContain("DEP-003");
   });
 
-  it("reports a manifest QAT refuses as a damaged installation", async () => {
-    // A package that resolves but whose manifest is larger than the documented cap: resolution succeeds, our reader refuses
-    // it, and the finding must say "damaged" rather than sending the reader to run an install that will change nothing.
+  it("reports a manifest QAT refuses as the same damaged installation", async () => {
+    // The other path to "damaged": the package parses, but our reader refuses it for size. Two causes, one outcome and
+    // one remedy — which is why both assert the same word rather than two vocabularies for a single next step.
     const fixture = await project({
       manifest: JSON.stringify({
         name: "app",
@@ -485,8 +499,10 @@ describe("Cypress health pipeline — declaration and installation", () => {
     );
 
     const run_ = await run(fixture);
+    const text = textOf(verdictOf(run_, "DEP-003"));
 
-    expect(textOf(verdictOf(run_, "DEP-003"))).toContain("damaged");
+    expect(text).toContain("damaged");
+    expect(text).not.toContain("not installed");
   });
 });
 

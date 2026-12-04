@@ -12,6 +12,16 @@
  *
  * That split is what lets one caller report a diagnosis and another decide to stop.
  *
+ * ## Facts are recorded, never judged
+ *
+ * Two of the six things a consumer needs to know are recorded here as facts rather
+ * than verdicts: what the project *declared* (from package discovery) and what is
+ * *installed* (from package resolution). Whether the installed version is supported,
+ * whether the declared range is satisfied, and whether the package is ambiguous are
+ * judgements owned by the checks that carry the wording and the remediation for them.
+ * Recording a judgement here as well would produce two messages for one problem, and
+ * would make detection refuse projects it exists to describe.
+ *
  * ## Every verdict is a diagnosis, not an error
  *
  * Nothing here throws for absence, ambiguity or an unusable format. Those are
@@ -30,11 +40,12 @@
  * | Guarantee | Why it matters to a consumer |
  * | --- | --- |
  * | `root` is absolute and normalised | It is the only value a consumer may hand to a process or a path resolver |
- * | Every other path is project-relative, POSIX-separated | Evidence is printed verbatim; a Windows separator would reach a user's terminal |
+ * | Every other path is project-relative and POSIX-separated, except the installation snapshot | Evidence is printed verbatim; a Windows separator would reach a user's terminal |
  * | All arrays are frozen and in candidate order | Two machines with identical files must produce identical evidence, and no consumer may reorder it in place |
  * | Every declared list contains only entries that were actually observed | Nothing here is derived, inferred or defaulted |
  * | `verdict` never contradicts the evidence | A consumer may switch on `verdict` alone and never has to re-check for a case the evidence implies |
  * | Absence is authoritative | An empty list means "none exist", not "we could not tell" — the engine throws instead of returning a guess |
+ * | `installation` is a snapshot of one resolution | A second resolution of the same tree is a second answer that can disagree with the first |
  *
  * ## Why everything is gathered here
  *
@@ -42,7 +53,7 @@
  * occupying a configuration filename, component tests that this tool cannot drive.
  * Evidence is cheap once; a second opinion about the same tree is not.
  */
-
+import type { CypressResolutionHost } from "../cypress-resolution/index.js";
 import type { PackageDiscovery } from "../package-discovery/index.js";
 
 /**
@@ -145,6 +156,81 @@ export interface CypressLayout {
 }
 
 /**
+ * A declaration of Cypress, as recorded by detection.
+ *
+ * Derived from the discovery result rather than restated, so the manifest parsing
+ * has exactly one owner and this contract cannot drift away from it.
+ */
+export type DetectionDeclaration = NonNullable<PackageDiscovery["declaration"]>;
+
+/**
+ * A project manifest, as recorded by detection.
+ *
+ * Derived for the same reason, and kept because identity and the manifest findings
+ * both need it: a name and a version decide whether the manifest is usable, declared
+ * workspaces decide how one remedy is worded, and none of that can be answered by the
+ * resolver, whose only interest in a manifest is one version string.
+ */
+export type DetectionManifest = NonNullable<PackageDiscovery["manifest"]>;
+
+/**
+ * The declaration facts, as detection records them.
+ *
+ * One deliberate narrowing: the *installation* half of the discovery result is
+ * dropped. Installation now has a single owner in the resolver, and two answers to one
+ * question is how "the doctor says installed, the run says missing" happens.
+ *
+ * Both properties are optional rather than `| null` on purpose — it matches how the
+ * rest of this codebase expresses absence in evidence (`componentDirectory`,
+ * `screenshotsDirectory`), and it keeps every existing consumer's
+ * `declaration !== undefined` test working unchanged.
+ */
+export interface DetectionPackageEvidence {
+  /** The declared range and field, or absent when the project declares nothing. */
+  readonly declaration?: DetectionDeclaration;
+  /** The manifest as read, or absent when there is no manifest to read. */
+  readonly manifest?: DetectionManifest;
+}
+
+/**
+ * The installation fact, as detection records it.
+ *
+ * Deliberately narrow: detection says *whether* a package was identified, *where* it
+ * lives and *which version* it reports. It does not say whether that version is
+ * supported, whether the declared range is satisfied, whether several copies are
+ * reachable, or whether the CLI executable can be launched. Each of those is a
+ * separate fact with its own remediation, owned by the check that reports it.
+ *
+ * Paths here are absolute and already symlink-resolved, because that is what the
+ * resolver returns and re-relativising them would lose the information a consumer
+ * needs to hand a path to a process.
+ */
+export interface DetectionInstallation {
+  /** True when a readable Cypress package was identified inside the approved boundary. */
+  readonly found: boolean;
+  /** The resolved package directory, or `null` when nothing was identified. */
+  readonly packageDirectory: string | null;
+  /** The version read from the installed manifest, or `null` when unreadable. */
+  readonly version: string | null;
+  /**
+   * Where the package was found.
+   *
+   * `direct` is the project's own module directory, `hoisted` an intermediate
+   * ancestor, `workspace` the approved workspace root. Reported rather than
+   * collapsed, so a consumer can say "hoisted" instead of implying the project has
+   * its own copy.
+   */
+  readonly source: "direct" | "hoisted" | "workspace" | null;
+  /**
+   * How many reachable copies were found.
+   *
+   * Recorded, not judged. Several copies is worth knowing about here, and explaining
+   * it belongs to the diagnostic that already names every path and version.
+   */
+  readonly candidateCount: number;
+}
+
+/**
  * Everything gathered, whichever way the directory was classified.
  *
  * Exported because two consumers already hold one: the diagnosis receives evidence
@@ -157,7 +243,7 @@ export interface CypressLayout {
  * same tree is a second answer that can disagree with the first.
  */
 export interface DetectionEvidence {
-  /** Absolute, and the directory the evidence describes. The only absolute path here. */
+  /** Absolute, and the directory the evidence describes. */
   readonly root: string;
 
   /**
@@ -181,13 +267,22 @@ export interface DetectionEvidence {
   readonly unsupportedConfigurations: readonly string[];
 
   /**
-   * The manifest and installed package, read once. Declaration and installation
-   * live here.
+   * The project's declaration of Cypress and the manifest it came from, read once.
    *
    * Ownership stays with the package-discovery module: this layer records what it
-   * was given and never re-resolves a package to double-check it.
+   * was given and never re-reads a manifest to double-check it. The installation
+   * answer from that module is deliberately not carried here — see `installation`.
    */
-  readonly packages: PackageDiscovery;
+  readonly packages: DetectionPackageEvidence;
+
+  /**
+   * The project's installation of Cypress, resolved once, inside the approved boundary.
+   *
+   * Ownership stays with the resolution module for the same reason: this layer
+   * records the answer and never resolves a second time to double-check it. A global
+   * installation is never represented here, because it is never used.
+   */
+  readonly installation: DetectionInstallation;
 
   readonly layout: CypressLayout;
 }
@@ -228,4 +323,24 @@ export interface DetectionOptions {
    * merely useless.
    */
   readonly maxDepth?: number;
+
+  /**
+   * Outermost directory resolution may inspect.
+   *
+   * Defaults to the project root, which is the strictest honest boundary: nothing
+   * outside the project can belong to it. Passing the workspace root is what lets a
+   * hoisted installation be recognised as the project's own, and the composition
+   * root owns that decision because it is the only place that knows what the
+   * workspace is.
+   */
+  readonly workspaceRoot?: string;
+
+  /**
+   * Filesystem surface used to resolve the installation.
+   *
+   * Injected so detection can be exercised against a literal tree, with no temporary
+   * directories and no dependence on what happens to be installed on the machine
+   * running the test. Production code leaves it unset.
+   */
+  readonly host?: CypressResolutionHost;
 }

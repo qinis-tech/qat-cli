@@ -18,6 +18,7 @@ Newest first.
 
 | # | Title | Status | Date |
 | --- | --- | --- | --- |
+| [ADR-0046](0046-resolve-cypress-through-a-bounded-symlink-aware-walk-of-the.md) | Resolve Cypress through a bounded, symlink-aware walk of the project's own module directories | Accepted | 2026-12-03 |
 | [ADR-0045](0045-keep-the-cypress-adapter-a-pure-interpreter-with-a-single-i.md) | Keep the Cypress adapter a pure interpreter with a single I/O seam | Accepted | 2026-12-03 |
 | [ADR-0044](0044-derive-the-execution-status-from-observed-process-facts-inst.md) | Derive the execution status from observed process facts instead of trusting a reported verdict | Accepted | 2026-12-03 |
 | [ADR-0043](0043-model-the-execution-request-as-a-validated-immutable-value-r.md) | Model the execution request as a validated, immutable value resolved before the process starts | Accepted | 2026-12-03 |

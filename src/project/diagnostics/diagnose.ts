@@ -13,18 +13,37 @@
  *
  * The middle one exists because the validation layer assesses the same evidence and must not gather
  * it a second time — two readings of one tree are two readings that can disagree, and the
- * disagreement would surface as a header and a verdict describing different projects. Until this
- * function existed, the promise was kept only by no caller ever needing both.
+ * disagreement would surface as a header and a verdict describing different projects.
  *
- * It is now kept by `eslint.config.js` as well: `detectCypress` may only be imported from this module
+ * It is kept by `eslint.config.js` as well: `detectCypress` may only be imported from this module
  * and from the detection package itself, so a fourth caller cannot quietly reintroduce a second read.
+ *
+ * ## Where the installation fact comes from
+ *
+ * From `detection.installation`, which is the resolver's answer, and not from the package-discovery
+ * result beside it. Detection records what was *declared* and what is *installed* as two separate
+ * facts so that one question has one owner: the resolver decides which package belongs to the
+ * project, detection records the answer, and this module reads it.
+ *
+ * Two consequences show in the code below and are worth stating once. `installation.version` is
+ * `null` when the installed package reports no usable version, so an absent version is now
+ * distinguishable from an absent installation. And `installation.source` speaks the resolver's
+ * vocabulary — `direct`, `hoisted`, `workspace` — which `installationSourceOf` translates into the
+ * domain enum the evidence shape carries.
+ *
+ * ## The options are forwarded, not rebuilt
+ *
+ * `describeProject` passes the caller's options through and only fills in the default depth. An
+ * earlier version constructed `{ maxDepth }` and dropped the rest, which meant a caller that named a
+ * workspace boundary or injected a host got a diagnosis of a *different* search than the one it
+ * asked for — and the more useful the option, the more silent the loss.
  *
  * ## The one condition detection refuses to classify
  *
  * Detection throws when a manifest cannot be read, on the grounds that a broken file is a fault
  * rather than an answer. A diagnosis exists to report faults, so this layer catches that single case
- * and carries it as a blocking finding. Everything else propagates, because a permission failure or a
- * failing disk says nothing about the project.
+ * and carries it as a blocking finding. Everything else propagates, because a permission failure or
+ * a failing disk says nothing about the project.
  */
 import { basename } from "node:path";
 
@@ -38,7 +57,7 @@ import {
   type ProjectDiagnosis,
   type ProjectIdentity,
 } from "../../core/application/diagnostics.js";
-import { Framework, InstallationSource } from "../../core/domain/index.js";
+import { Framework } from "../../core/domain/index.js";
 import {
   ErrorCode,
   isApplicationError,
@@ -53,6 +72,7 @@ import {
   DetectionVerdict,
   type CypressDetection,
 } from "../cypress-detection/index.js";
+import { installationSourceOf } from "../cypress-detection/installation.js";
 
 import {
   GUIDANCE,
@@ -72,7 +92,8 @@ import {
  * first time the engine gains an option one of them forgets to copy. An alias cannot drift: if the
  * engine's shape changes, this changes with it, or it stops compiling here.
  *
- * `NonNullable` because the engine declares the parameter optional.
+ * `NonNullable` because the engine declares the parameter optional. The alias is also why forwarding
+ * is cheap and safe: there is nothing to enumerate, so nothing can be forgotten.
  */
 export type DiagnosticOptions = NonNullable<
   Parameters<typeof detectCypress>[1]
@@ -121,12 +142,16 @@ export async function describeProject(
   root: string,
   options: DiagnosticOptions = {},
 ): Promise<ProjectDescription> {
-  const maxDepth = options.maxDepth ?? DEFAULT_MAX_PARENT_DEPTH;
-
   let detection: CypressDetection;
 
   try {
-    detection = await detectCypress(root, { maxDepth });
+    // Forwarded with one default added, rather than rebuilt from the parts this function happens to
+    // know about. A caller that named a workspace boundary or injected a host is describing the same
+    // search the diagnosis must describe.
+    detection = await detectCypress(root, {
+      ...options,
+      maxDepth: options.maxDepth ?? DEFAULT_MAX_PARENT_DEPTH,
+    });
   } catch (error) {
     return {
       kind: "unreadable",
@@ -290,19 +315,24 @@ function emptyFacts(root: string): DiagnosticFacts {
  * cannot be created at all. They come straight from the layout, which already carries them — nothing
  * here reads the tree again.
  *
+ * The installed version comes from the installation snapshot, and an unreadable version is *omitted*
+ * rather than forwarded as `null`. The catalogue's wording for an unknown version is what a reader
+ * should get when the package is present but its manifest cannot say which release it is, and
+ * `installationVersion: undefined` is how that entry already asks for it.
+ *
  * Every field is copied by its one true name, with no fallback. A `??` between two spellings of the
  * same fact does not make the code resilient; it converts a rename into a silent `undefined`, and
  * the first symptom becomes a remedy that tells a user to create a file they already have.
  */
 function factsOf(detection: CypressDetection): DiagnosticFacts {
-  const { packages, layout } = detection;
-  const { declaration, installation } = packages;
+  const { packages, layout, installation } = detection;
+  const { declaration } = packages;
 
   return {
     root: detection.root,
     workspaces: packages.manifest?.workspaces ?? [],
     ...(declaration === undefined ? {} : { declaration }),
-    ...(installation === undefined
+    ...(installation.version === null
       ? {}
       : { installationVersion: installation.version }),
     configurations: detection.configurations,
@@ -366,7 +396,11 @@ function verdictCodes(detection: CypressDetection): readonly DiagnosticCode[] {
       // Only a project with a configuration can be missing a dependency or hold an incompatible
       // version. Without one, the finding above has already said everything useful, and naming a
       // second consequence would obscure the cause.
-      if (detection.packages.installation === undefined) {
+      //
+      // `found` rather than a version check: a package whose version could not be read is still
+      // installed, and telling a reader to install it would send them to fix a problem they do not
+      // have.
+      if (!detection.installation.found) {
         return [DiagnosticCode.DependencyNotInstalled];
       }
 
@@ -427,10 +461,9 @@ function finding(
  * give one question two answers that eventually differ.
  */
 function isIncompatible(detection: CypressDetection): boolean {
-  const version = detection.packages.installation?.version;
+  const { version } = detection.installation;
 
-  if (version === undefined || detection.configurations.length === 0)
-    return false;
+  if (version === null || detection.configurations.length === 0) return false;
 
   const major = majorOf(version);
 
@@ -441,22 +474,25 @@ function isIncompatible(detection: CypressDetection): boolean {
  * Whether the framework is installed in the project itself without being declared by it.
  *
  * A hoisted workspace install is the normal shape for a monorepo member and produces no warning —
- * `installation.source` already says what is going on, and warning about the expected case would
- * make the noisiest warning the most common one. An install *inside this project* that the project
- * does not declare is different: somebody put it there by hand, and the next clean install removes
- * it.
+ * and the installation snapshot already says which shape it is, so warning about the expected case
+ * would make the noisiest warning the most common one. An install *inside this project* that the
+ * project does not declare is different: somebody put it there by hand, and the next clean install
+ * removes it.
+ *
+ * `direct` is the resolver's word for "found in the project's own module directory". It replaces the
+ * domain enum this predicate used to compare against, because the fact now arrives from resolution
+ * rather than from package discovery — one vocabulary per fact, and this is the resolver's.
  *
  * A project with no manifest at all is excluded: `ManifestMissing` already reports that, and
  * "package.json does not declare it" is a statement about a file that is not there.
  */
 function isUndeclaredLocalInstall(detection: CypressDetection): boolean {
-  const { declaration, installation, manifest } = detection.packages;
+  const { declaration, manifest } = detection.packages;
 
   if (manifest === undefined) return false;
 
   return (
-    declaration === undefined &&
-    installation?.source === InstallationSource.Project
+    declaration === undefined && detection.installation.source === "direct"
   );
 }
 
@@ -484,10 +520,7 @@ function statusOf(detection: CypressDetection): DetectionStatus {
 function compatibilityOf(detection: CypressDetection): CompatibilityStatus {
   // Nothing to compare: an uninstalled package cannot contradict a format, and without a
   // configuration there is no format in use.
-  if (
-    detection.packages.installation === undefined ||
-    detection.configurations.length === 0
-  ) {
+  if (!detection.installation.found || detection.configurations.length === 0) {
     return CompatibilityStatus.Undetermined;
   }
 
@@ -564,9 +597,15 @@ function identityFrom(
  *
  * Declaration and installation are mapped independently, so a consumer can tell a hoisted install
  * from a declared one without inferring it from the absence of the other.
+ *
+ * An installation whose version could not be read is reported as *no installation evidence*, not as
+ * evidence with an empty version. The evidence shape describes a package that can be compared against
+ * a format floor; a package that cannot state its release is not one, and "installed but unreadable"
+ * is reported by the check that owns versions rather than inferred here.
  */
 function frameworkOf(detection: CypressDetection): FrameworkEvidence {
-  const { declaration, installation } = detection.packages;
+  const { declaration } = detection.packages;
+  const { installation } = detection;
 
   // The engine's first-listed configuration, named as the project's configuration. When there is more
   // than one, `ConfigurationAmbiguous` is the finding that explains it and `configurationsFound`
@@ -577,15 +616,15 @@ function frameworkOf(detection: CypressDetection): FrameworkEvidence {
 
   return {
     ...(declaration === undefined ? {} : { declaration }),
-    ...(installation === undefined
-      ? {}
-      : {
+    ...(installation.found && installation.version !== null
+      ? {
           installation: {
             framework: Framework.Cypress,
             version: installation.version,
-            source: installation.source,
+            source: installationSourceOf(installation.source),
           },
-        }),
+        }
+      : {}),
     ...(configuration === undefined ? {} : { configuration }),
     configurationsFound: detection.configurations,
     unsupportedConfigurations: detection.unsupportedConfigurations,

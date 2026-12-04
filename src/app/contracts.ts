@@ -11,9 +11,11 @@
  * a filesystem — and a test that exercised the real one would be testing the CI image
  * rather than the code.
  *
- * `logLevel` is the exception and is here for a different reason: it is an input a command
- * parsed, passed to the factory so validation happens once at the boundary rather than in
- * every caller. It is not a seam and nothing is substituted by passing it.
+ * Two options are exceptions for a different reason: `logLevel` and `workspaceRoot` are
+ * *inputs a command parsed*, passed to the factory so that validation and boundary
+ * resolution happen once at the edge rather than in every caller. They are not seams and
+ * nothing is substituted by passing them; passing a wrong one produces a refusal from the
+ * layer that owns the rule, not a substituted implementation.
  *
  * Nothing here is a feature flag. No option changes behaviour a user can rely on, and none
  * of them may be set by a caller outside a test without raising the question of what the
@@ -135,11 +137,29 @@ export interface ApplicationOptions {
   readonly logLevel?: string;
 
   /**
+   * Outermost directory that dependency resolution may inspect.
+   *
+   * An input, like `logLevel`: the caller resolved the working directory and knows whether it is a workspace
+   * root, a package inside one, or neither. Passed here rather than per call because a process resolves against
+   * one boundary, and two boundaries in one process would let the same project produce two answers.
+   *
+   * Not a seam. There is nothing to substitute: a wrong value is a caller bug, and the resolver reports it as a
+   * workspace-containment condition with the two paths in the evidence, which is more useful than a fake that
+   * would have hidden it. Defaults to the resolved working directory when absent, which is the strictest honest
+   * boundary — nothing outside the project can belong to it.
+   */
+  readonly workspaceRoot?: string;
+
+  /**
    * Where environment variables are read from. Defaults to `process.env`.
    *
    * Replacing the *source* is the seam; the reader built over it is constructed once by the assembler, so every probe in
    * one run answers about the same environment. A fake source therefore yields a fully working reader, which is why
    * there is no separate option for the reader itself.
+   *
+   * The same reader supplies the one environment value resolution needs — `PATH`, so that a globally installed
+   * Cypress can be named in a diagnostic as deliberately ignored. It reads that value from here rather than from
+   * `process.env`, which is the reason the resolver needs no environment seam of its own.
    */
   readonly environment?: EnvironmentSource;
 
@@ -206,6 +226,9 @@ export interface ApplicationOptions {
    * There is deliberately no companion option for the locator object behind the port. Replacing the implementation while
    * keeping a different port would describe a configuration that cannot occur, and every extra seam is a combination a
    * reviewer has to reason about for a case nobody has.
+   *
+   * The installation resolver's single PATH lookup — the one that names an ignored global Cypress — goes through this
+   * seam too, adapted in assembly. That is why resolution needs no PATH option of its own.
    */
   readonly executables?: ExecutableLocator;
 
@@ -236,6 +259,10 @@ export interface ApplicationOptions {
    * The snapshot matrix — unreadable, oversize, a link escaping the project, a directory occupying a configuration path —
    * is a set of *states*, and a test should supply them as values rather than mangle a directory tree and hope it can
    * put it back. Same reasoning as `executables`: a real filesystem makes the suite a test of the machine.
+   *
+   * This is also the source the installation resolver reads through. Detection and resolution ask the same question of
+   * the same tree, so they share one filesystem seam; a second would let a test describe two different projects in one
+   * assertion.
    */
   readonly files?: FileInspector;
 
@@ -339,12 +366,40 @@ export interface ApplicationOptions {
    * missing, and an unsupported version with an executable present. Each is one literal away, and none of them requires
    * installing anything.
    *
+   * This one policy is also bound into installation resolution, which needs to know whether the version it found is
+   * inside the supported window. One support claim, two consumers — and therefore no fourth policy seam: a second window
+   * would let a build resolve a version as supported and then refuse to drive it, with neither answer obviously wrong.
+   *
    * Absent means the adapter's own declaration. A caller outside a test that sets this is a review flag.
    */
   readonly cypressCompatibility?: CypressAdapterCompatibility;
 }
 
 /**
+ * ## Why installation resolution adds no option of its own
+ *
+ * The resolver that answers "which Cypress belongs to this project" has a port of its own — platform, a workspace
+ * boundary, a manifest read, a path inspection, a symlink resolution and one PATH lookup. None of those six becomes an
+ * option here, because every one of them is already a source this file owns:
+ *
+ * | What the resolver needs | Where it comes from |
+ * | --- | --- |
+ * | manifest read, path inspection, symlink resolution | the `files` seam, adapted in assembly |
+ * | one PATH lookup, to name an ignored global installation | the `executables` seam, adapted in assembly |
+ * | `PATH` for that lookup, captured once | the `environment` seam, through the reader built over it |
+ * | platform | the runtime, never substituted — a fake platform describes a machine that does not exist |
+ * | workspace boundary | the `workspaceRoot` input above, which is a value rather than a substitution |
+ * | supported version window | the `cypressCompatibility` policy, bound through by assembly |
+ *
+ * The alternative — a `cypressResolutionHost?: CypressResolutionHost` option — was rejected for the reason the whole file
+ * argues: two seams over one machine fact let a test describe a filesystem that detection and resolution disagree about,
+ * and the disagreement would look like a product bug. The cost of adapting shapes in assembly is one small function with
+ * no rules in it, which is the cheapest way to keep one definition of "what is on disk".
+ *
+ * `satisfiesRange` is likewise adapted, from the shared version engine, and for the same reason: a substituted range
+ * comparison would let a test prove that the wrong version satisfies a declared range, which is a claim about the project
+ * no test should be able to invent.
+ *
  * ## Seams for the process layer
  *
  * Two seams replace machine facts the framework run depends on — `cypressProcess` and `cypressCompatibility` — and both
