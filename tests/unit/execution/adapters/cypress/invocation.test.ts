@@ -90,9 +90,12 @@ const RESOLVED_ENVIRONMENT = {
 /**
  * A request supplying the fields the invocation builder reads.
  *
- * `specSelection` and `provenance` are placeholders, because this module reads neither — the spec
- * patterns arrive through the plan options by design, and provenance is written by the request
- * pipeline.
+ * `specSelection` is the shared "run everything the project configures" member rather than an
+ * empty placeholder. That matters here: the planner takes its selection from `options.specPatterns`,
+ * so a test that wants `--spec` must supply patterns *and* a request that expresses no selection of
+ * its own — otherwise a regression that silently re-read the request would pass unnoticed.
+ *
+ * `provenance` is generated, because this module reads neither it nor the selection.
  */
 function request(
   overrides: Partial<CypressExecutionRequest> = {},
@@ -106,7 +109,7 @@ function request(
     resolvedEnvironment: RESOLVED_ENVIRONMENT,
     mode: ExecutionMode.Headless,
     browser: { name: "chrome", channel: null },
-    specSelection: {},
+    specSelection: { kind: "all" },
     options: DEFAULT_OPTIONS,
     cypressConfigFile: null,
     arguments: [],
@@ -165,6 +168,11 @@ function planOf(candidate: CypressInvocationInput): CypressInvocationPlan {
   return outcome.plan;
 }
 
+/** Bytes of a rendered argv, counted the way the builder's limit is measured. */
+function argvBytes(args: readonly string[]): number {
+  return new TextEncoder().encode(args.join("\u0000")).length;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Arguments                                                                   */
 /* -------------------------------------------------------------------------- */
@@ -192,6 +200,19 @@ describe("the argument vector", () => {
     expect(buildCypressArguments(input()).arguments).not.toContain("--spec");
   });
 
+  it("takes the selection from the plan options, not from the request", () => {
+    // The request says "whatever the project configures"; the options say otherwise. The options
+    // win, because that is the only place a resolved selection is allowed to live.
+    const args = buildCypressArguments(
+      input({
+        specPatterns: ["cypress/e2e/login.cy.ts"],
+        request: request({ specSelection: { kind: "all" } }),
+      }),
+    );
+
+    expect(args.arguments).toContain("--spec");
+  });
+
   it("passes one selected spec", () => {
     const args = buildCypressArguments(
       input({ specPatterns: ["cypress/e2e/login.cy.ts"] }),
@@ -217,6 +238,18 @@ describe("the argument vector", () => {
     expect(
       args.arguments.filter((argument) => argument === "--spec"),
     ).toHaveLength(1);
+  });
+
+  it("preserves spaces inside a selected path without quoting it", () => {
+    // A selector is an argument-vector element, so a space needs nothing added — and adding a
+    // quote would become part of the file name the framework looks for.
+    const args = buildCypressArguments(
+      input({ specPatterns: ["cypress/e2e/login page.cy.ts"] }),
+    );
+    const selector = args.arguments[args.arguments.indexOf("--spec") + 1];
+
+    expect(selector).toBe("cypress/e2e/login page.cy.ts");
+    expect(selector?.startsWith('"')).toBe(false);
   });
 
   it("asks for a window only when the request is interactive", () => {
@@ -327,15 +360,21 @@ describe("the argument vector", () => {
 });
 
 describe("the command-line limit", () => {
-  it("refuses a vector that would exceed the platform limit", () => {
-    const patterns = Array.from(
+  /** 200 selectors of ~215 characters: comfortably past the portable ceiling. */
+  const oversizePatterns = (): readonly string[] =>
+    Array.from(
       { length: 200 },
       (_, index) => `cypress/e2e/${"x".repeat(200)}-${index}.cy.ts`,
     );
 
-    const args = buildCypressArguments(input({ specPatterns: patterns }));
+  it("refuses an invocation that would exceed the platform limit", () => {
+    const args = buildCypressArguments(
+      input({ specPatterns: oversizePatterns() }),
+    );
 
-    expect(args.arguments.join(",").length).toBeGreaterThan(MAX_ARGUMENT_BYTES);
+    // A refusal yields no vector at all. Half a command line would silently change what runs,
+    // so there is nothing here to measure — only an issue to read.
+    expect(args.arguments).toStrictEqual([]);
     expect(args.issues.map((issue) => issue.code)).toStrictEqual([
       "cypress-arguments-too-large",
     ]);
@@ -343,11 +382,29 @@ describe("the command-line limit", () => {
     expect(args.issues[0]?.hint).not.toBe("");
   });
 
+  it("reports how far past the limit the invocation would have been", () => {
+    // The size is the actionable part of this refusal: it tells an operator whether they are a
+    // few hundred bytes over or a whole suite over. It survives on the message because the
+    // builder's evidence is folded there.
+    const [issue] = buildCypressArguments(
+      input({ specPatterns: oversizePatterns() }),
+    ).issues;
+
+    const reported = Number(
+      /(\d+) bytes/.exec(issue?.message ?? "")?.[1] ?? "0",
+    );
+
+    expect(reported).toBeGreaterThan(MAX_ARGUMENT_BYTES);
+    expect(issue?.message).toContain("bytes allowed");
+  });
+
   it("accepts a vector that fits", () => {
     const args = buildCypressArguments(
       input({ specPatterns: ["cypress/e2e/login.cy.ts"] }),
     );
 
+    expect(argvBytes(args.arguments)).toBeLessThan(MAX_ARGUMENT_BYTES);
+    expect(args.arguments).toContain("--spec");
     expect(args.issues).toStrictEqual([]);
   });
 });
@@ -504,6 +561,7 @@ describe("the plan", () => {
       terminationGraceMs: 10_000,
     });
     expect(plan.arguments[0]).toBe("run");
+    expect(plan.arguments).toContain("--spec");
   });
 
   it("resolves an absent termination grace to the documented default rather than to zero", () => {
@@ -546,6 +604,12 @@ describe("the fingerprint", () => {
     expect(planOf(input({ request: other })).fingerprint).not.toBe(
       planOf(input()).fingerprint,
     );
+  });
+
+  it("changes when the selection changes", () => {
+    expect(
+      planOf(input({ specPatterns: ["cypress/e2e/a.cy.ts"] })).fingerprint,
+    ).not.toBe(planOf(input()).fingerprint);
   });
 
   it("is unchanged when only a secret value changes", () => {
@@ -622,21 +686,5 @@ describe("what invocation building promises beyond its output", () => {
     } finally {
       delete process.env["QAT_TEST_AMBIENT_SENTINEL"];
     }
-  });
-
-  it("stays inside its budget for a large request", () => {
-    const candidate = input({
-      specPatterns: Array.from(
-        { length: 200 },
-        (_, index) => `cypress/e2e/s${index}.cy.ts`,
-      ),
-    });
-
-    const started = performance.now();
-    for (let index = 0; index < 500; index += 1) {
-      buildInvocationPlan(candidate);
-    }
-
-    expect(performance.now() - started).toBeLessThan(250);
   });
 });

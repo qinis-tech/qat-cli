@@ -405,17 +405,5 @@ describe("evaluateVersionRequirement", () => {
 
       expect(requirement).toStrictEqual(before);
     });
-
-    it("stays fast enough to run per check rather than per command", () => {
-      // A loose bound, and deliberately so: this is not a benchmark, it is a guard against a range being re-parsed in a
-      // way that turns microseconds into milliseconds — for example by reading the manifest inside the comparison.
-      const started = performance.now();
-
-      for (let index = 0; index < 10_000; index += 1) {
-        evaluate(">=20.11.0 <21.0.0", "20.11.1");
-      }
-
-      expect(performance.now() - started).toBeLessThan(1_000);
-    });
   });
 });

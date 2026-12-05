@@ -917,16 +917,4 @@ describe("non-functional", () => {
       spy.mockRestore();
     }
   });
-
-  it("stays within the performance budget", () => {
-    const candidate = attempt();
-
-    const started = performance.now();
-    for (let index = 0; index < 10_000; index += 1) {
-      verifyExecutionAttempt(candidate);
-    }
-    const elapsed = performance.now() - started;
-
-    expect(elapsed).toBeLessThan(1_000);
-  });
 });

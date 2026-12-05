@@ -10,8 +10,8 @@
  * This module owns:
  *   • the approved Cypress argument surface and its value constraints
  *   • the flags reserved by a typed request field, and which field owns them
- *   • reserved environment-variable namespaces
- *   • numeric and cardinality limits
+ *   • reserved environment-variable namespaces, and the names they exempt
+ *   • numeric, cardinality and byte limits
  *   • membership guards for the shared vocabulary this layer validates
  *
  * It deliberately does not own: defaults (./defaults.ts), type shapes
@@ -123,6 +123,15 @@ export type ReservedCypressFlag = (typeof RESERVED_CYPRESS_FLAGS)[number];
  * happened when `settings` became `options` and `specifications` became
  * `specSelection` — the flags below had to be re-pointed rather than left
  * pointing at names that no longer exist.
+ *
+ * This table is also what the argument builder reads when it refuses a reserved
+ * flag, which is why the values are field names rather than prose: one message
+ * template serves every row, and the hint always names a field that exists.
+ *
+ * `--record` and the reporter flags point at `options` because that is where a
+ * recording decision would live once the request can express one. Until then the
+ * builder never emits them, so the entry is documentation of ownership rather
+ * than of behaviour.
  */
 export const RESERVED_FLAG_OWNERS: Readonly<
   Record<ReservedCypressFlag, ExecutionOptionKey>
@@ -154,12 +163,28 @@ export const RESERVED_FLAG_OWNERS: Readonly<
  */
 export const RESERVED_ENVIRONMENT_VARIABLE_PREFIXES = ["CYPRESS_"] as const;
 
+/**
+ * Names inside a reserved namespace that are nevertheless accepted.
+ *
+ * A closed namespace needs exactly one documented door, because the framework
+ * itself reads a credential from the environment: the record key. It must arrive
+ * this way — `--key` is reserved precisely so a credential never reaches a
+ * process argument list or a shell history file.
+ *
+ * Adding a name here is a policy decision with a reason, not a convenience: each
+ * entry is a variable the caller may set that the framework will interpret.
+ */
+export const PERMITTED_RESERVED_VARIABLES = ["CYPRESS_RECORD_KEY"] as const;
+
+export type PermittedReservedVariable =
+  (typeof PERMITTED_RESERVED_VARIABLES)[number];
+
 /* -------------------------------------------------------------------------- */
 /* Limits                                                                      */
 /* -------------------------------------------------------------------------- */
 
 /**
- * Numeric and cardinality bounds.
+ * Numeric, cardinality and byte bounds.
  *
  * Every limit is explicit so "reasonable" is a testable statement rather than a
  * reviewer's opinion, and so validation reads its numbers from one home instead
@@ -172,6 +197,16 @@ export const EXECUTION_LIMITS = Object.freeze({
   maxArguments: 16,
   /** Upper bound on variables handed to the child process. */
   maxEnvironmentVariables: 128,
+  /**
+   * Ceiling on the rendered command line, in bytes.
+   *
+   * Windows caps a process command line near thirty-two kilobytes and POSIX near
+   * two megabytes; the lower figure keeps one plan portable across platforms, and
+   * checking it here means an over-long invocation is refused with a size in the
+   * message instead of failing inside a spawn call with an errno nobody can act
+   * on.
+   */
+  maxArgumentBytes: 30_000,
   /** Longest accepted spec selector or configuration file path. */
   maxPathLength: 260,
   /** Longest accepted browser name, channel or environment name. */
@@ -244,9 +279,34 @@ export function isFlagToken(token: string): boolean {
   return token.startsWith("--");
 }
 
-/** True when a variable name falls in a reserved namespace. */
+/**
+ * True when a variable name falls in a reserved namespace.
+ *
+ * The namespace is closed except for the documented permitted names, so
+ * `CYPRESS_RECORD_KEY` is accepted while `CYPRESS_baseUrl` — which would silently
+ * redefine a field this contract owns — is not. Checking the exemption first
+ * keeps the guard a single question for its caller: "may this name be supplied?"
+ */
 export function isReservedEnvironmentVariableName(name: string): boolean {
+  const permitted: readonly string[] = PERMITTED_RESERVED_VARIABLES;
+  if (permitted.includes(name)) return false;
+
   return RESERVED_ENVIRONMENT_VARIABLE_PREFIXES.some((prefix) =>
     name.startsWith(prefix),
   );
+}
+
+/**
+ * The permitted variable a name corresponds to, or `null`.
+ *
+ * Callers that need to explain *why* a reserved name was accepted — or to record
+ * in metadata that a credential was supplied — should not re-implement the
+ * comparison above. Keeping the lookup here means the exemption list has exactly
+ * one reader per question.
+ */
+export function permittedReservedVariableFor(
+  name: string,
+): PermittedReservedVariable | null {
+  const permitted: readonly string[] = PERMITTED_RESERVED_VARIABLES;
+  return permitted.includes(name) ? (name as PermittedReservedVariable) : null;
 }

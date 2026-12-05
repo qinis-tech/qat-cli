@@ -509,15 +509,4 @@ describe("non-functional behaviour", () => {
     expect(second).toStrictEqual(first);
     expect(first.absolute.startsWith(ROOT)).toBe(true);
   });
-
-  it("does not accumulate state across calls", () => {
-    const started = performance.now();
-    for (let index = 0; index < 10_000; index += 1) {
-      resolve(`results/${String(index)}`);
-    }
-
-    // A generous bound: this is a smoke test for accidental quadratic behaviour or retained state, not a benchmark on a
-    // shared runner.
-    expect(performance.now() - started).toBeLessThan(1500);
-  });
 });

@@ -6,55 +6,56 @@
  * spawns a process, consults `process.env` or asks the clock, so every branch is reachable
  * from a literal fixture.
  *
- * Three principles drive every line:
+ * Two responsibilities live here, and deliberately only two:
  *
- *   1. **One owner per decision.** Every Cypress flag below is derived from a typed
- *      request field, which is why those same flags are refused as raw input upstream.
- *   2. **Sensitive values travel in the environment, never the argument vector.** A
- *      process argument list is readable by other users on the host (`ps`, `/proc`, crash
- *      reports); an environment block is not. So the resolved base URL and every secret
- *      enter through the environment.
- *   3. **Defaults are emitted only where the request chose one.** Re-emitting a default as
- *      an override would silently beat the project's own Cypress configuration; omitting
- *      it leaves that configuration in charge.
+ *   1. **The child environment.** Which variables exist, where each comes from, and what
+ *      must never be inherited.
+ *   2. **The plan.** Command, argument order, working directory, timeout, fingerprint and a
+ *      description that is safe to print.
  *
- * ## Vocabulary boundary
+ * Argument construction is *not* here. It lives in `./arguments`, which owns the
+ * field-to-flag mapping, the value grammars and the framework conflicts. This file composes
+ * that output with the environment rather than restating it — one owner per decision, which
+ * is the only way "one flag, one source of truth" stays true as the surface grows.
  *
- * The shared domain names *intent*: `ExecutionMode.Headless` and `ExecutionMode.Interactive`.
- * Cypress names a *flag*: `--headed`. Those are not the same language, and this file is the
- * only place that knows the second spelling. That is deliberate — renaming the domain member
- * must not ripple into an argument vector, and Cypress renaming its flag must not ripple into
- * the domain.
+ * The selection is the one place where "compose" still means "hand over": the request carries
+ * a framework-agnostic selection, and only the layer that owns that vocabulary can turn it
+ * into patterns. Those patterns arrive on `options` and are forwarded unchanged, so the
+ * adapter never re-opens a question somebody else already answered.
  *
- * ## Spec selection
- *
- * `specPatterns` is read from the plan options, where it arrives already resolved.
- * `SpecSelection` is the shared, framework-agnostic vocabulary, and this adapter should not
- * be the second place that decides what its members mean — guessing at them would be worse
- * than asking, and a wrong guess is not a cosmetic bug: it turns "run these three specs"
- * into "run everything".
+ * Sensitive values still travel in the environment and never in the argument vector: a
+ * process argument list is readable by other users on the host (`ps`, `/proc`, crash
+ * reports), an environment block is not. So the resolved base URL and every secret enter
+ * through the environment, and the plan's fingerprint records variable *names* only.
  */
-import { ExecutionMode } from "../../../core/domain/execution.js";
 import { sha256OfParts, shortDigest } from "../../../shared/utils/digest.js";
 import type {
   CypressAdapterIssue,
+  CypressAdapterIssueSeverity,
   CypressInstallation,
   CypressInvocationPlan,
   CypressPlanOptions,
   CypressPlanOutcome,
 } from "../../application/ports.js";
 import { isCypressInstallationUsable } from "../../application/ports.js";
-import type { CypressExecutionRequest } from "../../domain/contracts.js";
-import { assertNever } from "../../domain/contracts.js";
+import {
+  assertNever,
+  type CypressExecutionRequest,
+} from "../../domain/contracts.js";
 import { EXECUTION_DEFAULTS } from "../../domain/defaults.js";
 
+import type {
+  CypressArgumentDiagnostic,
+  CypressArgumentSeverity,
+} from "./arguments/index.js";
+import { buildCypressArgumentVector, toArgv } from "./arguments/index.js";
+
 /**
- * Windows caps a process command line near 32 KB and POSIX systems near 2 MB. The lower
- * limit is used so a plan that works on one platform is not refused by the operating
- * system on another — and so the refusal happens here, with a message, instead of during
- * a spawn with an errno nobody can act on.
+ * The command-line ceiling is owned by the argument builder, which is where it is enforced.
+ * Re-exported so existing callers of this module keep working without a second copy of the
+ * number drifting away from the one that actually refuses an over-long invocation.
  */
-export const MAX_ARGUMENT_BYTES = 30_000;
+export { MAX_ARGUMENT_BYTES } from "./arguments/index.js";
 
 /**
  * Ambient variables a child legitimately needs.
@@ -95,9 +96,11 @@ export const AMBIENT_PASSTHROUGH = Object.freeze([
 /**
  * Everything an invocation needs; a single object so a field can be added without churn.
  *
- * `specPatterns` lives only on `options`, not here as well. Two fields for one fact is one
- * field too many: whichever one a call site forgot to populate would silently win, and the
- * symptom would be a run against every spec.
+ * `options.specPatterns` is the authority for what runs. The request's selection is a
+ * framework-agnostic description and this module does not interpret it; it forwards the
+ * resolved patterns, which is the only arrangement in which "which specs ran?" has one answer.
+ * `options` also carries the ambient environment, because planning must never read
+ * `process.env` itself.
  */
 export interface CypressInvocationInput {
   readonly request: CypressExecutionRequest;
@@ -117,6 +120,10 @@ export interface CypressEnvironmentConstruction {
   readonly issues: readonly CypressAdapterIssue[];
 }
 
+/* -------------------------------------------------------------------------- */
+/* Helpers                                                                    */
+/* -------------------------------------------------------------------------- */
+
 /**
  * A blocking issue, with the remedy attached.
  *
@@ -133,161 +140,144 @@ function blocking(
   return { code, severity: "blocking", path, message, hint };
 }
 
-/** Byte length of an argv, measured the way the operating system measures it. */
-function argvByteLength(values: readonly string[]): number {
-  return new TextEncoder().encode(values.join("\u0000")).length;
-}
-
-/**
- * Does this request want a visible browser window?
- *
- * The shared union is mapped exhaustively to a boolean, and the Cypress flag is applied at
- * the call site. Two inferior alternatives are worth naming: widening the mode to `string`
- * compiles even after the domain renames a member, and comparing against the *flag* spelling
- * (`"headed"`) does not compile at all — because this vocabulary never contained it. A
- * switch over the union fails the build the moment a third mode appears, which is the only
- * one of the three that is a conversation rather than an incident.
- */
-function wantsHeadedWindow(mode: ExecutionMode): boolean {
-  switch (mode) {
-    case ExecutionMode.Interactive:
-      return true;
-    case ExecutionMode.Headless:
-      return false;
-    default:
-      return assertNever(mode);
-  }
-}
-
-/**
- * Emits only the settings the request actually chose.
- *
- * `retries=0` and `failFast=false` are the defaults, so they are omitted: writing them would
- * override a project that deliberately configured a retry policy, and the request says nothing
- * about wanting that.
- *
- * `retries` is a required member of the request's options, so it is compared directly. An
- * earlier version defended against `undefined` here because the field read as
- * `number | undefined` at a call site that widened it — but a guard that can never fire is a
- * claim about the type the compiler does not agree with, and it hides the real question
- * (whether zero means "no opinion", which it does).
- */
-function configOverrides(request: CypressExecutionRequest): string | null {
-  const overrides: string[] = [];
-
-  if (request.options.retries !== 0) {
-    overrides.push(`retries=${request.options.retries}`);
-  }
-
-  if (request.options.failFast) {
-    overrides.push("failFast=true");
-  }
-
-  return overrides.length === 0 ? null : overrides.join(",");
-}
-
 /**
  * Deterministic code-unit ordering.
  *
- * Deliberately not `localeCompare`. Locale-aware collation is host-dependent — a Turkish
- * or German locale orders some strings differently from an English one — and this ordering
- * feeds the plan fingerprint, so a locale change would silently change the identity of an
- * unchanged run. Code-unit comparison has one order everywhere, which is the property an
- * auditor needs. Passed explicitly to `sort` rather than relying on the default, because a
- * bare `sort()` compares string representations and is a standing hazard when the element
- * type ever stops being a string.
+ * Deliberately not `localeCompare`. Locale-aware collation is host-dependent — a Turkish or
+ * German locale orders some strings differently from an English one — and this ordering feeds
+ * the plan fingerprint, so a locale change would silently change the identity of an unchanged
+ * run. Code-unit comparison has one order everywhere, which is the property an auditor needs.
+ * Passed explicitly to `sort` rather than relying on the default, because a bare `sort()`
+ * compares string representations and is a standing hazard when the element type ever stops
+ * being a string.
  */
 function byCodeUnit(left: string, right: string): number {
   if (left === right) return 0;
   return left < right ? -1 : 1;
 }
 
-/** Orders approved extras by flag, using the same deterministic comparison. */
-function byFlag(
-  left: { readonly flag: string },
-  right: { readonly flag: string },
-): number {
-  return byCodeUnit(left.flag, right.flag);
+/**
+ * Maps the builder's severity onto the port's.
+ *
+ * The two catalogues spell the non-blocking level differently — `warning` where a person reads
+ * the message, `advisory` where a machine decides whether to continue — and that difference is
+ * real rather than cosmetic: a warning is advice, an advisory issue is a recorded fact that
+ * does not stop the run. The switch is exhaustive on purpose, so a third level added to the
+ * builder becomes a compile error here instead of a silently coerced one.
+ */
+function toAdapterSeverity(
+  severity: CypressArgumentSeverity,
+): CypressAdapterIssueSeverity {
+  switch (severity) {
+    case "blocking":
+      return "blocking";
+    case "warning":
+      return "advisory";
+    default:
+      return assertNever(severity);
+  }
 }
 
 /**
- * Builds the argument vector.
+ * Maps an argument diagnostic's code onto the port's coarse argument class.
  *
- * The sequence is fixed and stable, so two identical requests produce byte-identical
- * arguments — which is what makes the plan fingerprint meaningful and test expectations
- * readable. Approved extras are sorted for the same reason: an argument vector must not
- * change merely because two flags were typed in a different order.
+ * The argument module keeps one code per rule, because its tests and documentation assert them
+ * by name. The port carries the *class* of refusal instead of reproducing nineteen names, and
+ * for a good reason: reproducing them would either duplicate that catalogue in a second place
+ * or make the port import an adapter implementation folder. The actionable detail — which
+ * browser families were acceptable, which flag was rejected — survives in the message, the
+ * path and the hint, which is where a reader looks first anyway.
  *
- * Note what is absent: `--record` and the reporter flags. Neither is part of the request
- * vocabulary yet, and because both are reserved upstream, nobody can half-enable them by
- * passing the raw flag. A capability appears here when the request learns to describe it.
+ * Only the size refusal earns a code of its own, because it is the one an operator can act on
+ * by changing how a run is invoked rather than what it selects.
+ */
+function toAdapterCode(
+  code: CypressArgumentDiagnostic["code"],
+): CypressAdapterIssue["code"] {
+  return code === "CYPRESS_ARGUMENTS_TOO_LARGE"
+    ? "cypress-arguments-too-large"
+    : "cypress-arguments-invalid";
+}
+
+/**
+ * Carries an argument diagnostic into the adapter's issue vocabulary.
+ *
+ * Evidence is folded into the message rather than dropped: it is the part that answers "so
+ * which values are allowed?" — and it is a constant list, so it is as safe to log as the
+ * message itself.
+ */
+function toAdapterIssue(
+  diagnostic: CypressArgumentDiagnostic,
+): CypressAdapterIssue {
+  return {
+    code: toAdapterCode(diagnostic.code),
+    severity: toAdapterSeverity(diagnostic.severity),
+    path: diagnostic.path,
+    message:
+      diagnostic.evidence.length === 0
+        ? diagnostic.message
+        : `${diagnostic.message} (${diagnostic.evidence.join(", ")})`,
+    hint: diagnostic.hint,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Arguments                                                                  */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The argument vector, delegated to its owner.
+ *
+ * The resolved patterns are forwarded from `options`, because that is where the layer which
+ * owns the selection vocabulary left them. Passing them here rather than letting the builder
+ * read the request's selection keeps one source for "what runs" — and the failure mode of
+ * getting it wrong is the quiet one: a full suite instead of the three files that were asked
+ * for, reported as a pass.
+ *
+ * Recording is not requested: neither `--record` nor the reporter flags are part of the request
+ * vocabulary yet, and because both are reserved upstream nobody can half-enable them by passing
+ * a raw flag. A capability appears in this call when the request learns to describe it — one
+ * line, in one place.
  */
 export function buildCypressArguments(
   input: CypressInvocationInput,
 ): CypressArgumentConstruction {
-  const { request, options } = input;
-  const args: string[] = ["run"];
-  const issues: CypressAdapterIssue[] = [];
+  const built = buildCypressArgumentVector({
+    request: input.request,
+    specPatterns: input.options.specPatterns,
+  });
 
-  if (options.specPatterns.length > 0) {
-    args.push("--spec", options.specPatterns.join(","));
+  if (!built.ok) {
+    return {
+      arguments: Object.freeze([]),
+      issues: Object.freeze(built.diagnostics.map(toAdapterIssue)),
+    };
   }
 
-  args.push(
-    "--browser",
-    request.browser.channel === null
-      ? request.browser.name
-      : `${request.browser.name}:${request.browser.channel}`,
-  );
-
-  if (wantsHeadedWindow(request.mode)) {
-    // The only line in the codebase that knows Cypress spells "interactive" as `--headed`.
-    args.push("--headed");
-  }
-
-  if (request.cypressConfigFile !== null) {
-    args.push("--config-file", request.cypressConfigFile);
-  }
-
-  const overrides = configOverrides(request);
-  if (overrides !== null) {
-    args.push("--config", overrides);
-  }
-
-  for (const argument of [...request.arguments].sort(byFlag)) {
-    args.push(argument.flag);
-    if (argument.value !== null) {
-      args.push(argument.value);
-    }
-  }
-
-  if (argvByteLength(args) > MAX_ARGUMENT_BYTES) {
-    issues.push(
-      blocking(
-        "cypress-arguments-too-large",
-        "arguments",
-        "The resulting command line is too long for an operating-system process limit; reduce the specification set.",
-        "Reduce the number of specifications, or split the run across several invocations.",
-      ),
-    );
-  }
-
-  return { arguments: Object.freeze(args), issues: Object.freeze(issues) };
+  return {
+    arguments: toArgv(built.vector),
+    // Warnings survive into a successful construction; they inform without preventing.
+    issues: Object.freeze(built.vector.diagnostics.map(toAdapterIssue)),
+  };
 }
+
+/* -------------------------------------------------------------------------- */
+/* Environment                                                                */
+/* -------------------------------------------------------------------------- */
 
 /**
  * Builds the child environment.
  *
  * Four layers, applied in this order: the ambient allow-list, the resolved non-secret
- * variables, the resolved secrets, then the values this tool derives. Derived values go
- * last so a project profile can never redefine the run identity it is part of.
+ * variables, the resolved secrets, then the values this tool derives. Derived values go last
+ * so a project profile can never redefine the run identity it is part of.
  *
- * The resulting object contains plaintext secret material. It exists only long enough to
- * reach the process utility and must never be logged, serialised or embedded in an error
- * message — `describeInvocationPlan` is the only supported way to talk about a plan.
+ * The resulting object contains plaintext secret material. It exists only long enough to reach
+ * the process utility and must never be logged, serialised or embedded in an error message —
+ * `describeInvocationPlan` is the only supported way to talk about a plan.
  *
- * Every key is treated as data rather than as an identifier: the environment is a record, so
- * a dotted name would be a property access on a type that has no such property, and the two
+ * Every key is treated as data rather than as an identifier: the environment is a record, so a
+ * dotted name would be a property access on a type that has no such property, and the two
  * Windows spellings of the search path are the standing proof of why.
  */
 export function buildCypressEnvironment(
@@ -298,8 +288,8 @@ export function buildCypressEnvironment(
   const issues: CypressAdapterIssue[] = [];
   const resolved = request.resolvedEnvironment;
 
-  // Whether a search path was carried is tracked while copying rather than read back from
-  // the finished record: the flag is the fact we care about, and reading it back would mean
+  // Whether a search path was carried is tracked while copying rather than read back from the
+  // finished record: the flag is the fact we care about, and reading it back would mean
   // interrogating a map for something the loop already knew.
   let carriedSearchPath = false;
 
@@ -331,16 +321,16 @@ export function buildCypressEnvironment(
     environment[name] = value;
   }
 
-  // The one legitimate caller of the container's escape hatch, exactly as its
-  // documentation requires: secrets become environment entries and nothing else.
+  // The one legitimate caller of the container's escape hatch, exactly as its documentation
+  // requires: secrets become environment entries and nothing else.
   const secretEntries: readonly (readonly [string, string])[] =
     resolved?.secrets.entriesForFramework() ?? [];
   for (const [name, value] of secretEntries) {
     environment[name] = value;
   }
 
-  // The resolved target travels as configuration, not as an argument, because a URL can
-  // carry a host name or token that must not appear in `ps`.
+  // The resolved target travels as configuration, not as an argument, because a URL can carry
+  // a host name or token that must not appear in `ps`.
   const baseUrl = resolved?.baseUrl ?? null;
   if (baseUrl !== null) {
     environment["CYPRESS_baseUrl"] = baseUrl;
@@ -356,17 +346,21 @@ export function buildCypressEnvironment(
   };
 }
 
+/* -------------------------------------------------------------------------- */
+/* The plan                                                                   */
+/* -------------------------------------------------------------------------- */
+
 /**
  * Plans an invocation, or explains why it cannot be planned.
  *
- * Refuses before constructing anything when the installation is not launchable: there is
- * no point building an argument vector for an executable that cannot be run, and the
+ * Refuses before constructing anything when the installation is not launchable: there is no
+ * point building an argument vector for an executable that cannot be run, and the
  * installation's own issues are the useful answer.
  *
- * The second clause of the guard looks redundant and is not: `isCypressInstallationUsable`
- * is a plain boolean, so it cannot narrow `installation.executable` out of `string | null`
- * for the plan below. If that predicate ever becomes a type predicate, this clause goes away
- * and the compiler will say so.
+ * The second clause of the guard looks redundant and is not: `isCypressInstallationUsable` is a
+ * plain boolean, so it cannot narrow `installation.executable` out of `string | null` for the
+ * plan below. If that predicate ever becomes a type predicate, this clause goes away and the
+ * compiler will say so.
  */
 export function buildInvocationPlan(
   input: CypressInvocationInput,
@@ -399,19 +393,20 @@ export function buildInvocationPlan(
       timeout: Object.freeze({
         overallMs: request.options.timeoutMs,
         // A concrete number is required because the process utility escalates with it.
-        // Absence resolves to the contract's own documented default rather than to zero:
-        // an immediate forceful stop would truncate the artefacts the run was asked to
-        // produce. Read from the shared table, under `options` where the table keeps it —
-        // two copies of a default are two opinions, and the second one is always the stale
-        // one.
+        // Absence resolves to the contract's own documented default rather than to zero: an
+        // immediate forceful stop would truncate the artefacts the run was asked to produce.
+        // Read from the shared table under `options`, where that table keeps it — two copies of
+        // a default are two opinions, and the second one is always the stale one.
         terminationGraceMs:
           request.options.terminationGraceMs ??
           EXECUTION_DEFAULTS.options.terminationGraceMs,
       }),
-      // Names only, never values: the fingerprint has to be printable, and two runs that
-      // differ solely in a secret must be indistinguishable to an auditor. Sorted with the
-      // explicit comparator so two runs with the same variable *set* fingerprint identically
-      // regardless of insertion order.
+      // Argument tokens contribute as written, and variable *names* contribute instead of
+      // values: the fingerprint has to be printable, and two runs that differ solely in a
+      // secret must be indistinguishable to an auditor. Names are sorted with the explicit
+      // comparator so the same variable set fingerprints identically regardless of insertion
+      // order. Nothing sensitive is emitted as an argument, which is what makes including the
+      // argv here safe.
       fingerprint: sha256OfParts([
         installation.executable,
         ...args.arguments,
@@ -426,9 +421,9 @@ export function buildInvocationPlan(
 /**
  * A safe one-line description of a plan: flags, counts and a short fingerprint.
  *
- * Deliberately value-free. Argument *values* would look harmless in most cases and would
- * be a leak in the one case that matters, so the rule is absolute rather than case by
- * case — and a reader who needs the exact command line has the fingerprint instead.
+ * Deliberately value-free. Argument *values* would look harmless in most cases and would be a
+ * leak in the one case that matters, so the rule is absolute rather than case by case — and a
+ * reader who needs the exact command line has the fingerprint instead.
  */
 export function describeInvocationPlan(plan: CypressInvocationPlan): string {
   const flags = plan.arguments.filter(

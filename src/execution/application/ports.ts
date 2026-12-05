@@ -76,6 +76,14 @@ export interface CypressInstallationEvidence {
  * Kept as a runtime list as well as a union so a test can assert that every code is
  * reachable — a code that no test can produce is either dead or untested, and both are
  * worse than one fewer code.
+ *
+ * Two of the entries are deliberately coarse. Argument construction has its own
+ * fine-grained catalogue — one code per rule, asserted by name in the argument module's
+ * tests — and reproducing those codes here would either duplicate that catalogue or make
+ * this contract import an adapter implementation folder, pointing the dependency the wrong
+ * way. So the port carries the *class* of refusal and the caller keeps the diagnostic's
+ * own message, path and hint, which is where the actionable detail lives anyway. An
+ * audit that needs the individual reason reads the diagnostic stream, not this code.
  */
 export const CYPRESS_ADAPTER_ISSUE_CODES = [
   "cypress-not-installed",
@@ -84,6 +92,7 @@ export const CYPRESS_ADAPTER_ISSUE_CODES = [
   "cypress-version-unsupported",
   "cypress-binary-missing",
   "cypress-binary-not-executable",
+  "cypress-arguments-invalid",
   "cypress-arguments-too-large",
   "cypress-environment-incomplete",
   "cypress-process-unavailable",
@@ -96,7 +105,10 @@ export type CypressAdapterIssueCode =
  * `blocking` prevents a launch; `advisory` is recorded and ignored.
  *
  * The distinction exists because "the installed version is unsupported" and "the
- * environment looks unusual" must not be handled with the same bluntness.
+ * environment looks unusual" must not be handled with the same bluntness. The argument
+ * module spells its non-blocking level `warning`, because it is written for a reader;
+ * mapping that to `advisory` happens once, where the two vocabularies meet, so neither
+ * side has to adopt the other's word.
  */
 export type CypressAdapterIssueSeverity = "blocking" | "advisory";
 
@@ -145,6 +157,13 @@ export function blockingCypressIssues(
   return issues.filter((issue) => issue.severity === "blocking");
 }
 
+/** Advisory issues, for callers that record caveats without refusing a run. */
+export function advisoryCypressIssues(
+  issues: readonly CypressAdapterIssue[],
+): readonly CypressAdapterIssue[] {
+  return issues.filter((issue) => issue.severity === "advisory");
+}
+
 /**
  * The only predicate a caller should use to decide whether a run may proceed.
  *
@@ -178,7 +197,9 @@ export function isCypressInstallationUsable(
  * `specPatterns` is passed in because the request carries a framework-agnostic
  * *selection* and only the layer that owns that vocabulary can turn it into
  * Cypress patterns. Resolving it here would mean guessing at another module's
- * shape, and a wrong guess runs every spec instead of the chosen ones.
+ * shape, and a wrong guess runs every spec instead of the chosen ones. It is the
+ * authority for what runs: the argument builder is given these patterns rather than
+ * re-deriving them, so there is exactly one source for the selection.
  *
  * There is no secrets callback: resolved secret material arrives inside
  * `request.resolvedEnvironment` as the redacting `ResolvedSecrets` container, and
@@ -346,10 +367,15 @@ export interface CypressAdapter {
  *
  * The split is between "there is nothing to launch" and "launching was attempted and
  * refused". A missing or unusable executable is the former and has a specific code of its
- * own; an unsupported version, an oversized argument vector or an incomplete environment
- * are refusals decided before any process exists, so they map to the code that says
- * exactly that rather than to `PROCESS_SPAWN_FAILED`, which would claim a spawn that never
- * happened.
+ * own; an unsupported version, an argument vector refused by the builder or an incomplete
+ * environment are refusals decided before any process exists, so they map to the code that
+ * says exactly that rather than to `PROCESS_SPAWN_FAILED`, which would claim a spawn that
+ * never happened.
+ *
+ * Both argument codes land on the same failure code, and that is intended: whether the
+ * vector was unrepresentable or merely too long, the run never started and nothing was
+ * written. The distinction survives in the issue's own code, message and path, which is
+ * where a reader looks first.
  */
 export function failureCodeForAdapterIssue(
   issue: CypressAdapterIssue,
@@ -365,6 +391,7 @@ export function failureCodeForAdapterIssue(
     case "cypress-package-unreadable":
     case "cypress-version-unreadable":
     case "cypress-version-unsupported":
+    case "cypress-arguments-invalid":
     case "cypress-arguments-too-large":
     case "cypress-environment-incomplete":
       return "EXECUTION_NOT_STARTED";
