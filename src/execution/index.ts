@@ -15,8 +15,8 @@
  *     their provenance),
  *   • the projections that may leave the process (metadata, history summary, log lines),
  *   • the reference data other layers legitimately quote (defaults, limits, approved and
- *     reserved flags, the documented status table), so help text, documentation and tests
- *     never restate a value.
+ *     reserved flags, the reserved-namespace exemption, the documented status table), so
+ *     help text, documentation and tests never restate a value.
  *
  * It deliberately does not carry **mechanisms**: the classifier, the lifecycle builder,
  * the failure resolver, the argument builder and both sealing helpers stay inside. The
@@ -54,10 +54,14 @@ export {
   createExecutionRequestBuilder,
 } from "./application/index.js";
 
-/* Not exported: `ExecutionRequestCandidate`, `ExecutionResolution`, `ResolvedExecutionOptions`
- * and the individual `validate*` rules. They are the intermediate states between
- * resolution and construction; handing them out invites a caller to seal an unvalidated
- * candidate, which is the one failure this pipeline exists to make impossible. */
+/* Not exported: `ExecutionRequestCandidate`, `ExecutionResolution`,
+ * `ResolvedExecutionOptions` and the individual `validate*` rules. They are the intermediate
+ * states between resolution and construction; handing them out invites a caller to seal an
+ * unvalidated candidate, which is the one failure this pipeline exists to make impossible.
+ *
+ * Also not exported: the `CYPRESS_ARGUMENT_DIAGNOSTIC_CODES` catalogue and its per-rule
+ * checks. They live inside the adapter's argument sub-module, are asserted by that module's
+ * own tests, and reach a caller only as `CypressAdapterIssue` entries on a plan outcome. */
 
 /* -------------------------------------------------------------------------- */
 /* Recording an attempt                                                        */
@@ -173,10 +177,16 @@ export {
   recordAdapterRefusal,
 } from "./application/index.js";
 
-/* Not exported: `isCypressInstallationUsable` and `failureCodeForAdapterIssue`. They are
- * rules applied by an adapter implementation, not shapes a caller names; exporting them
- * would let a caller build a second answer to "may this run proceed" and a second mapping
- * between adapter reasons and failure codes. */
+/* Not exported: `blockingCypressIssues`, `advisoryCypressIssues`,
+ * `isCypressInstallationUsable`, `failureCodeForAdapterIssue` and the runtime list
+ * `CYPRESS_ADAPTER_ISSUE_CODES`.
+ *
+ * The first three are predicates, and a caller that re-implements "may this run proceed"
+ * or "which issues are worth recording" has built a second rule that will drift from the
+ * planner's. The last two are policies: one maps adapter reasons onto the shared failure
+ * vocabulary, the other exists so a test can prove every code is reachable. A caller that
+ * needed either would be assembling a launch or translating a failure — and both belong to
+ * a layer that already does so. */
 
 /* -------------------------------------------------------------------------- */
 /* Running a framework: the implementation                                     */
@@ -203,16 +213,28 @@ export type {
   CypressStreamCapture,
 } from "./adapters/cypress/index.js";
 
-/* Not exported: `interpretInstallation`, `buildCypressArguments`, `buildCypressEnvironment`,
- * `buildInvocationPlan`, `describeInvocationPlan`, `invokeCypress`, `toProcessRequest`,
- * `toOutputReference`, `toRunFacts`, `AMBIENT_PASSTHROUGH` and `MAX_ARGUMENT_BYTES`.
+/* Not exported: everything inside `./adapters/cypress/arguments` — the vector builder,
+ * `buildCypressArguments`, `buildCypressEnvironment`, `buildInvocationPlan`,
+ * `describeInvocationPlan`, `invokeCypress`, `toProcessRequest`, `toOutputReference`,
+ * `toRunFacts`, `AMBIENT_PASSTHROUGH`, and the mapping table, value grammars and conflict
+ * rules that produced them.
  *
- * Two of those are policy rather than mechanism — the allow-list and the command-line limit
- * — and they are still excluded on purpose: a caller that quoted them would be a caller
- * building argv, and the adapter is the only place allowed to do that. A caller that planned
- * its own launch would have built a second argument-vector policy and a second environment
- * allow-list, which is precisely the pair of disagreements this module exists to prevent.
- * Tests reach all of them through the adapter package's own barrel. */
+ * The argument sub-module is the clearest case in the whole file for why this boundary
+ * exists. A caller that could quote the mapping table would build argv of its own; a
+ * caller that could quote `AMBIENT_PASSTHROUGH` would build a second environment
+ * allow-list; a caller that could call the grammars would validate an argument vector a
+ * second time, against a second opinion. Those three disagreements are exactly what the
+ * adapter exists to prevent, and they would each begin as a one-line convenience import.
+ *
+ * The command-line ceiling is no longer among the exclusions. It was briefly an adapter
+ * constant, and it is now reference data — `EXECUTION_LIMITS.maxArgumentBytes` — because a
+ * limit is a fact that help text and documentation may quote, while a builder is a
+ * mechanism. Anything inside the argument module that a caller genuinely needs follows the
+ * same route: if it is a fact, it moves into `domain` and is exported below; if it is a
+ * step, it stays here.
+ *
+ * Tests reach all of it through the adapter package's own barrel, which is the only import
+ * path that is allowed to name an implementation. */
 
 /* -------------------------------------------------------------------------- */
 /* Reading a request                                                           */

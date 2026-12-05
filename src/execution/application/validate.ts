@@ -72,8 +72,18 @@ const ENVIRONMENT_VARIABLE_SHAPE = /^[A-Z_][A-Z0-9_]*$/;
 /**
  * Deliberate subset of glob syntax; braces and brackets are excluded, and the alphabet
  * has no colon, so a Windows drive prefix cannot slip through as a "relative" path.
+ *
+ * A space is permitted *inside* a name, because a selector is an argument-vector element
+ * and therefore needs no quoting: refusing the space here would make a real project
+ * unreachable, while allowing it costs nothing because nothing downstream re-joins
+ * tokens into a command line. Whitespace at either end is still refused below — a
+ * trailing space is a typo, not a name.
+ *
+ * A comma is excluded on purpose and gets its own message: the framework joins selectors
+ * with commas and splits them on the same character, so one path containing a comma
+ * would silently become two selections.
  */
-const SPEC_SELECTOR_ALPHABET = /^[A-Za-z0-9._\-/*?@+]+$/;
+const SPEC_SELECTOR_ALPHABET = /^[A-Za-z0-9._\-/*?@+ ]+$/;
 
 const CONFIG_FILE_EXTENSIONS = [".ts", ".js", ".mjs", ".cjs", ".json"] as const;
 
@@ -116,7 +126,8 @@ function parseHttpUrl(value: string): URL | null {
  *
  * `**` is allowed only as a whole segment: `a**b` looks like recursion and behaves like
  * a typo, and unbounded pattern syntax is a denial-of-service surface in any glob
- * engine.
+ * engine. Both segment rules are checked in a single pass so the cost stays linear and
+ * the reasons sit next to each other.
  */
 function isSafeSelector(selector: string): boolean {
   const segments = selector.split("/");
@@ -124,13 +135,37 @@ function isSafeSelector(selector: string): boolean {
   return (
     selector.length > 0 &&
     selector.length <= EXECUTION_LIMITS.maxPathLength &&
+    selector === selector.trim() &&
     SPEC_SELECTOR_ALPHABET.test(selector) &&
     !selector.startsWith("/") &&
     segments.every(
-      (segment) => segment.length > 0 && !AMBIGUOUS_PATH_SEGMENTS.has(segment),
-    ) &&
-    segments.every((segment) => !segment.includes("**") || segment === "**")
+      (segment) =>
+        segment.length > 0 &&
+        !AMBIGUOUS_PATH_SEGMENTS.has(segment) &&
+        (!segment.includes("**") || segment === "**"),
+    )
   );
+}
+
+/**
+ * The refusal for one selector.
+ *
+ * A comma is called out separately because it is not a malformed character — it is an
+ * ambiguity the framework would resolve for the user, by running something other than
+ * what was asked for.
+ */
+function selectorIssue(path: string, selector: string): ExecutionRequestIssue {
+  return selector.includes(",")
+    ? issue(
+        "specification-invalid",
+        path,
+        "A specification cannot contain a comma: the framework treats it as a list separator, so one path would silently become two selections.",
+      )
+    : issue(
+        "specification-invalid",
+        path,
+        "A specification must be a project-relative path or a glob using *, ? or a whole ** segment.",
+      );
 }
 
 /* -------------------------------------------------------------------------- */
@@ -395,24 +430,12 @@ export function validateSpecSelection(
     case "suite":
       return isSafeSelector(selection.suite)
         ? []
-        : [
-            issue(
-              "specification-invalid",
-              "specSelection.suite",
-              "A suite must be a project-relative path or a glob using *, ? or a whole ** segment.",
-            ),
-          ];
+        : [selectorIssue("specSelection.suite", selection.suite)];
 
     case "spec":
       return isSafeSelector(selection.specPattern)
         ? []
-        : [
-            issue(
-              "specification-invalid",
-              "specSelection.specPattern",
-              "A specification must be a project-relative path or a glob using *, ? or a whole ** segment.",
-            ),
-          ];
+        : [selectorIssue("specSelection.specPattern", selection.specPattern)];
 
     case "specs": {
       const patterns = selection.specPatterns;
@@ -444,6 +467,11 @@ export function validateSpecSelection(
       patterns.forEach((pattern, index) => {
         const path = `specSelection.specPatterns[${index}]`;
 
+        if (!isSafeSelector(pattern)) {
+          issues.push(selectorIssue(path, pattern));
+          return;
+        }
+
         if (seen.has(pattern)) {
           issues.push(
             issue(
@@ -452,18 +480,10 @@ export function validateSpecSelection(
               "The same specification was selected twice.",
             ),
           );
+          return;
         }
-        seen.add(pattern);
 
-        if (!isSafeSelector(pattern)) {
-          issues.push(
-            issue(
-              "specification-invalid",
-              path,
-              "A specification must be a project-relative path or a glob using *, ? or a whole ** segment.",
-            ),
-          );
-        }
+        seen.add(pattern);
       });
 
       return issues;
@@ -542,14 +562,21 @@ export function validateCypressConfigurationFile(
  * values and cardinality, and re-checks flag membership so a candidate assembled
  * elsewhere cannot bypass the allow-list.
  *
+ * The flag is widened to `string` once, before any guard runs. Two reasons: the messages
+ * below interpolate it, and a branch narrowed by a flag guard can collapse the type to
+ * `never` when the flag is already typed as the approved union — which makes the template
+ * expression ill-typed rather than merely redundant. Widening once keeps every message
+ * built from text, whatever type the caller's flag carries.
+ *
  * Flag names *are* interpolated into messages here, and that is safe: the message only
- * ever contains an approved or reserved flag that this module's own policy table names,
- * never a free-form token from the user.
+ * ever contains a flag that this module's own policy table names, never a free-form token
+ * from the user.
  */
 export function validateArguments(
   candidate: ExecutionRequestCandidate,
 ): readonly ExecutionRequestIssue[] {
   const issues: ExecutionRequestIssue[] = [];
+  const seen = new Set<string>();
 
   if (candidate.arguments.length > EXECUTION_LIMITS.maxArguments) {
     issues.push(
@@ -561,55 +588,55 @@ export function validateArguments(
     );
   }
 
-  const seen = new Set<string>();
-
   candidate.arguments.forEach((argument, index) => {
     const path = `arguments[${index}]`;
+    const flag: string = argument.flag;
 
-    if (seen.has(argument.flag)) {
-      issues.push(
-        issue(
-          "argument-duplicate",
-          path,
-          `${argument.flag} was supplied more than once.`,
-          argument.source,
-        ),
-      );
-    }
-    seen.add(argument.flag);
-
-    if (isReservedCypressFlag(argument.flag)) {
+    if (isReservedCypressFlag(flag)) {
       issues.push(
         issue(
           "argument-reserved",
           path,
-          `${argument.flag} is derived from a typed request option.`,
+          `${flag} is derived from a typed request option.`,
           argument.source,
         ),
       );
       return;
     }
 
-    if (!isApprovedCypressFlag(argument.flag)) {
+    if (!isApprovedCypressFlag(flag)) {
       issues.push(
         issue(
           "argument-unknown",
           path,
-          `${argument.flag} is not an approved Cypress flag.`,
+          `${flag} is not an approved Cypress flag.`,
           argument.source,
         ),
       );
       return;
     }
 
-    const policy = APPROVED_CYPRESS_ARGUMENTS[argument.flag];
+    if (seen.has(flag)) {
+      issues.push(
+        issue(
+          "argument-duplicate",
+          path,
+          `${flag} was supplied more than once.`,
+          argument.source,
+        ),
+      );
+      return;
+    }
+    seen.add(flag);
+
+    const policy = APPROVED_CYPRESS_ARGUMENTS[flag];
 
     if (policy.requiresValue && argument.value === null) {
       issues.push(
         issue(
           "argument-value-missing",
           path,
-          `${argument.flag} requires a value.`,
+          `${flag} requires a value.`,
           argument.source,
         ),
       );
@@ -621,7 +648,7 @@ export function validateArguments(
         issue(
           "argument-value-unexpected",
           path,
-          `${argument.flag} does not accept a value.`,
+          `${flag} does not accept a value.`,
           argument.source,
         ),
       );
@@ -637,7 +664,7 @@ export function validateArguments(
         issue(
           "argument-value-invalid",
           path,
-          `The value supplied to ${argument.flag} is not allowed.`,
+          `The value supplied to ${flag} is not allowed.`,
           argument.source,
         ),
       );
@@ -740,7 +767,9 @@ export function validateOptions(
  * Names must be unambiguously addressable by a shell. The `CYPRESS_` prefix is refused
  * because Cypress promotes those variables into configuration, which would let one entry
  * silently redefine the very options this contract owns — the same one-owner rule that
- * reserves `--spec` and `--env`.
+ * reserves `--spec` and `--env`. The guard in `domain/policy.ts` carries the single
+ * documented exemption (the record key, which must travel in the environment because
+ * `--key` is reserved), so this rule needs no exception list of its own.
  *
  * Plain variables and secrets are checked together, and that is deliberate: they reach
  * the same child-process environment, so a name appearing in both would be set twice with
@@ -751,8 +780,8 @@ export function validateOptions(
  * is reported first and returns: `CYPRESS_baseUrl` is both reserved *and* not an
  * upper-case identifier, and telling the reader to fix the capitalisation would send them
  * to a spelling that is still refused. The shape is judged next, then the cross-source
- * duplicate, which is the only one of the three that needs the name to be otherwise
- * valid to be worth mentioning.
+ * duplicate, which is the only one of the three that needs the name to be otherwise valid
+ * to be worth mentioning.
  *
  * Values are never touched — not even to measure them — because they are opaque text and
  * because a secret must not pass through a validator.

@@ -18,6 +18,11 @@
  * will perform, in the order the composition comments describe. Keeping it in the test means the
  * intended order is written down and exercised before the production orchestrator exists, and the
  * pipeline can be asserted as a whole today.
+ *
+ * Two things this suite pins deliberately, because both are invisible until something breaks in
+ * production: the **emission order** of the argument vector — published by the argument module as
+ * its role order — and the distinction between a **blocking** issue, which refuses a plan, and an
+ * **advisory** one, which is recorded and ignored.
  */
 import { describe, expect, it } from "vitest";
 
@@ -51,7 +56,7 @@ import {
 } from "~/execution/index.js";
 
 /* -------------------------------------------------------------------------- */
-/* Fixtures                                                                    */
+/* Fixtures                                                                   */
 /* -------------------------------------------------------------------------- */
 
 const DEFAULT_OPTIONS: ExecutionOptions = {
@@ -63,8 +68,19 @@ const DEFAULT_OPTIONS: ExecutionOptions = {
 };
 
 /**
- * A request describing a run with every option exercised: two specs, a browser channel, an explicit
- * configuration file and two approved extras, so the argument vector has something to get wrong.
+ * A request describing a run with every option exercised: a browser channel, an explicit
+ * configuration file, two approved extras and a retry override, so the argument vector has
+ * something to get wrong.
+ *
+ * `specSelection` says "run whatever the project configures" on purpose. The specs in this suite
+ * arrive as resolved patterns on the plan options, which is the only place a resolved selection is
+ * allowed to live — so a regression that made the adapter re-read the request would show up as a
+ * run against the whole suite instead of the two files below.
+ *
+ * The extras are dashboard labels with recording switched off, which the argument module reports as
+ * an advisory. That is deliberate for the happy path — it keeps a warning in the pipeline so the
+ * advisory path is exercised — but it means a test that asserts an exact issue list must either use
+ * `bareRequest()` or filter by severity.
  */
 function request(
   overrides: Partial<CypressExecutionRequest> = {},
@@ -83,7 +99,7 @@ function request(
     },
     mode: "headless",
     browser: { name: "chrome", channel: "canary" },
-    specSelection: {},
+    specSelection: { kind: "all" },
     options: { ...DEFAULT_OPTIONS, retries: 2 },
     cypressConfigFile: "/tmp/qat-project/cypress.config.ts",
     arguments: [
@@ -98,6 +114,20 @@ function request(
   return { ...base, ...overrides } as unknown as CypressExecutionRequest;
 }
 
+/**
+ * The same request without dashboard extras.
+ *
+ * A note is worth making here rather than in each test: with recording off, `--tag` and `--group`
+ * are advisory, so they change the *issue list* without changing whether a plan is produced. Any
+ * test that asserts an issue list by exact equality wants this fixture, so that the assertion is
+ * about one decision.
+ */
+function bareRequest(
+  overrides: Partial<CypressExecutionRequest> = {},
+): CypressExecutionRequest {
+  return request({ arguments: [], ...overrides });
+}
+
 const SPECS = ["cypress/e2e/login.cy.ts", "cypress/e2e/cart.cy.ts"];
 
 /** The ambient environment the assembler supplies: a search path and one credential it must drop. */
@@ -106,12 +136,27 @@ const AMBIENT = {
   MY_CI_TOKEN: "must-not-be-inherited",
 };
 
+/** A selection far past the portable command-line ceiling. */
+const OVERSIZE_PATTERNS: readonly string[] = Array.from(
+  { length: 200 },
+  (_, index) => `cypress/e2e/${"x".repeat(200)}-${index}.cy.ts`,
+);
+
 type LaunchResult =
   | { readonly kind: "recorded"; readonly attempt: ExecutionAttempt }
   | {
       readonly kind: "unplannable";
       readonly issues: readonly CypressAdapterIssue[];
     };
+
+/** The codes of the issues that actually refused something. */
+function blockingCodes(
+  issues: readonly CypressAdapterIssue[],
+): readonly string[] {
+  return issues
+    .filter((issue) => issue.severity === "blocking")
+    .map((issue) => issue.code);
+}
 
 /**
  * The four steps the run command will perform, in the order they are meant to happen.
@@ -154,7 +199,7 @@ async function launch(
 }
 
 /* -------------------------------------------------------------------------- */
-/* A project that can launch                                                   */
+/* A project that can launch                                                  */
 /* -------------------------------------------------------------------------- */
 
 describe("a launchable installation, run end to end", () => {
@@ -168,16 +213,19 @@ describe("a launchable installation, run end to end", () => {
     await launch(adapter, request(), evidence());
 
     expect(stub.calls).toHaveLength(1);
+    // Written in the argument module's published role order: command, browser, configuration file,
+    // configuration override, specifications, approved extras. Extras are sorted by flag, so
+    // `--group` precedes `--tag` regardless of the order they were typed in on the request.
     expect(stub.calls[0]?.arguments).toStrictEqual([
       "run",
-      "--spec",
-      SPECS.join(","),
       "--browser",
       "chrome:canary",
       "--config-file",
       "/tmp/qat-project/cypress.config.ts",
       "--config",
       "retries=2",
+      "--spec",
+      SPECS.join(","),
       "--group",
       "api",
       "--tag",
@@ -188,6 +236,45 @@ describe("a launchable installation, run end to end", () => {
     );
     expect(stub.calls[0]?.workingDirectory).toBe("/tmp/qat-project");
     expect(stub.calls[0]?.timeoutMs).toBe(900_000);
+  });
+
+  it("emits the selection as one token and never as several", async () => {
+    // A second `--spec` would be a second opinion about what runs, and the framework would keep
+    // only one of them.
+    const stub = stubInvoker();
+    const { adapter } = makeAdapter({ invoke: stub.invoke });
+
+    await launch(adapter, request(), evidence());
+
+    const argv = stub.calls[0]?.arguments ?? [];
+
+    expect(argv.filter((argument) => argument === "--spec")).toHaveLength(1);
+    expect(argv[argv.indexOf("--spec") + 1]).toBe(SPECS.join(","));
+  });
+
+  it("records dashboard flags without recording as an advisory, not a refusal", () => {
+    // The distinction the rest of this file depends on: an advisory changes the issue list and
+    // nothing else, so a run still starts and still produces a record.
+    const stub = stubInvoker();
+    const { adapter } = makeAdapter({ invoke: stub.invoke });
+
+    const planned = adapter.plan(
+      request(),
+      adapter.interpret(evidence()),
+      planOptions({ ambientEnvironment: AMBIENT, specPatterns: SPECS }),
+    );
+
+    if (!planned.ok) throw new Error("expected a plan");
+
+    // A successful outcome carries only the plan; issues that did not prevent planning live on it.
+    const { issues } = planned.plan;
+
+    // Asserted before `every`, because `[].every(...)` is vacuously true — without this the test
+    // would keep passing after the advisory stopped being produced at all.
+    expect(issues.length).toBeGreaterThan(0);
+    expect(issues.every((issue) => issue.severity === "advisory")).toBe(true);
+    expect(blockingCodes(issues)).toStrictEqual([]);
+    expect(stub.calls).toStrictEqual([]);
   });
 
   it("hands the child a curated environment and nothing else", async () => {
@@ -238,8 +325,9 @@ describe("a launchable installation, run end to end", () => {
 
     const result = await launch(adapter, request(), evidence());
 
-    if (result.kind !== "recorded")
+    if (result.kind !== "recorded") {
       throw new Error(`unplannable: ${result.issues.length}`);
+    }
     const { attempt } = result;
 
     expect(attempt.process.exitCode).toBe(0);
@@ -291,7 +379,7 @@ describe("a launchable installation, run end to end", () => {
 });
 
 /* -------------------------------------------------------------------------- */
-/* A project that cannot launch                                                */
+/* A project that cannot launch                                               */
 /* -------------------------------------------------------------------------- */
 
 describe("an installation that cannot be launched", () => {
@@ -329,10 +417,36 @@ describe("an installation that cannot be launched", () => {
     ).toContain("cypress-version-unsupported");
     expect(stub.calls).toStrictEqual([]);
   });
+
+  it("refuses before naming a process when the selection cannot be expressed", () => {
+    // An argument refusal is a planning refusal: nothing is spawned, and the issue names the class
+    // of problem rather than a flag the operator never typed. The body is synchronous on purpose —
+    // planning is a pure function, so a refusal here provably precedes any launch attempt.
+    //
+    // `bareRequest()` rather than `request()`: dashboard flags with recording off are advisory, and
+    // an advisory in this list would make an exact-equality assertion about two things at once.
+    const stub = stubInvoker();
+    const { adapter } = makeAdapter({ invoke: stub.invoke });
+
+    const planned = adapter.plan(
+      bareRequest(),
+      adapter.interpret(evidence()),
+      planOptions({
+        ambientEnvironment: AMBIENT,
+        specPatterns: OVERSIZE_PATTERNS,
+      }),
+    );
+
+    expect(planned.ok).toBe(false);
+    expect(planned.ok === false && blockingCodes(planned.issues)).toStrictEqual(
+      ["cypress-arguments-too-large"],
+    );
+    expect(stub.calls).toStrictEqual([]);
+  });
 });
 
 /* -------------------------------------------------------------------------- */
-/* A process that fails to start                                               */
+/* A process that fails to start                                              */
 /* -------------------------------------------------------------------------- */
 
 describe("a launch that never starts", () => {
@@ -371,7 +485,7 @@ describe("a launch that never starts", () => {
 });
 
 /* -------------------------------------------------------------------------- */
-/* Non-functional                                                              */
+/* Non-functional                                                             */
 /* -------------------------------------------------------------------------- */
 
 describe("what the pipeline promises beyond one run", () => {

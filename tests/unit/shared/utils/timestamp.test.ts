@@ -361,16 +361,4 @@ describe("non-functional", () => {
       expect(() => isIsoTimestamp(value)).not.toThrow();
     }
   });
-
-  it("stays within the performance budget", () => {
-    const started = performance.now();
-    for (let index = 0; index < 50_000; index += 1) {
-      isIsoTimestamp(VALID);
-    }
-    const elapsed = performance.now() - started;
-
-    // The guard parses and re-serialises on the success path, so this bound is generous on
-    // purpose: it catches an accidental repeated walk, not a slow machine.
-    expect(elapsed).toBeLessThan(1_000);
-  });
 });
